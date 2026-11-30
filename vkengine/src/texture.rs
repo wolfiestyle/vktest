@@ -31,10 +31,24 @@ impl Texture {
             ..Default::default()
         };
         let image = device.create_image_from_data(params, data, data.image_create_flags())?;
+        Self::from_uploaded_image(image, data.view_type(), sampler, options.swizzle)
+    }
+
+    /// Upload a sampled 2D texture from tightly packed mip data, starting at level zero.
+    pub fn from_mip_levels(
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: vk::Sampler,
+    ) -> VulkanResult<Self> {
+        let image = device.create_image_from_mips(size, format, mips)?;
+        Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, None)
+    }
+
+    fn from_uploaded_image(
+        image: VkImage, view_type: vk::ImageViewType, sampler: vk::Sampler, swizzle: Option<vk::ComponentMapping>,
+    ) -> VulkanResult<Self> {
         let image_view = image
-            .view_info(data.view_type(), image.props.subresource_range())
-            .components(options.swizzle.unwrap_or_default())
-            .create_owned(device)?;
+            .view_info(view_type, image.props.subresource_range())
+            .components(swizzle.unwrap_or_default())
+            .create_owned(image.device())?;
         Ok(Self {
             info: vk::DescriptorImageInfo {
                 sampler,
