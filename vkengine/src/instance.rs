@@ -1,5 +1,6 @@
 use crate::debug::DebugUtilsInstance;
 use crate::types::*;
+use crate::window_surface;
 use ash::vk;
 use ash::{ext, khr};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -90,7 +91,7 @@ impl VulkanInstance {
             return Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER.into());
         }
 
-        let mut extension_names = ash_window::enumerate_required_extensions(window.display_handle()?.into())
+        let mut extension_names = window_surface::enumerate_required_extensions(window.display_handle()?.as_raw())
             .describe_err("Unsupported display platform")?
             .to_vec();
         let portability = Self::check_portability_support(entry)?;
@@ -132,11 +133,11 @@ impl VulkanInstance {
         W: HasDisplayHandle + HasWindowHandle,
     {
         unsafe {
-            ash_window::create_surface(
+            window_surface::create_surface(
                 &self.entry,
                 &self.instance,
-                window.display_handle()?.into(),
-                window.window_handle()?.into(),
+                window.display_handle()?.as_raw(),
+                window.window_handle()?.as_raw(),
                 None,
             )
             .describe_err("Failed to create surface")

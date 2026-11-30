@@ -10,7 +10,6 @@ egui = ["dep:egui", "dep:egui-winit", "winit"]
 
 [dependencies]
 ash = { workspace = true }
-ash-window = { workspace = true }
 raw-window-handle = { workspace = true, features = ["std"] }
 inline-spirv = { workspace = true }
 glam = { workspace = true, features = ["bytemuck"] }
@@ -23,3 +22,10 @@ winit = { workspace = true, optional = true }
 egui = { workspace = true, features = ["bytemuck", "default_fonts"], optional = true }
 egui-winit = { workspace = true, optional = true }
 gltf-import = { path = "../gltf-import" }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
+ash-window = { workspace = true }
+
+# ash-window 0.13 uses raw-window-metal 0.4, which pulls in the deprecated block crate.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+raw-window-metal = "1.1.0"

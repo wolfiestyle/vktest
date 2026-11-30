@@ -12,6 +12,7 @@ mod swapchain;
 mod texture;
 mod types;
 mod vertex;
+mod window_surface;
 
 pub use baker::Baker;
 pub use camera::{Camera, CameraController};
