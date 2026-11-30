@@ -7,6 +7,50 @@ pub struct FormatInfo {
     pub channels: u32,
 }
 
+impl FormatInfo {
+    /// Returns whether the Vulkan format uses sRGB encoding for its color components.
+    pub const fn is_srgb(format: vk::Format) -> bool {
+        use vk::Format;
+
+        matches!(
+            format,
+            Format::R8_SRGB
+                | Format::R8G8_SRGB
+                | Format::R8G8B8_SRGB
+                | Format::B8G8R8_SRGB
+                | Format::R8G8B8A8_SRGB
+                | Format::B8G8R8A8_SRGB
+                | Format::A8B8G8R8_SRGB_PACK32
+                | Format::BC1_RGB_SRGB_BLOCK
+                | Format::BC1_RGBA_SRGB_BLOCK
+                | Format::BC2_SRGB_BLOCK
+                | Format::BC3_SRGB_BLOCK
+                | Format::BC7_SRGB_BLOCK
+                | Format::ETC2_R8G8B8_SRGB_BLOCK
+                | Format::ETC2_R8G8B8A1_SRGB_BLOCK
+                | Format::ETC2_R8G8B8A8_SRGB_BLOCK
+                | Format::ASTC_4X4_SRGB_BLOCK
+                | Format::ASTC_5X4_SRGB_BLOCK
+                | Format::ASTC_5X5_SRGB_BLOCK
+                | Format::ASTC_6X5_SRGB_BLOCK
+                | Format::ASTC_6X6_SRGB_BLOCK
+                | Format::ASTC_8X5_SRGB_BLOCK
+                | Format::ASTC_8X6_SRGB_BLOCK
+                | Format::ASTC_8X8_SRGB_BLOCK
+                | Format::ASTC_10X5_SRGB_BLOCK
+                | Format::ASTC_10X6_SRGB_BLOCK
+                | Format::ASTC_10X8_SRGB_BLOCK
+                | Format::ASTC_10X10_SRGB_BLOCK
+                | Format::ASTC_12X10_SRGB_BLOCK
+                | Format::ASTC_12X12_SRGB_BLOCK
+                | Format::PVRTC1_2BPP_SRGB_BLOCK_IMG
+                | Format::PVRTC1_4BPP_SRGB_BLOCK_IMG
+                | Format::PVRTC2_2BPP_SRGB_BLOCK_IMG
+                | Format::PVRTC2_4BPP_SRGB_BLOCK_IMG
+        )
+    }
+}
+
 impl TryFrom<vk::Format> for FormatInfo {
     type Error = VkError;
 
@@ -232,6 +276,27 @@ pub fn image_aspect_flags(format: vk::Format) -> vk::ImageAspectFlags {
 mod tests {
     use super::*;
     use vk::{Format, ImageAspectFlags as Aspect};
+
+    #[test]
+    fn identifies_srgb_encoding_in_uncompressed_and_compressed_formats() {
+        for (format, expected) in [
+            (Format::R8G8B8A8_SRGB, true),
+            (Format::B8G8R8A8_SRGB, true),
+            (Format::A8B8G8R8_SRGB_PACK32, true),
+            (Format::BC7_SRGB_BLOCK, true),
+            (Format::ETC2_R8G8B8A8_SRGB_BLOCK, true),
+            (Format::ASTC_12X12_SRGB_BLOCK, true),
+            (Format::PVRTC2_4BPP_SRGB_BLOCK_IMG, true),
+            (Format::R8G8B8A8_UNORM, false),
+            (Format::B8G8R8A8_UNORM, false),
+            (Format::BC7_UNORM_BLOCK, false),
+            (Format::ASTC_12X12_UNORM_BLOCK, false),
+            (Format::R16G16B16A16_SFLOAT, false),
+            (Format::UNDEFINED, false),
+        ] {
+            assert_eq!(FormatInfo::is_srgb(format), expected, "{format:?}");
+        }
+    }
 
     #[test]
     fn reports_storage_sizes_and_channel_counts_for_upload_formats() {

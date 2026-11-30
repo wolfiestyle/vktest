@@ -1,6 +1,7 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ImageData, VulkanDevice};
 use crate::engine::{CmdBufferRing, DrawPayload, UploadBuffer, VulkanEngine};
+use crate::format::FormatInfo;
 use crate::pipeline::{Pipeline, PipelineMode, Shader};
 use crate::texture::{Texture, TextureOptions};
 use crate::types::VulkanResult;
@@ -68,13 +69,7 @@ impl UiRenderer {
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
             .size(size_of::<PushConstants>() as _);
-        let pipeline = Pipeline::builder_graphics(&shader)
-            .vertex_input::<Vertex>()
-            .descriptor_layout(&set_layout)
-            .push_constants(slice::from_ref(&push_constants))
-            .render_to_swapchain(&engine.swapchain)
-            .mode(PipelineMode::Overlay)
-            .build(engine)?;
+        let pipeline = Self::create_pipeline(engine, &shader, &set_layout, &push_constants)?;
 
         let buffers = UploadBuffer::new(
             &device,
@@ -196,7 +191,8 @@ impl UiRenderer {
                 let texture = Texture::new(
                     device,
                     size,
-                    vk::Format::R8G8B8A8_SRGB,
+                    // egui filters and multiplies these gamma-encoded values in the fragment shader.
+                    vk::Format::R8G8B8A8_UNORM,
                     ImageData::Single(bytes),
                     vk::Sampler::null(),
                     TextureOptions {
@@ -318,15 +314,27 @@ impl UiRenderer {
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
-        let pipeline = Pipeline::builder_graphics(&self.shader)
+        self.pipeline = Self::create_pipeline(engine, &self.shader, &self.set_layout, &self.push_constants)?;
+        Ok(())
+    }
+
+    fn create_pipeline(
+        engine: &VulkanEngine, shader: &Shader, set_layout: &vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
+    ) -> VulkanResult<Pipeline> {
+        let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(engine.swapchain.format));
+        let specialization = vk::SpecializationMapEntry {
+            constant_id: 0,
+            offset: 0,
+            size: size_of::<vk::Bool32>(),
+        };
+        Pipeline::builder_graphics(shader)
             .vertex_input::<Vertex>()
-            .descriptor_layout(&self.set_layout)
-            .push_constants(slice::from_ref(&self.push_constants))
+            .descriptor_layout(set_layout)
+            .push_constants(slice::from_ref(push_constants))
             .render_to_swapchain(&engine.swapchain)
             .mode(PipelineMode::Overlay)
-            .build(engine)?;
-        self.pipeline = pipeline;
-        Ok(())
+            .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb))
+            .build(engine)
     }
 }
 
