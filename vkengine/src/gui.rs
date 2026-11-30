@@ -262,8 +262,9 @@ impl UiRenderer {
             device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
         }
         let scale = self.context.pixels_per_point();
+        let extent = engine.swapchain.extent;
         let constants = PushConstants {
-            proj: gui_projection(engine.swapchain.extent),
+            proj: gui_projection(extent),
             scale,
             _unused: Default::default(),
         };
@@ -280,26 +281,29 @@ impl UiRenderer {
         let mut vert_offset = 0;
         let mut idx_offset = 0;
         for prim in &self.primitives {
-            unsafe { device.cmd_set_scissor(cmd_buffer, 0, &[vk_rect(prim.clip_rect, scale)]) };
             match &prim.primitive {
                 Primitive::Mesh(mesh) => {
                     let n_vert = mesh.vertices.len() as i32;
                     let n_idx = mesh.indices.len() as u32;
-                    let texture = self.textures.get(&mesh.texture_id).unwrap_or(&engine.default_texture);
-                    let desc_writes = vk::WriteDescriptorSet::default()
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(slice::from_ref(&texture.info));
-                    unsafe {
-                        device.pushdesc_fn.cmd_push_descriptor_set(
-                            cmd_buffer,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            *self.pipeline.layout,
-                            0,
-                            slice::from_ref(&desc_writes),
-                        );
-                        device.cmd_draw_indexed(cmd_buffer, n_idx, 1, idx_offset, vert_offset, 0);
+                    if let Some(scissor) = scissor_rect(prim.clip_rect, scale, extent) {
+                        let texture = self.textures.get(&mesh.texture_id).unwrap_or(&engine.default_texture);
+                        let desc_writes = vk::WriteDescriptorSet::default()
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(slice::from_ref(&texture.info));
+                        unsafe {
+                            device.cmd_set_scissor(cmd_buffer, 0, &[scissor]);
+                            device.pushdesc_fn.cmd_push_descriptor_set(
+                                cmd_buffer,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                *self.pipeline.layout,
+                                0,
+                                slice::from_ref(&desc_writes),
+                            );
+                            device.cmd_draw_indexed(cmd_buffer, n_idx, 1, idx_offset, vert_offset, 0);
+                        }
                     }
+                    // The upload buffer includes meshes whose clip rectangles are empty.
                     vert_offset += n_vert;
                     idx_offset += n_idx;
                 }
@@ -366,19 +370,27 @@ fn gui_projection(extent: vk::Extent2D) -> Mat4 {
     vulkan::orthographic(0.0, extent.width as f32, extent.height as f32, 0.0, 0.0, 1.0)
 }
 
-fn vk_rect(rect: egui::Rect, scale: f32) -> vk::Rect2D {
-    let pos = rect.min * scale;
-    let size = (rect.max - rect.min).abs() * scale;
-    vk::Rect2D {
+fn scissor_rect(rect: egui::Rect, scale: f32, framebuffer: vk::Extent2D) -> Option<vk::Rect2D> {
+    // Float-to-u32 conversion saturates at zero. Vulkan also bounds each far edge to i32::MAX.
+    let to_pixel = |point: f32, limit: u32| ((point * scale).round() as u32).min(limit.min(i32::MAX as u32));
+    let min_x = to_pixel(rect.min.x, framebuffer.width);
+    let min_y = to_pixel(rect.min.y, framebuffer.height);
+    let max_x = to_pixel(rect.max.x, framebuffer.width);
+    let max_y = to_pixel(rect.max.y, framebuffer.height);
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+
+    Some(vk::Rect2D {
         offset: vk::Offset2D {
-            x: pos.x as _,
-            y: pos.y as _,
+            x: min_x as i32,
+            y: min_y as i32,
         },
         extent: vk::Extent2D {
-            width: size.x as _,
-            height: size.y as _,
+            width: max_x - min_x,
+            height: max_y - min_y,
         },
-    }
+    })
 }
 
 #[cfg(test)]
@@ -401,6 +413,48 @@ mod tests {
                 projected.abs_diff_eq(ndc, 1e-5),
                 "expected {pixel:?} to project to {ndc:?}, got {projected:?}"
             );
+        }
+    }
+
+    #[test]
+    fn scissor_rect_rounds_each_edge_at_fractional_scale() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.5, 1.0), egui::pos2(5.0, 4.0));
+        let framebuffer = vk::Extent2D { width: 20, height: 10 };
+
+        assert_eq!(
+            scissor_rect(rect, 1.25, framebuffer),
+            Some(vk::Rect2D {
+                offset: vk::Offset2D { x: 1, y: 1 },
+                extent: vk::Extent2D { width: 5, height: 4 },
+            }),
+        );
+    }
+
+    #[test]
+    fn scissor_rect_clamps_to_the_framebuffer() {
+        let rect = egui::Rect::from_min_max(egui::pos2(-4.0, -3.0), egui::pos2(30.0, 15.0));
+        let framebuffer = vk::Extent2D { width: 20, height: 10 };
+        let full_framebuffer = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: framebuffer,
+        };
+
+        assert_eq!(scissor_rect(rect, 1.25, framebuffer), Some(full_framebuffer));
+        assert_eq!(scissor_rect(egui::Rect::EVERYTHING, 1.25, framebuffer), Some(full_framebuffer));
+    }
+
+    #[test]
+    fn scissor_rect_skips_clips_with_no_visible_pixels() {
+        let framebuffer = vk::Extent2D { width: 20, height: 10 };
+
+        for (min, max) in [
+            (egui::pos2(-5.0, 1.0), egui::pos2(-1.0, 4.0)),
+            (egui::pos2(1.0, 11.0), egui::pos2(4.0, 15.0)),
+            (egui::pos2(2.0, 3.0), egui::pos2(1.0, 4.0)),
+            (egui::pos2(1.0, 2.0), egui::pos2(4.0, 2.1)),
+        ] {
+            let rect = egui::Rect::from_min_max(min, max);
+            assert_eq!(scissor_rect(rect, 1.25, framebuffer), None, "{rect:?}");
         }
     }
 
