@@ -1,12 +1,13 @@
 use clap::Parser;
 use gltf_import::{GltfData, LightType, Material, Vertex};
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use vkengine::gui::{UiRenderer, egui};
 use vkengine::{Baker, Camera, CameraController, LightData, MeshRenderData, MeshRenderer, SkyboxRenderer, Texture, VkError, VulkanEngine};
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
+use winit::event::{ElementState, Event, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::EventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window};
@@ -150,6 +151,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut fov = vk_app.camera.fov.to_degrees();
     let mut debug_mode = DebugMode::None;
     let mut should_exit = false;
+    let mut camera_input = CameraInput::default();
 
     #[allow(deprecated)]
     event_loop.run(move |event, elwt| match event {
@@ -158,7 +160,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 vk_app.resize(size.width, size.height);
                 window.request_redraw();
             }
-            if gui.event_input(&window, &event).consumed {
+            let consumed = gui.event_input(&window, &event).consumed;
+            camera_input.handle_window_event(&mut controller, &event, consumed);
+            if consumed {
                 return;
             }
 
@@ -183,7 +187,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         fullscreen = !fullscreen;
                         window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
                     }
-                    _ => controller.update_from_window_event(&event),
+                    _ => (),
                 },
                 WindowEvent::Resized(_) => {}
                 WindowEvent::RedrawRequested => {
@@ -234,7 +238,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         prev_frame_count = frame_count;
                     }
                 }
-                _ => controller.update_from_window_event(&event),
+                _ => (),
             }
         }
         Event::DeviceEvent { event, .. } => controller.update_from_device_event(&event),
@@ -429,6 +433,53 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(Default)]
+struct CameraInput {
+    held_keys: HashSet<KeyCode>,
+}
+
+impl CameraInput {
+    fn handle_window_event(&mut self, controller: &mut CameraController, event: &WindowEvent, consumed: bool) {
+        match event {
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(key),
+                        state,
+                        repeat,
+                        ..
+                    },
+                is_synthetic: false,
+                ..
+            } => {
+                if self.route_key(*key, *state, *repeat, consumed) {
+                    controller.update_from_window_event(event);
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } if !consumed || *state == ElementState::Released => {
+                controller.update_from_window_event(event);
+            }
+            WindowEvent::Focused(false) => {
+                self.held_keys.clear();
+                controller.update_from_window_event(event);
+            }
+            _ => (),
+        }
+    }
+
+    fn route_key(&mut self, key: KeyCode, state: ElementState, repeat: bool, consumed: bool) -> bool {
+        match state {
+            ElementState::Pressed => !consumed && !repeat && self.held_keys.insert(key),
+            // egui can take keyboard focus while a camera key is held.
+            ElementState::Released => self.held_keys.remove(&key),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DebugMode {
     None,
@@ -438,9 +489,62 @@ enum DebugMode {
 
 #[cfg(test)]
 mod tests {
-    use super::Arguments;
+    use super::{Arguments, Camera, CameraController, CameraInput};
     use clap::{Parser, error::ErrorKind};
     use std::path::Path;
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn camera_receives_only_releases_for_keys_it_accepted() {
+        use ElementState::{Pressed, Released};
+
+        let mut input = CameraInput::default();
+        assert!(input.route_key(KeyCode::KeyW, Pressed, false, false));
+        assert!(!input.route_key(KeyCode::KeyS, Pressed, false, true));
+        assert!(!input.route_key(KeyCode::KeyS, Pressed, true, false));
+        assert!(!input.route_key(KeyCode::KeyS, Released, false, false));
+        assert!(input.route_key(KeyCode::KeyW, Released, false, true));
+        assert!(!input.route_key(KeyCode::KeyW, Released, false, false));
+    }
+
+    #[test]
+    fn camera_mouse_look_ends_on_a_consumed_release() {
+        let mut input = CameraInput::default();
+        let mut controller = CameraController::new(&Camera::default());
+        let left_button = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        };
+
+        input.handle_window_event(&mut controller, &left_button(ElementState::Pressed), true);
+        assert!(!controller.mouse_look);
+        input.handle_window_event(&mut controller, &left_button(ElementState::Pressed), false);
+        assert!(controller.mouse_look);
+        input.handle_window_event(&mut controller, &left_button(ElementState::Released), true);
+        assert!(!controller.mouse_look);
+    }
+
+    #[test]
+    fn camera_clears_held_input_on_window_focus_loss() {
+        let mut input = CameraInput::default();
+        let mut controller = CameraController::new(&Camera::default());
+        controller.forward_speed = 1.0;
+        controller.right_speed = 2.0;
+        controller.up_speed = 3.0;
+        controller.mouse_look = true;
+        assert!(input.route_key(KeyCode::KeyF, ElementState::Pressed, false, false));
+
+        input.handle_window_event(&mut controller, &WindowEvent::Focused(false), true);
+
+        assert_eq!(
+            (controller.forward_speed, controller.right_speed, controller.up_speed),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(!controller.mouse_look);
+        assert!(!input.route_key(KeyCode::KeyF, ElementState::Released, false, false));
+    }
 
     #[test]
     fn leaves_unspecified_options_unset() {

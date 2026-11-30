@@ -185,6 +185,12 @@ impl CameraController {
             WindowEvent::MouseInput { state: Released, button: Left, .. } => {
                 self.mouse_look = false;
             }
+            WindowEvent::Focused(false) => {
+                self.forward_speed = 0.0;
+                self.right_speed = 0.0;
+                self.up_speed = 0.0;
+                self.mouse_look = false;
+            }
             _ => (),
         }
     }
