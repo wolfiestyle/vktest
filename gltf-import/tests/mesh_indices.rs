@@ -311,6 +311,7 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
     );
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
     assert_eq!(data.meshes[0].primitives[0].uv_sets.normal, 1);
+    assert!(data.meshes[0].extra_uvs.is_empty());
     for vertex in &data.meshes[0].vertices {
         let [x, y, z, _] = vertex.tangent;
         assert_eq!([x, y, z], [0, i16::MAX, 0]);
@@ -344,14 +345,28 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
             assert_eq!(vertex.tangent, original.tangent);
         }
 
-        let three_sets = remapped.replace(
-            r#""occlusionTexture":"#,
-            r#""pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 0, "texCoord": 1}},
-               "occlusionTexture":"#,
-        );
-        assert!(matches!(
-            GltfData::from_memory(three_sets.as_bytes()),
-            Err(ImportError::InvalidPrimitive { reason, .. }) if reason.contains("uses 3 distinct UV sets")
-        ));
+        let three_sets = remapped
+            .replace(
+                r#""occlusionTexture":"#,
+                r#""pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 0, "texCoord": 1}},
+                   "occlusionTexture":"#,
+            )
+            .replace(
+                r#""primitives": ["#,
+                r#""primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 3}, "#,
+            );
+        let three_sets_data = GltfData::from_memory(three_sets.as_bytes()).unwrap();
+        let mesh = &three_sets_data.meshes[0];
+        assert_eq!(mesh.primitives[0].extra_uv_count, 0);
+        let primitive = &mesh.primitives[1];
+        assert_eq!(primitive.vertex_offset, 3);
+        assert_eq!(primitive.extra_uv_offset, 0);
+        assert_eq!(primitive.extra_uv_count, 1);
+        assert_eq!(primitive.uv_sets.normal, 2);
+        assert_eq!(primitive.uv_sets.occlusion, 2);
+        assert_eq!(mesh.extra_uvs, [[0., 0.], [1., 0.], [0., 1.]]);
+        for (vertex, original) in mesh.vertices[primitive.vertex_range()].iter().zip(&data.meshes[0].vertices) {
+            assert_eq!(vertex.tangent, original.tangent);
+        }
     }
 }

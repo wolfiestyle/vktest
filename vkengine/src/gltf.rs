@@ -111,8 +111,8 @@ impl MeshRenderer<Vertex> {
     pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A, draws: &[MeshRenderData]) -> VulkanResult<Self> {
         let pipeline_keys = draws.iter().map(MeshRenderData::pipeline_key);
         match &mesh.indices {
-            Indices::U16(indices) => Self::new_with_pipelines(engine, &mesh.vertices, indices, transform, pipeline_keys),
-            Indices::U32(indices) => Self::new_with_pipelines(engine, &mesh.vertices, indices, transform, pipeline_keys),
+            Indices::U16(indices) => Self::new_with_extra_uvs(engine, &mesh.vertices, indices, &mesh.extra_uvs, transform, pipeline_keys),
+            Indices::U32(indices) => Self::new_with_extra_uvs(engine, &mesh.vertices, indices, &mesh.extra_uvs, transform, pipeline_keys),
         }
     }
 }
@@ -355,6 +355,11 @@ impl MeshRenderData {
             MeshShading::Pbr
         };
         let mut material_data = MaterialData::from_gltf(material, prims.uv_sets)?;
+        if prims.extra_uv_count != 0 {
+            material_data.extra_uv_offset = prims.extra_uv_offset;
+            material_data.extra_uv_count = prims.extra_uv_count;
+            material_data.extra_uv_base_vertex = prims.vertex_offset;
+        }
         material_data.set_normal_map_enabled(
             shading == MeshShading::Pbr && material.normal_tex.is_some() && (is_triangle || prims.attributes.tangent),
         );
@@ -466,6 +471,8 @@ mod tests {
                         normal: 1,
                         ..TextureUvSets::default()
                     },
+                    extra_uv_offset: 0,
+                    extra_uv_count: 0,
                 };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
                 assert_eq!(draw.pipeline_key(), (primitive_topology(mode), shading));
@@ -507,6 +514,8 @@ mod tests {
                 },
                 material: None,
                 uv_sets: TextureUvSets::default(),
+                extra_uv_offset: 0,
+                extra_uv_count: 0,
             };
             let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null()).unwrap();
             assert_eq!(draw.pipeline_key(), (primitive_topology(mode), MeshShading::Unlit));
@@ -514,6 +523,42 @@ mod tests {
                 draw.material_data.shading_flags,
                 MaterialData::DISABLE_NORMAL_MAP | MaterialData::UNLIT_BASE_COLOR_ONLY,
             );
+        }
+    }
+
+    #[test]
+    fn unlit_draws_preserve_extra_uv_selectors_and_buffer_offsets() {
+        for (mode, unlit) in [(PrimitiveMode::Triangles, true), (PrimitiveMode::Lines, false)] {
+            let primitive = Primitives {
+                index_offset: 6,
+                index_count: 6,
+                vertex_offset: 7,
+                vertex_count: 4,
+                mode,
+                attributes: VertexAttribs::default(),
+                material: None,
+                uv_sets: TextureUvSets {
+                    base_color: 2,
+                    emissive: 3,
+                    ..TextureUvSets::default()
+                },
+                extra_uv_offset: 11,
+                extra_uv_count: 2,
+            };
+            let material = Material {
+                unlit,
+                ..Material::DEFAULT
+            };
+            let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+            assert_eq!(draw.shading, MeshShading::Unlit);
+            let data = draw.material_data;
+            let selectors = PackedUvSets::from_bits(data.uv_sets);
+            assert_eq!(selectors.base_color(), 2);
+            assert_eq!(selectors.emissive(), 3);
+            assert_eq!(data.extra_uv_offset, 11);
+            assert_eq!(data.extra_uv_count, 2);
+            assert_eq!(data.extra_uv_base_vertex, draw.vertex_offset);
+            assert_eq!(data.shading_flags & MaterialData::UNLIT_BASE_COLOR_ONLY != 0, unlit);
         }
     }
 

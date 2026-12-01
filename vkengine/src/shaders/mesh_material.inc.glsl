@@ -8,6 +8,9 @@ layout(push_constant) uniform PushConstants {
     vec3 emissive;
     uint uv_sets;
     uint shading_flags;
+    uint extra_uv_offset;
+    uint extra_uv_count;
+    uint extra_uv_base_vertex;
 } material;
 
 bool normalMapEnabled() {

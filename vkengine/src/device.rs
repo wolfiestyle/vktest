@@ -232,6 +232,25 @@ impl VulkanDevice {
         unsafe {
             self.device
                 .cmd_copy_buffer(cmd_buffer, src_buffer.handle, dst_buffer.handle, slice::from_ref(&copy_region));
+            if dst_buffer.props.usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) {
+                let barrier = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(dst_buffer.handle)
+                    .offset(dst_offset)
+                    .size(copy_region.size);
+                self.device.cmd_pipeline_barrier(
+                    cmd_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    slice::from_ref(&barrier),
+                    &[],
+                );
+            }
         }
         self.end_one_time_commands(cmd_buffer)
     }

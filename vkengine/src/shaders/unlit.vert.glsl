@@ -12,5 +12,5 @@ void main() {
     gl_PointSize = 1.0;
     frag.Color = linearVertexColor();
     frag.uvColor = materialUV(0, uv_transforms.base_color);
-    frag.uvEmissive = materialUV(3, uv_transforms.emissive);
+    frag.uvEmissive = unlitEmissiveEnabled() ? materialUV(3, uv_transforms.emissive) : vec2(0.0);
 }

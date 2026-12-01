@@ -49,6 +49,7 @@ pub struct MeshRenderer<V> {
     pipelines: HashMap<(vk::PrimitiveTopology, MeshShading), Pipeline>,
     vertex_buffer: VkBuffer,
     index_buffer: VkBuffer,
+    extra_uv_buffer: Option<VkBuffer>,
     index_type: vk::IndexType,
     cmd_buffers: CmdBufferRing,
     obj_uniforms: UploadBuffer,
@@ -92,7 +93,21 @@ impl<V: VertexInput> MeshRenderer<V> {
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
     {
+        Self::new_with_extra_uvs(engine, vertices, indices, &[], transform, pipeline_keys)
+    }
+
+    pub(crate) fn new_with_extra_uvs<I>(
+        engine: &VulkanEngine, vertices: &[V], indices: &[I], extra_uvs: &[[f32; 2]], transform: Affine3A,
+        pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading)>,
+    ) -> VulkanResult<Self>
+    where
+        V: bytemuck::NoUninit,
+        I: IndexInput + bytemuck::NoUninit,
+    {
         let device = engine.device.clone();
+        if size_of_val(extra_uvs) > device.dev_info.max_storage_buffer_range as usize {
+            return Err(VkError::InvalidArgument("mesh extra UVs exceed maxStorageBufferRange"));
+        }
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
         let push_desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
@@ -125,6 +140,11 @@ impl<V: VertexInput> MeshRenderer<V> {
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT)
                     .immutable_samplers(slice::from_ref(&sampler)),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
             ])
             .create_owned(&device)?;
         device.debug(|d| d.set_object_name(*push_desc_layout, "MeshRenderer push desc layout"));
@@ -150,6 +170,11 @@ impl<V: VertexInput> MeshRenderer<V> {
 
         let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        let extra_uv_buffer = if extra_uvs.is_empty() {
+            None
+        } else {
+            Some(device.create_buffer_from_data(extra_uvs, vk::BufferUsageFlags::STORAGE_BUFFER)?)
+        };
 
         let cmd_buffers = CmdBufferRing::new(&device)?;
 
@@ -168,6 +193,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             pipelines,
             vertex_buffer,
             index_buffer,
+            extra_uv_buffer,
             index_type: I::VK_INDEX_TYPE,
             cmd_buffers,
             obj_uniforms,
@@ -186,6 +212,9 @@ impl<V: VertexInput> MeshRenderer<V> {
             return Err(VkError::InvalidArgument(
                 "mesh draw uses a topology and shading combination without a pipeline",
             ));
+        }
+        if self.extra_uv_buffer.is_none() && submeshes.iter().any(|draw| draw.material_data.extra_uv_count != 0) {
+            return Err(VkError::InvalidArgument("mesh draw uses extra UVs without a UV buffer"));
         }
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
@@ -212,6 +241,9 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.device.cmd_set_front_face(cmd_buffer, front_face);
             let obj_buffer_info = self.obj_uniforms.descriptor(engine);
             let light_buffer_info = engine.light_buffer.descriptor(engine);
+            // The shader statically uses this binding. Reuse a valid storage descriptor
+            // when the mesh has no extra UVs and its draws never read the binding.
+            let extra_uv_buffer_info = self.extra_uv_buffer.as_ref().map_or(light_buffer_info, VkBuffer::descriptor);
             self.device.pushdesc_fn.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -238,6 +270,10 @@ impl<V: VertexInput> MeshRenderer<V> {
                         .dst_binding(4)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(slice::from_ref(&brdf_lut.info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(5)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(slice::from_ref(&extra_uv_buffer_info)),
                 ],
             );
             self.device
@@ -330,8 +366,8 @@ impl<V: VertexInput> MeshRenderer<V> {
             // Match the input locations in mesh_vertex.inc.glsl.
             const POSITION_LOCATION: u32 = 0;
             const TEXCOORD_LOCATION: u32 = 3;
-            const NUM_UVS: u32 = 2;
-            const COLOR_LOCATION: u32 = TEXCOORD_LOCATION + NUM_UVS;
+            const INLINE_UVS: u32 = 2;
+            const COLOR_LOCATION: u32 = TEXCOORD_LOCATION + INLINE_UVS;
             builder.attrib_desc.retain(|attribute| {
                 attribute.location == POSITION_LOCATION || (TEXCOORD_LOCATION..=COLOR_LOCATION).contains(&attribute.location)
             });
@@ -505,8 +541,12 @@ pub struct MaterialData {
     pub uv_sets: u32,
     /// Bit flags shared with mesh_material.inc.glsl.
     pub shading_flags: u32,
-    #[doc(hidden)]
-    pub _padding: [u32; 3],
+    /// First extra UV pair for this draw, measured in pairs.
+    pub extra_uv_offset: u32,
+    /// Extra UV sets per vertex. Zero for draws that only use inline attributes.
+    pub extra_uv_count: u32,
+    /// Base vertex of this draw, used to index the extra UV buffer.
+    pub extra_uv_base_vertex: u32,
 }
 
 impl MaterialData {
@@ -725,6 +765,9 @@ mod tests {
 
         assert_eq!(offset_of!(MaterialData, uv_sets), 44);
         assert_eq!(offset_of!(MaterialData, shading_flags), 48);
+        assert_eq!(offset_of!(MaterialData, extra_uv_offset), 52);
+        assert_eq!(offset_of!(MaterialData, extra_uv_count), 56);
+        assert_eq!(offset_of!(MaterialData, extra_uv_base_vertex), 60);
         assert_eq!(size_of::<MaterialData>(), 64);
     }
 

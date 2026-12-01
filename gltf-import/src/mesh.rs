@@ -31,7 +31,7 @@ pub struct Vertex {
 }
 
 impl Vertex {
-    pub const NUM_UVS: u32 = 2;
+    pub const INLINE_UVS: u32 = 2;
     pub const NUM_COLORS: u32 = 1;
 }
 
@@ -59,8 +59,12 @@ pub struct Primitives {
     /// Attributes supplied by the asset, before the importer fills missing data.
     pub attributes: VertexAttribs,
     pub material: Option<MaterialId>,
-    /// Texture slots select local UVs in the imported vertices.
+    /// Texture slots select local UVs. Slots 0 and 1 are in the vertex buffer.
     pub uv_sets: TextureUvSets,
+    /// Start of this primitive's extra UV pairs in `MeshData::extra_uvs`.
+    pub extra_uv_offset: u32,
+    /// Number of UV pairs stored per vertex in the extra UV buffer.
+    pub extra_uv_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -170,6 +174,8 @@ impl Default for Indices {
 pub struct MeshData {
     pub vertices: Vec<Vertex>,
     pub indices: Indices,
+    /// Extra UV pairs in vertex order, with local sets 2 and above grouped per vertex.
+    pub extra_uvs: Vec<[f32; 2]>,
     pub primitives: Vec<Primitives>,
     pub name: Option<String>,
     pub(crate) vert_offset: usize,
@@ -210,8 +216,8 @@ impl MeshData {
                         name: mesh.name().map(str::to_string),
                         ..Default::default()
                     };
-                    for primdata in prims {
-                        data.append_primitives(primdata?);
+                    for (primitive, primdata) in prims.into_iter().enumerate() {
+                        data.append_primitives(primdata?, mesh.index(), primitive)?;
                     }
                     Ok(data)
                 })
@@ -220,11 +226,30 @@ impl MeshData {
         meshes.into_iter().collect()
     }
 
-    fn append_primitives(&mut self, prims: PrimData) {
-        let vertex_count = prims.positions.len() as u32;
+    fn append_primitives(&mut self, prims: PrimData, mesh: usize, primitive: usize) -> ImportResult<()> {
+        let invalid = |reason: &str| ImportError::InvalidPrimitive {
+            mesh,
+            primitive,
+            reason: reason.into(),
+        };
+        let vertex_count = u32::try_from(prims.positions.len()).map_err(|_| invalid("vertex count exceeds the 32-bit index range"))?;
         let index_count = prims.indices.len() as u32;
         let vert_offset = self.vertices.len();
         let idx_offset = self.indices.len();
+        let extra_uv_count = prims.extra_uvs.len() as u32;
+        let extra_uv_offset = if extra_uv_count == 0 {
+            0
+        } else {
+            let offset = self.extra_uvs.len() as u32;
+            extra_uv_count
+                .checked_mul(vertex_count)
+                .and_then(|count| offset.checked_add(count))
+                .ok_or_else(|| invalid("extra UV buffer exceeds the 32-bit index range"))?;
+            for vertex in 0..vertex_count as usize {
+                self.extra_uvs.extend(prims.extra_uvs.iter().map(|coords| coords[vertex]));
+            }
+            offset
+        };
 
         let verts = prims
             .positions
@@ -256,7 +281,10 @@ impl MeshData {
             attributes: prims.attributes,
             material: prims.material,
             uv_sets: prims.uv_sets,
+            extra_uv_offset,
+            extra_uv_count,
         });
+        Ok(())
     }
 }
 
@@ -273,6 +301,7 @@ struct PrimData {
     tangents: Vec<[f32; 4]>,
     texcoords0: Vec<[f32; 2]>,
     texcoords1: Vec<[f32; 2]>,
+    extra_uvs: Vec<Vec<[f32; 2]>>,
     colors: Vec<[u8; 4]>,
     indices: Indices,
 }
@@ -332,22 +361,21 @@ impl PrimData {
         }
         source_sets.sort_unstable();
         source_sets.dedup();
-        if source_sets.len() > Vertex::NUM_UVS as usize {
-            return Err(invalid(format!(
-                "material uses {} distinct UV sets, but the importer supports {} per primitive",
-                source_sets.len(),
-                Vertex::NUM_UVS,
-            )));
-        }
-
-        let mut inline_uvs = [0, 1];
-        if source_sets.last().is_some_and(|&set| set >= Vertex::NUM_UVS) {
-            inline_uvs[..source_sets.len()].copy_from_slice(&source_sets);
-        }
+        let remapped = source_sets.last().is_some_and(|&set| set >= Vertex::INLINE_UVS);
+        let inline_uvs = if remapped {
+            [source_sets[0], source_sets.get(1).copied().unwrap_or(1)]
+        } else {
+            [0, 1]
+        };
         for (_, texture, selector) in texture_slots {
             if let Some(texture) = texture {
-                let local_set = inline_uvs.iter().position(|&source| source == texture.uv_set);
-                *selector = local_set.expect("each referenced UV set has an inline slot") as u8;
+                *selector = if remapped {
+                    source_sets
+                        .binary_search(&texture.uv_set)
+                        .expect("each referenced UV set has a local slot") as u8
+                } else {
+                    texture.uv_set as u8
+                };
             }
         }
         let tangent_uv_set = material_data.normal_tex.map_or(0, |texture| texture.uv_set);
@@ -416,6 +444,11 @@ impl PrimData {
         };
         let texcoords0 = read_texcoords(inline_uvs[0])?;
         let texcoords1 = read_texcoords(inline_uvs[1])?;
+        let extra_uvs = source_sets
+            .iter()
+            .skip(Vertex::INLINE_UVS as usize)
+            .map(|&source| read_texcoords(source))
+            .collect::<ImportResult<_>>()?;
         let tangents = if let Some(iter) = reader.read_tangents() {
             iter.collect()
         } else {
@@ -437,6 +470,7 @@ impl PrimData {
             tangents,
             texcoords0,
             texcoords1,
+            extra_uvs,
             colors,
             indices,
         };
@@ -458,6 +492,7 @@ impl PrimData {
                 let texcoords = match inline_uvs {
                     [source, _] if source == tangent_uv_set => &primdata.texcoords0,
                     [_, source] if source == tangent_uv_set => &primdata.texcoords1,
+                    _ if material_data.normal_tex.is_some() => &primdata.extra_uvs[usize::from(uv_sets.normal) - inline_uvs.len()],
                     _ => {
                         // Preserve the authored UV0 tangent fallback when remapping displaced it.
                         source_coords = read_texcoords(tangent_uv_set)?;

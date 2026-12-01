@@ -1,13 +1,13 @@
 // Match PackedUvSets in gltf.rs.
 const int UV_BITS = 6;
-const int NUM_UVS = 2;
+const int INLINE_UVS = 2;
 
 // Match the mesh vertex input layout in vertex.rs.
 const int POSITION_LOCATION = 0;
 const int NORMAL_LOCATION = 1;
 const int TANGENT_LOCATION = 2;
 const int TEXCOORD_LOCATION = 3;
-const int COLOR_LOCATION = TEXCOORD_LOCATION + NUM_UVS;
+const int COLOR_LOCATION = TEXCOORD_LOCATION + INLINE_UVS;
 
 layout(binding = 0) uniform ObjectUniforms {
     mat4 mvp;
@@ -33,13 +33,25 @@ layout(set = 1, binding = 5, std140) uniform MaterialUvTransforms {
     UvTransform occlusion;
 } uv_transforms;
 
+layout(set = 0, binding = 5, std430) readonly buffer ExtraUvBuffer {
+    vec2 extra_uvs[];
+};
+
 layout(location = POSITION_LOCATION) in vec3 inPosition;
-layout(location = TEXCOORD_LOCATION) in vec2 inTexCoords[NUM_UVS];
+layout(location = TEXCOORD_LOCATION) in vec2 inTexCoords[INLINE_UVS];
 layout(location = COLOR_LOCATION) in vec4 inColor;
 
 vec2 materialUV(int slot, UvTransform transform) {
     uint uv_set = bitfieldExtract(material.uv_sets, slot * UV_BITS, UV_BITS);
-    vec3 uv = vec3(inTexCoords[uv_set], 1.0);
+    vec2 coords = vec2(0.0);
+    if (uv_set < INLINE_UVS) {
+        coords = inTexCoords[uv_set];
+    } else if (uv_set - INLINE_UVS < material.extra_uv_count) {
+        uint vertex = uint(gl_VertexIndex) - material.extra_uv_base_vertex;
+        uint index = material.extra_uv_offset + vertex * material.extra_uv_count + (uv_set - INLINE_UVS);
+        coords = extra_uvs[index];
+    }
+    vec3 uv = vec3(coords, 1.0);
     return vec2(dot(transform.u.xyz, uv), dot(transform.v.xyz, uv));
 }
 
