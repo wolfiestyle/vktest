@@ -19,6 +19,7 @@ pub struct Material {
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    pub unlit: bool,
     pub name: Option<String>,
 }
 
@@ -38,6 +39,7 @@ impl Material {
         alpha_mode: AlphaMode::Opaque,
         alpha_cutoff: 0.5,
         double_sided: false,
+        unlit: false,
         name: None,
     };
 }
@@ -64,6 +66,7 @@ impl TryFrom<gltf::Material<'_>> for Material {
             alpha_mode: material.alpha_mode(),
             alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
             double_sided: material.double_sided(),
+            unlit: material.unlit(),
             name: material.name().map(str::to_string),
         })
     }

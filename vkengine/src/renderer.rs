@@ -503,6 +503,12 @@ impl MaterialData {
         const DISABLE_NORMAL_MAP: u32 = 1 << 5;
         self.uv_sets = (self.uv_sets & !DISABLE_NORMAL_MAP) | (u32::from(!enabled) * DISABLE_NORMAL_MAP);
     }
+
+    /// Include the emissive term in the unlit shader, as used by glTF points and lines without normals.
+    pub fn set_unlit_emissive_enabled(&mut self, enabled: bool) {
+        const UNLIT_BASE_COLOR_ONLY: u32 = 1 << 6;
+        self.uv_sets = (self.uv_sets & !UNLIT_BASE_COLOR_ONLY) | (u32::from(!enabled) * UNLIT_BASE_COLOR_ONLY);
+    }
 }
 
 // Match the std140 UvTransform and MaterialUvTransforms in pbr.vert.glsl.

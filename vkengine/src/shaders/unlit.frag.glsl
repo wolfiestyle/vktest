@@ -20,7 +20,10 @@ vec3 linearToSrgb(vec3 color) {
 
 void main() {
     vec4 baseColor = texture(texColor, uvColor) * material.base_color * fragColor;
-    vec3 color = baseColor.rgb + texture(texEmissive, uvEmissive).rgb * material.emissive;
+    vec3 color = baseColor.rgb;
+    if (unlitEmissiveEnabled()) {
+        color += texture(texEmissive, uvEmissive).rgb * material.emissive;
+    }
     // sRGB attachments encode linear RGB on write.
     outColor = vec4(targetIsSrgb ? color : linearToSrgb(color), baseColor.a);
 }

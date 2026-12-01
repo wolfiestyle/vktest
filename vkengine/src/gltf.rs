@@ -347,15 +347,16 @@ impl LightData {
 impl MeshRenderData {
     pub fn from_gltf(prims: &gltf_import::Primitives, material: &gltf_import::Material, descriptor: vk::DescriptorSet) -> Self {
         let is_triangle = prims.mode == PrimitiveMode::Triangles;
-        let shading = if is_triangle || prims.attributes.normal {
-            MeshShading::Pbr
-        } else {
+        let shading = if material.unlit || (!is_triangle && !prims.attributes.normal) {
             MeshShading::Unlit
+        } else {
+            MeshShading::Pbr
         };
         let mut material_data = MaterialData::from_gltf(material);
         material_data.set_normal_map_enabled(
             shading == MeshShading::Pbr && material.normal_tex.is_some() && (is_triangle || prims.attributes.tangent),
         );
+        material_data.set_unlit_emissive_enabled(!material.unlit);
         Self {
             index_offset: prims.index_offset,
             index_count: prims.index_count,
@@ -440,6 +441,46 @@ mod tests {
                 expected_material.set_normal_map_enabled(normal_map);
                 assert_eq!(draw.material_data.uv_sets, expected_material.uv_sets);
             }
+        }
+    }
+
+    #[test]
+    fn required_unlit_material_uses_base_color_only_for_every_topology() {
+        let document = GltfData::from_memory(
+            br#"{
+                "asset": { "version": "2.0" },
+                "extensionsUsed": ["KHR_materials_unlit"],
+                "extensionsRequired": ["KHR_materials_unlit"],
+                "materials": [{
+                    "extensions": { "KHR_materials_unlit": {} },
+                    "emissiveFactor": [1, 0, 0]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let material = &document.materials[0];
+        assert!(material.unlit);
+        let mut expected_material = MaterialData::from_gltf(material);
+        expected_material.set_normal_map_enabled(false);
+        expected_material.set_unlit_emissive_enabled(false);
+
+        for mode in [PrimitiveMode::Points, PrimitiveMode::Lines, PrimitiveMode::Triangles] {
+            let primitive = Primitives {
+                index_offset: 0,
+                index_count: 3,
+                vertex_offset: 0,
+                vertex_count: 3,
+                mode,
+                attributes: VertexAttribs {
+                    normal: true,
+                    tangent: true,
+                    ..VertexAttribs::default()
+                },
+                material: None,
+            };
+            let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null());
+            assert_eq!(draw.pipeline_key(), (primitive_topology(mode), MeshShading::Unlit));
+            assert_eq!(draw.material_data.uv_sets, expected_material.uv_sets);
         }
     }
 
