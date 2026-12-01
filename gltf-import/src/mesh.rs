@@ -54,6 +54,8 @@ pub struct Primitives {
     pub vertex_count: u32,
     /// Topology of the imported index buffer. Strips, loops, and fans are expanded into lists.
     pub mode: PrimitiveMode,
+    /// Attributes supplied by the asset, before the importer fills missing data.
+    pub attributes: VertexAttribs,
     pub material: Option<MaterialId>,
 }
 
@@ -238,6 +240,7 @@ impl MeshData {
             vertex_offset: vert_offset as u32,
             vertex_count,
             mode: prims.mode,
+            attributes: prims.attributes,
             material: prims.material,
         });
     }
@@ -248,6 +251,7 @@ pub struct MeshId(pub usize);
 
 struct PrimData {
     mode: PrimitiveMode,
+    attributes: VertexAttribs,
     material: Option<MaterialId>,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -379,6 +383,7 @@ impl PrimData {
 
         let mut primdata = Self {
             mode,
+            attributes: attribs,
             material,
             positions,
             normals,

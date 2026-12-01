@@ -31,12 +31,7 @@ layout(set = 1, binding = 2) uniform sampler2D texNormal;
 layout(set = 1, binding = 3) uniform sampler2D texEmissive;
 layout(set = 1, binding = 4) uniform sampler2D texOcclusion;
 
-layout(push_constant) uniform PushConstants {
-    vec4 base_color;
-    vec4 base_pbr; // .w = normal_scale
-    vec3 emissive;
-    uint uv_sets;
-} material;
+#include "mesh_material.inc.glsl"
 
 layout(location = 0) in FragIn {
     vec3 Pos;
@@ -108,15 +103,17 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao) {
 void main() {
     vec4 albedo = texture(texColor, frag.uvColor) * material.base_color * frag.Color;
     vec2 metalrough = texture(texMetalRough, frag.uvMetalRough).bg * material.base_pbr.bg;
-    vec3 normal_map = texture(texNormal, frag.uvNormal).rgb * 2.0 - 1.0;
-    normal_map.xy *= material.base_pbr.w;
     vec3 emissive = texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     float occlusion = (texture(texOcclusion, frag.uvOcclusion).r - 1.0) * material.base_pbr.r + 1.0;
-    vec3 N = normalize(frag.Normal);
-    vec3 T = normalize(frag.Tangent.xyz);
-    T = normalize(T - dot(T, N) * N); // Gram-Schmidt process
-    vec3 B = cross(N, T) * frag.Tangent.w;
-    vec3 normal = normalize(mat3(T, B, N) * normal_map);
+    vec3 normal = normalize(frag.Normal);
+    if (normalMapEnabled()) {
+        vec3 normal_map = texture(texNormal, frag.uvNormal).rgb * 2.0 - 1.0;
+        normal_map.xy *= material.base_pbr.w;
+        vec3 T = normalize(frag.Tangent.xyz);
+        T = normalize(T - dot(T, normal) * normal); // Gram-Schmidt process
+        vec3 B = cross(normal, T) * frag.Tangent.w;
+        normal = normalize(mat3(T, B, normal) * normal_map);
+    }
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion) + emissive;
     vec3 color = tonemapReinhard(radiance);
     outColor = vec4(color, albedo.a);

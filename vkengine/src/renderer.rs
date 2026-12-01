@@ -1,6 +1,7 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkBuffer, VulkanDevice};
 use crate::engine::{CmdBufferRing, DrawPayload, UploadBuffer, VulkanEngine};
+use crate::format::FormatInfo;
 use crate::pipeline::{Pipeline, PipelineMode, Shader};
 use crate::texture::Texture;
 use crate::types::{VkError, VulkanResult};
@@ -15,13 +16,37 @@ use std::mem::size_of;
 use std::slice;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MeshShading {
+    #[default]
+    Pbr,
+    Unlit,
+}
+
+impl MeshShading {
+    fn create_shader(self, device: &Arc<VulkanDevice>) -> VulkanResult<Shader> {
+        match self {
+            Self::Pbr => Shader::new(
+                device,
+                include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl),
+                include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl),
+            ),
+            Self::Unlit => Shader::new(
+                device,
+                include_spirv!("src/shaders/unlit.vert.glsl", vert, glsl),
+                include_spirv!("src/shaders/unlit.frag.glsl", frag, glsl),
+            ),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MeshRenderer<V> {
     device: Arc<VulkanDevice>,
     push_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
-    shader: Shader,
-    pipelines: HashMap<vk::PrimitiveTopology, Pipeline>,
+    shaders: HashMap<MeshShading, Shader>,
+    pipelines: HashMap<(vk::PrimitiveTopology, MeshShading), Pipeline>,
     vertex_buffer: VkBuffer,
     index_buffer: VkBuffer,
     index_type: vk::IndexType,
@@ -49,13 +74,25 @@ impl<V: VertexInput> MeshRenderer<V> {
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
     {
-        let device = engine.device.clone();
+        Self::new_with_pipelines(
+            engine,
+            vertices,
+            indices,
+            transform,
+            topologies.into_iter().map(|topology| (topology, MeshShading::Pbr)),
+        )
+    }
 
-        let shader = Shader::new(
-            &device,
-            include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl),
-            include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl),
-        )?;
+    /// Create only the topology and shading pairs used by this mesh's draws.
+    pub fn new_with_pipelines<I>(
+        engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
+        pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading)>,
+    ) -> VulkanResult<Self>
+    where
+        V: bytemuck::NoUninit,
+        I: IndexInput + bytemuck::NoUninit,
+    {
+        let device = engine.device.clone();
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
         let push_desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
@@ -96,14 +133,19 @@ impl<V: VertexInput> MeshRenderer<V> {
             offset: 0,
             size: size_of::<MaterialData>() as _,
         };
+        let mut shaders = HashMap::new();
         let mut pipelines = HashMap::new();
-        for topology in topologies {
-            if let Entry::Vacant(entry) = pipelines.entry(topology) {
-                entry.insert(Self::build_pipeline(engine, &shader, *push_desc_layout, &push_constants, topology)?);
+        for key in pipeline_keys {
+            if let Entry::Vacant(entry) = pipelines.entry(key) {
+                let shader = match shaders.entry(key.1) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(key.1.create_shader(&device)?),
+                };
+                entry.insert(Self::build_pipeline(engine, shader, *push_desc_layout, &push_constants, key)?);
             }
         }
         if pipelines.is_empty() {
-            return Err(VkError::InvalidArgument("mesh needs at least one primitive topology"));
+            return Err(VkError::InvalidArgument("mesh needs at least one draw pipeline"));
         }
 
         let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
@@ -122,7 +164,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             device,
             push_desc_layout,
             push_constants,
-            shader,
+            shaders,
             pipelines,
             vertex_buffer,
             index_buffer,
@@ -137,8 +179,13 @@ impl<V: VertexInput> MeshRenderer<V> {
     pub fn render(
         &mut self, engine: &VulkanEngine, submeshes: &[MeshRenderData], irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<DrawPayload> {
-        if submeshes.iter().any(|primitive| !self.pipelines.contains_key(&primitive.topology)) {
-            return Err(VkError::InvalidArgument("mesh draw uses a topology without a pipeline"));
+        if submeshes
+            .iter()
+            .any(|primitive| !self.pipelines.contains_key(&primitive.pipeline_key()))
+        {
+            return Err(VkError::InvalidArgument(
+                "mesh draw uses a topology and shading combination without a pipeline",
+            ));
         }
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
@@ -146,8 +193,8 @@ impl<V: VertexInput> MeshRenderer<V> {
         let Some(first) = submeshes.first() else {
             return Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?));
         };
-        // The topology variants use identical descriptor layouts and push constant ranges.
-        let layout = *self.pipelines[&first.topology].layout;
+        // All mesh pipelines use identical descriptor layouts and push constant ranges.
+        let layout = *self.pipelines[&first.pipeline_key()].layout;
         let ubo = self.calc_uniforms(engine);
         self.obj_uniforms.map(engine)?.write_object(&ubo, 0);
         let front_face = if ubo.model_orientation < 0.0 {
@@ -198,13 +245,14 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.device
                 .cmd_bind_index_buffer(cmd_buffer, self.index_buffer.handle, 0, self.index_type);
 
-            let mut current_topology = None;
+            let mut current_pipeline = None;
             for submesh in submeshes {
-                if current_topology != Some(submesh.topology) {
-                    let pipeline = &self.pipelines[&submesh.topology];
+                let key = submesh.pipeline_key();
+                if current_pipeline != Some(key) {
+                    let pipeline = &self.pipelines[&key];
                     self.device
                         .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **pipeline);
-                    current_topology = Some(submesh.topology);
+                    current_pipeline = Some(key);
                 }
                 self.device.cmd_bind_descriptor_sets(
                     cmd_buffer,
@@ -258,9 +306,9 @@ impl<V: VertexInput> MeshRenderer<V> {
         self.pipelines = self
             .pipelines
             .keys()
-            .map(|&topology| {
-                let pipeline = Self::build_pipeline(engine, &self.shader, *self.push_desc_layout, &self.push_constants, topology)?;
-                Ok((topology, pipeline))
+            .map(|&key| {
+                let pipeline = Self::build_pipeline(engine, &self.shaders[&key.1], *self.push_desc_layout, &self.push_constants, key)?;
+                Ok((key, pipeline))
             })
             .collect::<VulkanResult<_>>()?;
         Ok(())
@@ -268,16 +316,29 @@ impl<V: VertexInput> MeshRenderer<V> {
 
     fn build_pipeline(
         engine: &VulkanEngine, shader: &Shader, push_desc_layout: vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
-        topology: vk::PrimitiveTopology,
+        (topology, shading): (vk::PrimitiveTopology, MeshShading),
     ) -> VulkanResult<Pipeline> {
-        Pipeline::builder_graphics(shader)
+        let layouts = [push_desc_layout, engine.pbr_desc_layout()];
+        let mut builder = Pipeline::builder_graphics(shader)
             .vertex_input::<V>()
             .dynamic_front_face()
             .topology(topology)
-            .descriptor_layouts(&[push_desc_layout, engine.pbr_desc_layout()])
+            .descriptor_layouts(&layouts)
             .push_constants(slice::from_ref(push_constants))
-            .render_to_swapchain(&engine.swapchain)
-            .build(engine)
+            .render_to_swapchain(&engine.swapchain);
+        if shading == MeshShading::Unlit {
+            builder.attrib_desc.retain(|attribute| matches!(attribute.location, 0 | 3..=5));
+            let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(engine.swapchain.format));
+            let specialization = vk::SpecializationMapEntry {
+                constant_id: 0,
+                offset: 0,
+                size: size_of::<vk::Bool32>(),
+            };
+            return builder
+                .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb))
+                .build(engine);
+        }
+        builder.build(engine)
     }
 }
 
@@ -295,8 +356,15 @@ pub struct MeshRenderData {
     pub index_count: u32,
     pub vertex_offset: u32,
     pub topology: vk::PrimitiveTopology,
+    pub shading: MeshShading,
     pub descriptor: vk::DescriptorSet,
     pub material_data: MaterialData,
+}
+
+impl MeshRenderData {
+    pub(crate) fn pipeline_key(&self) -> (vk::PrimitiveTopology, MeshShading) {
+        (self.topology, self.shading)
+    }
 }
 
 #[repr(C)]
@@ -426,7 +494,15 @@ pub struct MaterialData {
     pub base_pbr: Vec3,
     pub normal_scale: f32,
     pub emissive: Vec3,
+    /// UV selectors in bits 0–4. Higher bits are reserved for draw flags.
     pub uv_sets: u32,
+}
+
+impl MaterialData {
+    pub fn set_normal_map_enabled(&mut self, enabled: bool) {
+        const DISABLE_NORMAL_MAP: u32 = 1 << 5;
+        self.uv_sets = (self.uv_sets & !DISABLE_NORMAL_MAP) | (u32::from(!enabled) * DISABLE_NORMAL_MAP);
+    }
 }
 
 // Match the std140 UvTransform and MaterialUvTransforms in pbr.vert.glsl.

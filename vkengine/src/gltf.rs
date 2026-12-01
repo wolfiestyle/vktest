@@ -1,4 +1,4 @@
-//! Import and upload glTF models for the engine's PBR renderer.
+//! Import and upload glTF models for the engine's mesh renderer.
 
 mod basis_texture;
 
@@ -7,8 +7,8 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::VkBuffer;
 use crate::renderer::MaterialUvTransforms;
 use crate::{
-    Camera, DrawPayload, LightData, MaterialData, MeshRenderData, MeshRenderer, SamplerOptions, Texture, VkError, VulkanEngine,
-    VulkanResult,
+    Camera, DrawPayload, LightData, MaterialData, MeshRenderData, MeshRenderer, MeshShading, SamplerOptions, Texture, VkError,
+    VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -49,8 +49,7 @@ impl GltfModel {
             for node in scene.nodes(gltf) {
                 if let Some(id) = node.mesh {
                     let mesh = &gltf[id];
-                    let renderer = MeshRenderer::from_gltf(engine, mesh, node.transform)?;
-                    let primitives = mesh
+                    let primitives: Vec<_> = mesh
                         .primitives
                         .iter()
                         .map(|primitive| {
@@ -59,6 +58,7 @@ impl GltfModel {
                             MeshRenderData::from_gltf(primitive, material, descriptor)
                         })
                         .collect();
+                    let renderer = MeshRenderer::from_gltf(engine, mesh, node.transform, &primitives)?;
                     loaded.meshes.push(GltfMesh {
                         renderer,
                         primitives,
@@ -107,12 +107,12 @@ impl GltfMesh {
 }
 
 impl MeshRenderer<Vertex> {
-    /// Upload a glTF mesh with its imported 16-bit or 32-bit index width.
-    pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A) -> VulkanResult<Self> {
-        let topologies = mesh.primitives.iter().map(|primitive| primitive_topology(primitive.mode));
+    /// Upload a glTF mesh and create the pipelines required by its resolved draws.
+    pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A, draws: &[MeshRenderData]) -> VulkanResult<Self> {
+        let pipeline_keys = draws.iter().map(MeshRenderData::pipeline_key);
         match &mesh.indices {
-            Indices::U16(indices) => Self::new_with_topologies(engine, &mesh.vertices, indices, transform, topologies),
-            Indices::U32(indices) => Self::new_with_topologies(engine, &mesh.vertices, indices, transform, topologies),
+            Indices::U16(indices) => Self::new_with_pipelines(engine, &mesh.vertices, indices, transform, pipeline_keys),
+            Indices::U32(indices) => Self::new_with_pipelines(engine, &mesh.vertices, indices, transform, pipeline_keys),
         }
     }
 }
@@ -346,13 +346,24 @@ impl LightData {
 
 impl MeshRenderData {
     pub fn from_gltf(prims: &gltf_import::Primitives, material: &gltf_import::Material, descriptor: vk::DescriptorSet) -> Self {
+        let is_triangle = prims.mode == PrimitiveMode::Triangles;
+        let shading = if is_triangle || prims.attributes.normal {
+            MeshShading::Pbr
+        } else {
+            MeshShading::Unlit
+        };
+        let mut material_data = MaterialData::from_gltf(material);
+        material_data.set_normal_map_enabled(
+            shading == MeshShading::Pbr && material.normal_tex.is_some() && (is_triangle || prims.attributes.tangent),
+        );
         Self {
             index_offset: prims.index_offset,
             index_count: prims.index_count,
             vertex_offset: prims.vertex_offset,
             topology: primitive_topology(prims.mode),
+            shading,
             descriptor,
-            material_data: MaterialData::from_gltf(material),
+            material_data,
         }
     }
 }
@@ -395,7 +406,42 @@ impl MaterialData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gltf_import::GltfData;
+    use gltf_import::{GltfData, Primitives, TextureInfo, VertexAttribs};
+
+    #[test]
+    fn point_and_line_shading_depends_on_authored_attributes_per_draw() {
+        let material = Material {
+            normal_tex: Some(TextureInfo::new(0, 1)),
+            ..Material::DEFAULT
+        };
+        for mode in [PrimitiveMode::Points, PrimitiveMode::Lines] {
+            for (normal, tangent, shading, normal_map) in [
+                (false, false, MeshShading::Unlit, false),
+                (false, true, MeshShading::Unlit, false),
+                (true, false, MeshShading::Pbr, false),
+                (true, true, MeshShading::Pbr, true),
+            ] {
+                let primitive = Primitives {
+                    index_offset: 0,
+                    index_count: 2,
+                    vertex_offset: 0,
+                    vertex_count: 2,
+                    mode,
+                    attributes: VertexAttribs {
+                        normal,
+                        tangent,
+                        ..VertexAttribs::default()
+                    },
+                    material: None,
+                };
+                let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null());
+                assert_eq!(draw.pipeline_key(), (primitive_topology(mode), shading));
+                let mut expected_material = MaterialData::from_gltf(&material);
+                expected_material.set_normal_map_enabled(normal_map);
+                assert_eq!(draw.material_data.uv_sets, expected_material.uv_sets);
+            }
+        }
+    }
 
     #[test]
     fn resolves_required_and_optional_webp_with_core_fallback() {
