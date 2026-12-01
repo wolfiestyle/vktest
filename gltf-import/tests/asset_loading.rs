@@ -198,3 +198,36 @@ fn reports_an_out_of_range_basis_image_index() {
         Err(ImportError::InvalidTexture { texture: 0, reason }) if reason.contains("9")
     ));
 }
+
+#[test]
+fn imports_required_texture_transforms_per_material_slot() {
+    let model = br#"{
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_texture_transform"],
+        "extensionsRequired": ["KHR_texture_transform"],
+        "images": [{"uri": "data:image/png;base64,"}],
+        "textures": [{"source": 0}],
+        "materials": [{
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"scale": [30, 30]}}},
+                "metallicRoughnessTexture": {"index": 0, "texCoord": 1}
+            },
+            "normalTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"texCoord": 1, "offset": [0, 1.5], "scale": [1, 4]}}},
+            "occlusionTexture": {"index": 0, "texCoord": 1, "extensions": {"KHR_texture_transform": {"texCoord": 0, "rotation": 0.5}}},
+            "emissiveTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.25, 0.75]}}}
+        }]
+    }"#;
+    let data = GltfData::from_memory(model).unwrap();
+    let material = &data.materials[0];
+    assert_eq!(material.color_tex.unwrap().transform.scale, [30.0, 30.0]);
+    assert_eq!(material.metallic_roughness_tex.unwrap(), gltf_import::TextureInfo::new(0, 1));
+    let normal = material.normal_tex.unwrap();
+    assert_eq!(normal.uv_set, 1);
+    assert_eq!(normal.transform.offset, [0.0, 1.5]);
+    assert_eq!(normal.transform.scale, [1.0, 4.0]);
+    let occlusion = material.occlusion_tex.unwrap();
+    assert_eq!(occlusion.uv_set, 0);
+    assert_eq!(occlusion.transform.rotation, 0.5);
+    assert_eq!(occlusion.transform.scale, [1.0, 1.0]);
+    assert_eq!(material.emissive_tex.unwrap().transform.offset, [0.25, 0.75]);
+}

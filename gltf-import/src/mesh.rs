@@ -1,5 +1,5 @@
 use crate::import::BufferData;
-use crate::material::MaterialId;
+use crate::material::{Material, MaterialId};
 use crate::types::{ImportError, ImportResult};
 use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use glam::{Vec3, Vec3A};
@@ -80,14 +80,14 @@ pub struct MeshData {
 }
 
 impl MeshData {
-    pub(crate) fn import_meshes(document: &gltf::Document, buffers: &[BufferData]) -> ImportResult<Vec<Self>> {
+    pub(crate) fn import_meshes(document: &gltf::Document, buffers: &[BufferData], materials: &[Material]) -> ImportResult<Vec<Self>> {
         let meshes = std::thread::scope(|scope| {
             let threads: Vec<_> = document
                 .meshes()
                 .map(|mesh| {
                     let mesh_id = mesh.index();
                     mesh.primitives()
-                        .map(|prim| scope.spawn(move || PrimData::read_primitive(buffers, mesh_id, prim)))
+                        .map(|prim| scope.spawn(move || PrimData::read_primitive(buffers, materials, mesh_id, prim)))
                         .collect::<Vec<_>>()
                 })
                 .collect();
@@ -172,12 +172,13 @@ struct PrimData {
     tangents: Vec<[f32; 4]>,
     texcoords0: Vec<[f32; 2]>,
     texcoords1: Vec<[f32; 2]>,
+    tangent_uv_set: u32,
     colors: Vec<[u8; 4]>,
     indices: Vec<u32>,
 }
 
 impl PrimData {
-    fn read_primitive(buffers: &[BufferData], mesh: usize, prim: gltf::mesh::Primitive) -> ImportResult<Self> {
+    fn read_primitive(buffers: &[BufferData], materials: &[Material], mesh: usize, prim: gltf::mesh::Primitive) -> ImportResult<Self> {
         let invalid = |reason| ImportError::InvalidPrimitive {
             mesh,
             primitive: prim.index(),
@@ -206,6 +207,25 @@ impl PrimData {
         }
         let mode = prim.mode();
         let material = prim.material().index().map(MaterialId);
+        let material_data = material.map(|id| &materials[id.0]).unwrap_or(&Material::DEFAULT);
+        for (slot, texture) in [
+            ("base color", material_data.color_tex),
+            ("metallic-roughness", material_data.metallic_roughness_tex),
+            ("normal", material_data.normal_tex),
+            ("emissive", material_data.emissive_tex),
+            ("occlusion", material_data.occlusion_tex),
+        ] {
+            if let Some(texture) = texture {
+                let uv_set = texture.uv_set;
+                if uv_set >= Vertex::NUM_UVS {
+                    return Err(invalid(format!("{slot} texture selects unsupported TEXCOORD_{uv_set}")));
+                }
+                if prim.get(&Semantic::TexCoords(uv_set)).is_none() {
+                    return Err(invalid(format!("{slot} texture requires missing TEXCOORD_{uv_set}")));
+                }
+            }
+        }
+        let tangent_uv_set = material_data.normal_tex.map_or(0, |texture| texture.uv_set);
 
         let reader = prim.reader(|buffer| buffers.get(buffer.index()).map(|buf| buf.data.as_slice()));
 
@@ -278,6 +298,7 @@ impl PrimData {
             tangents,
             texcoords0,
             texcoords1,
+            tangent_uv_set,
             colors,
             indices,
         };
@@ -296,7 +317,7 @@ impl PrimData {
         }
 
         if mode == Mode::Triangles && !attribs.tangent {
-            if attribs.texcoord == 0 {
+            if prim.get(&Semantic::TexCoords(tangent_uv_set)).is_none() {
                 eprintln!("Generating improvised tangents for {vert_count} vertices");
                 primdata.generate_tangents_fallback();
             } else {
@@ -338,7 +359,12 @@ impl Geometry for PrimData {
     }
 
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
-        self.texcoords0[self.indices[face * 3 + vert] as usize]
+        let texcoords = if self.tangent_uv_set == 1 {
+            &self.texcoords1
+        } else {
+            &self.texcoords0
+        };
+        texcoords[self.indices[face * 3 + vert] as usize]
     }
 
     fn set_tangent(&mut self, tangent_space: Option<TangentSpace>, face: usize, vert: usize) {

@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn packs_each_material_texture_uv_set_into_its_shader_bit() {
-        let uv1 = Some(TextureInfo { id: 9, uv_set: 1 });
+        let uv1 = Some(TextureInfo::new(9, 1));
         for (material, expected) in [
             (Material::DEFAULT, 0b00000),
             (
@@ -593,7 +593,7 @@ mod tests {
             assert_eq!(MaterialData::from_gltf(&material).uv_sets, expected, "{material:?}");
         }
         let material = Material {
-            color_tex: Some(TextureInfo { id: 9, uv_set: 0 }),
+            color_tex: Some(TextureInfo::new(9, 0)),
             normal_tex: uv1,
             occlusion_tex: uv1,
             ..Material::DEFAULT

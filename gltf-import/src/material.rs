@@ -1,4 +1,5 @@
 use crate::types::{ImportError, ImportResult};
+use gltf::json::{Value, deserialize::from_value, extensions::texture::TextureTransform};
 use gltf::material::{AlphaMode, NormalTexture, OcclusionTexture};
 use gltf::texture::{MagFilter, MinFilter, WrappingMode};
 
@@ -41,12 +42,14 @@ impl Material {
     };
 }
 
-impl From<gltf::Material<'_>> for Material {
-    fn from(material: gltf::Material) -> Self {
+impl TryFrom<gltf::Material<'_>> for Material {
+    type Error = ImportError;
+
+    fn try_from(material: gltf::Material) -> ImportResult<Self> {
         let pbr = material.pbr_metallic_roughness();
         let normal_info = material.normal_texture();
         let occl_info = material.occlusion_texture();
-        Self {
+        Ok(Self {
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
@@ -55,14 +58,14 @@ impl From<gltf::Material<'_>> for Material {
             occlusion_strength: occl_info.as_ref().map(OcclusionTexture::strength).unwrap_or(1.0),
             color_tex: pbr.base_color_texture().map(From::from),
             metallic_roughness_tex: pbr.metallic_roughness_texture().map(From::from),
-            normal_tex: normal_info.map(From::from),
-            occlusion_tex: occl_info.map(From::from),
+            normal_tex: normal_info.map(TextureInfo::try_from).transpose()?,
+            occlusion_tex: occl_info.map(TextureInfo::try_from).transpose()?,
             emissive_tex: material.emissive_texture().map(From::from),
             alpha_mode: material.alpha_mode(),
             alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
             double_sided: material.double_sided(),
             name: material.name().map(str::to_string),
-        }
+        })
     }
 }
 
@@ -76,36 +79,98 @@ impl Default for Material {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MaterialId(pub usize);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UvTransform {
+    pub offset: [f32; 2],
+    pub rotation: f32,
+    pub scale: [f32; 2],
+}
+
+impl UvTransform {
+    pub const IDENTITY: Self = Self {
+        offset: [0.0; 2],
+        rotation: 0.0,
+        scale: [1.0; 2],
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextureInfo {
     pub id: usize,
     pub uv_set: u32,
+    pub transform: UvTransform,
+}
+
+impl TextureInfo {
+    pub const fn new(id: usize, uv_set: u32) -> Self {
+        Self {
+            id,
+            uv_set,
+            transform: UvTransform::IDENTITY,
+        }
+    }
+
+    // NormalTexture and OcclusionTexture expose this extension as raw JSON.
+    fn with_transform(id: usize, uv_set: u32, extension: Option<&Value>) -> ImportResult<Self> {
+        let Some(extension) = extension else {
+            return Ok(Self::new(id, uv_set));
+        };
+        let transform: TextureTransform = from_value(extension.clone()).map_err(|err| ImportError::InvalidTexture {
+            texture: id,
+            reason: format!("invalid KHR_texture_transform: {err}"),
+        })?;
+        Ok(Self {
+            id,
+            uv_set: transform.tex_coord.unwrap_or(uv_set),
+            transform: UvTransform {
+                offset: transform.offset.0,
+                rotation: transform.rotation.0,
+                scale: transform.scale.0,
+            },
+        })
+    }
 }
 
 impl From<gltf::texture::Info<'_>> for TextureInfo {
     fn from(info: gltf::texture::Info) -> Self {
-        Self {
-            id: info.texture().index(),
-            uv_set: info.tex_coord(),
+        let id = info.texture().index();
+        let uv_set = info.tex_coord();
+        match info.texture_transform() {
+            Some(transform) => Self {
+                id,
+                uv_set: transform.tex_coord().unwrap_or(uv_set),
+                transform: UvTransform {
+                    offset: transform.offset(),
+                    rotation: transform.rotation(),
+                    scale: transform.scale(),
+                },
+            },
+            None => Self::new(id, uv_set),
         }
     }
 }
 
-impl From<gltf::material::NormalTexture<'_>> for TextureInfo {
-    fn from(info: gltf::material::NormalTexture) -> Self {
-        Self {
-            id: info.texture().index(),
-            uv_set: info.tex_coord(),
-        }
+impl TryFrom<NormalTexture<'_>> for TextureInfo {
+    type Error = ImportError;
+
+    fn try_from(info: NormalTexture<'_>) -> ImportResult<Self> {
+        Self::with_transform(
+            info.texture().index(),
+            info.tex_coord(),
+            info.extension_value("KHR_texture_transform"),
+        )
     }
 }
 
-impl From<gltf::material::OcclusionTexture<'_>> for TextureInfo {
-    fn from(info: gltf::material::OcclusionTexture) -> Self {
-        Self {
-            id: info.texture().index(),
-            uv_set: info.tex_coord(),
-        }
+impl TryFrom<OcclusionTexture<'_>> for TextureInfo {
+    type Error = ImportError;
+
+    fn try_from(info: OcclusionTexture<'_>) -> ImportResult<Self> {
+        Self::with_transform(
+            info.texture().index(),
+            info.tex_coord(),
+            info.extension_value("KHR_texture_transform"),
+        )
     }
 }
 

@@ -54,8 +54,12 @@ impl GltfData {
             .collect::<ImportResult<_>>()?;
         let buffers = BufferData::import_buffers(&gltf.document, gltf.blob, base_path)?;
         let images = Image::import_images(&gltf.document, &buffers, base_path);
-        let meshes = MeshData::import_meshes(&gltf.document, &buffers)?;
-        let materials = gltf.document.materials().map(From::from).collect();
+        let materials = gltf
+            .document
+            .materials()
+            .map(Material::try_from)
+            .collect::<ImportResult<Vec<_>>>()?;
+        let meshes = MeshData::import_meshes(&gltf.document, &buffers, &materials)?;
         let nodes = gltf.document.nodes().map(From::from).collect();
         let scenes = gltf.document.scenes().map(From::from).collect();
         let cameras = gltf.document.cameras().map(From::from).collect();
