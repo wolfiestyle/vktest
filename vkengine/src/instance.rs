@@ -11,13 +11,12 @@ use std::mem::ManuallyDrop;
 
 const VALIDATION_ENABLED: bool = cfg!(debug_assertions);
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
-const DEVICE_EXTENSIONS: [(&CStr, bool); 4] = [
+const DEVICE_EXTENSIONS: [(&CStr, bool); 3] = [
     (khr::swapchain::NAME, true),
     (khr::portability_subset::NAME, false),
-    (khr::dynamic_rendering::NAME, true),
     (khr::push_descriptor::NAME, true),
 ];
-const VULKAN_VERSION: u32 = vk::API_VERSION_1_2;
+const VULKAN_VERSION: u32 = vk::API_VERSION_1_3;
 
 pub(crate) struct VulkanInstance {
     entry: ash::Entry,
@@ -172,32 +171,37 @@ impl VulkanInstance {
 
     fn query_device_feature_support(&self, phys_dev: vk::PhysicalDevice, surface: vk::SurfaceKHR) -> VulkanResult<DeviceInfo> {
         // device info
+        let props = unsafe { self.instance.get_physical_device_properties(phys_dev) };
+        let dev_type = props.device_type.into();
+        let name = props.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
+        if props.api_version < VULKAN_VERSION {
+            eprintln!(
+                "Device '{name}' supports Vulkan {}, but Vulkan {} is required",
+                VkVersion(props.api_version),
+                VkVersion(VULKAN_VERSION)
+            );
+            return Err(VkError::UnsuitableDevice);
+        }
         let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
-        let mut props = vk::PhysicalDeviceProperties2 {
-            p_next: &mut driver_props as *mut vk::PhysicalDeviceDriverProperties as *mut _, // FIXME: workaround for .push_next() holding mut borrow to driver_props
-            ..Default::default()
-        };
-        unsafe { self.instance.get_physical_device_properties2(phys_dev, &mut props) };
-        let dev_type = props.properties.device_type.into();
-        let name = props
-            .properties
-            .device_name_as_c_str()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        unsafe {
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+            self.instance.get_physical_device_properties2(phys_dev, &mut props2);
+        }
         let driver = [
             driver_props.driver_name_as_c_str().unwrap_or_default().to_string_lossy(),
             driver_props.driver_info_as_c_str().unwrap_or_default().to_string_lossy(),
         ]
         .join(" ");
-        let limits = &props.properties.limits;
+        let limits = &props.limits;
         let msaa_support = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
 
         // features
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut portability = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut features12)
+            .push_next(&mut features13)
             .push_next(&mut portability);
         unsafe { self.instance.get_physical_device_features2(phys_dev, &mut features) };
         let texture_compression_bc = features.features.texture_compression_bc != vk::FALSE;
@@ -217,6 +221,10 @@ impl VulkanInstance {
         }
         if features12.host_query_reset == vk::FALSE {
             eprintln!("Device '{name}' doesn't support host query reset");
+            return Err(VkError::UnsuitableDevice);
+        }
+        if features13.dynamic_rendering == vk::FALSE {
+            eprintln!("Device '{name}' doesn't support dynamic rendering");
             return Err(VkError::UnsuitableDevice);
         }
 
@@ -345,6 +353,7 @@ impl VulkanInstance {
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
             .host_query_reset(true);
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
 
         let extensions: Vec<_> = DEVICE_EXTENSIONS
             .into_iter()
@@ -357,7 +366,6 @@ impl VulkanInstance {
             .map(CStr::as_ptr)
             .collect();
 
-        let mut dyn_render_enable = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
         let mut portability_feats = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default().image_view_format_swizzle(true);
 
         let mut device_ci = vk::DeviceCreateInfo::default()
@@ -365,7 +373,7 @@ impl VulkanInstance {
             .enabled_features(&features)
             .enabled_extension_names(&extensions)
             .push_next(&mut features12)
-            .push_next(&mut dyn_render_enable);
+            .push_next(&mut features13);
 
         if dev_info.extensions.contains(khr::portability_subset::NAME) {
             device_ci = device_ci.push_next(&mut portability_feats);

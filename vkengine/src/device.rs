@@ -24,7 +24,6 @@ pub struct VulkanDevice {
     onetime_pool: vk::CommandPool,
     onetime_fence: vk::Fence,
     pub swapchain_fn: khr::swapchain::Device,
-    pub dynrender_fn: khr::dynamic_rendering::Device,
     pub pushdesc_fn: khr::push_descriptor::Device,
     allocator: ManuallyDrop<Mutex<Allocator>>,
     #[cfg(debug_assertions)]
@@ -48,7 +47,6 @@ impl VulkanDevice {
         let graphics_queue = unsafe { device.get_device_queue(dev_info.graphics_idx, 0) };
         let present_queue = unsafe { device.get_device_queue(dev_info.present_idx, 0) };
         let swapchain_fn = khr::swapchain::Device::new(&instance, &device);
-        let dynrender_fn = khr::dynamic_rendering::Device::new(&instance, &device);
         let pushdesc_fn = khr::push_descriptor::Device::new(&instance, &device);
 
         let transfer_pool = guard_device_handle(
@@ -85,7 +83,6 @@ impl VulkanDevice {
             onetime_pool: transfer_pool,
             onetime_fence: transfer_fence,
             swapchain_fn,
-            dynrender_fn,
             pushdesc_fn,
             allocator: ManuallyDrop::new(allocator.into()),
         };

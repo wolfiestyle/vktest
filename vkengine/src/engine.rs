@@ -520,11 +520,11 @@ impl VulkanEngine {
         unsafe {
             self.device
                 .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *frame.time_query, 0);
-            self.device.dynrender_fn.cmd_begin_rendering(cmd_buffer, &render_info);
+            self.device.cmd_begin_rendering(cmd_buffer, &render_info);
             for cmdbuf in draw_cmds {
                 self.device.cmd_execute_commands(cmd_buffer, slice::from_ref(&cmdbuf.cmd_buffer));
             }
-            self.device.dynrender_fn.cmd_end_rendering(cmd_buffer);
+            self.device.cmd_end_rendering(cmd_buffer);
             self.device
                 .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *frame.time_query, 1);
             self.device.transition_image_layout(
