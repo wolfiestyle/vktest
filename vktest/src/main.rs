@@ -1,11 +1,11 @@
 use clap::Parser;
-use gltf_import::{GltfData, Indices, LightType, Material, Vertex};
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use vkengine::gltf::{GltfModel, import::GltfData};
 use vkengine::gui::{UiRenderer, egui};
-use vkengine::{Baker, Camera, CameraController, LightData, MeshRenderData, MeshRenderer, SkyboxRenderer, Texture, VkError, VulkanEngine};
+use vkengine::{Baker, CameraController, LightType, SkyboxRenderer, Texture, VkError, VulkanEngine};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::EventLoop;
@@ -22,18 +22,13 @@ struct Arguments {
     skybox_size: Option<u32>,
 }
 
-#[derive(Debug)]
-pub struct MeshNode {
-    renderer: MeshRenderer<Vertex>,
-    slices: Vec<MeshRenderData>,
-    name: String,
-    enabled: bool,
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Arguments::parse();
 
     let gltf = GltfData::from_file(args.model.unwrap_or_else(|| "data/model.glb".into()))?;
+    if gltf.scenes.is_empty() {
+        return Err(VkError::EngineError("glTF model has no scenes").into());
+    }
     println!(
         "loaded model: meshes: {} images: {}, materials: {} cameras: {}, lights: {}",
         gltf.meshes.len(),
@@ -42,7 +37,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         gltf.cameras.len(),
         gltf.lights.len(),
     );
-
     let skybox_img = image::open(args.skybox.unwrap_or_else(|| "data/skybox.exr".into())).unwrap();
 
     let event_loop = EventLoop::new()?;
@@ -57,69 +51,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut vk_app = VulkanEngine::new(&window, "vulkan test", Default::default())?;
 
-    let resources = vk_app.create_resources_for_model(&gltf)?;
-
-    let mut scenes = gltf
-        .scenes
-        .iter()
-        .map(|scene| {
-            scene
-                .nodes(&gltf)
-                .filter_map(|node| node.mesh.map(|mesh_id| (&gltf[mesh_id], node)))
-                .map(|(mesh, node)| {
-                    let slices: Vec<_> = mesh
-                        .primitives
-                        .iter()
-                        .map(|prims| {
-                            let material = prims.material.map(|mat| &gltf[mat]).unwrap_or(&Material::DEFAULT);
-                            let desc_id = prims.material.map(|mat| mat.0 + 1).unwrap_or_default();
-                            MeshRenderData::from_gltf(prims, material, resources.material_desc[desc_id])
-                        })
-                        .collect();
-                    let renderer = match &mesh.indices {
-                        Indices::U16(indices) => MeshRenderer::new(&vk_app, &mesh.vertices, indices, node.transform),
-                        Indices::U32(indices) => MeshRenderer::new(&vk_app, &mesh.vertices, indices, node.transform),
-                    }
-                    .unwrap();
-                    let name = mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0));
-                    MeshNode {
-                        renderer,
-                        slices,
-                        name,
-                        enabled: true,
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-
-    let mut cur_scene = 0;
-
-    let camera_node = gltf
-        .scenes
-        .iter()
-        .find_map(|scene| scene.nodes(&gltf).find(|&node| node.camera.is_some()));
-    if let Some(node) = camera_node {
-        let camera = &gltf[node.camera.unwrap()];
-        vk_app.camera = Camera::from_gltf(camera, node);
+    let mut model = GltfModel::from_gltf(&vk_app, &gltf)?;
+    drop(gltf);
+    let mut cur_scene = model.default_scene.unwrap_or(0);
+    let scene = &model.scenes[cur_scene];
+    let camera = scene
+        .cameras
+        .first()
+        .or_else(|| model.scenes.iter().find_map(|scene| scene.cameras.first()));
+    if let Some(&camera) = camera {
+        vk_app.camera = camera;
     } else {
         vk_app.camera.position = [0.0, 1.0, 2.0].into();
         vk_app.camera.look_at([0.0; 3].into());
     }
     let mut controller = CameraController::new(&vk_app.camera);
-
-    let lights = gltf
-        .scenes
-        .iter()
-        .map(|scene| {
-            scene
-                .nodes(&gltf)
-                .filter_map(|node| node.light.map(|light_id| (&gltf[light_id], node)))
-                .map(|(light, node)| LightData::from_gltf(light, node))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    vk_app.lights = lights[cur_scene].clone();
+    vk_app.lights.clone_from(&scene.lights);
 
     let mut skybox = SkyboxRenderer::new(&vk_app)?;
     let skybox_equirect = Texture::from_dynamicimage(vk_app.device(), &skybox_img, false, false, Default::default())?;
@@ -200,14 +147,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                     vk_app.update();
 
-                    let objects = &mut scenes[cur_scene];
+                    let objects = &mut model.scenes[cur_scene].meshes;
                     draw_buffer.resize_with(objects.len(), || VkError::UnfinishedJob.into());
                     let mut skybox_cmds = VkError::UnfinishedJob.into();
                     let gui_cmds = thread_pool.scoped(|scope| {
                         for (obj, draw_ret) in objects.iter_mut().zip(draw_buffer.iter_mut()) {
                             if obj.enabled {
                                 scope.execute(|| {
-                                    *draw_ret = obj.renderer.render(&vk_app, &obj.slices, &irr_map, &pref_map, &brdf_lut);
+                                    *draw_ret = obj.render(&vk_app, &irr_map, &pref_map, &brdf_lut);
                                 });
                             }
                         }
@@ -287,12 +234,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                             .selected_text(format!("Scene {cur_scene}"))
                             .show_ui(ui, |ui| {
                                 let mut s = cur_scene;
-                                for i in 0..scenes.len() {
+                                for i in 0..model.scenes.len() {
                                     ui.selectable_value(&mut s, i, format!("Scene {i}"));
                                 }
                                 if s != cur_scene {
                                     cur_scene = s;
-                                    vk_app.lights = lights[s].clone();
+                                    vk_app.lights.clone_from(&model.scenes[s].lights);
+                                    num_lights = vk_app.lights.len();
                                 }
                             });
                         ui.label("Camera:");
@@ -385,9 +333,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                             }
                         });
                         ui.add_space(10.0);
-                        ui.collapsing(format!("{} Meshes", scenes[cur_scene].len()), |ui| {
+                        ui.collapsing(format!("{} Meshes", model.scenes[cur_scene].meshes.len()), |ui| {
                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                                for node in &mut scenes[cur_scene] {
+                                for node in &mut model.scenes[cur_scene].meshes {
                                     ui.add(egui::Checkbox::new(&mut node.enabled, &node.name));
                                 }
                             });
@@ -410,8 +358,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             if msaa_samples != vk_app.get_msaa_samples() {
                 match vk_app.set_msaa_samples(msaa_samples) {
                     Ok(()) => {
-                        for scene in &mut scenes {
-                            for mesh in scene {
+                        for scene in &mut model.scenes {
+                            for mesh in &mut scene.meshes {
                                 mesh.renderer.rebuild_pipeline(&vk_app).unwrap();
                             }
                         }
@@ -493,9 +441,10 @@ enum DebugMode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arguments, Camera, CameraController, CameraInput};
+    use super::{Arguments, CameraController, CameraInput};
     use clap::{Parser, error::ErrorKind};
     use std::path::Path;
+    use vkengine::Camera;
     use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
     use winit::keyboard::KeyCode;
 

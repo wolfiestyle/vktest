@@ -106,11 +106,12 @@ impl Texture {
         self.image.device()
     }
 
+    #[cfg(feature = "image")]
     #[allow(unused_assignments)]
     pub fn from_dynamicimage(
-        device: &Arc<VulkanDevice>, image: &gltf_import::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: vk::Sampler,
+        device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: vk::Sampler,
     ) -> VulkanResult<Texture> {
-        use gltf_import::DynamicImage::*;
+        use image::DynamicImage::*;
 
         let mut temp8 = vec![];
         let mut temp16 = vec![];

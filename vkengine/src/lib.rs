@@ -1,5 +1,4 @@
 mod baker;
-mod basis_texture;
 mod camera;
 mod create;
 mod debug;
@@ -19,14 +18,17 @@ pub use baker::Baker;
 pub use camera::{Camera, CameraController};
 pub use create::{CreateFromInfo, VkOwned};
 pub use device::{CubeData, ImageData, VkBuffer, VkImage, VulkanDevice};
-pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, UploadBuffer, VulkanEngine};
+pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, SamplerOptions, UploadBuffer, VulkanEngine};
 pub use format::FormatInfo;
 pub use instance::{DeviceInfo, DeviceSelection, DeviceType};
 pub use pipeline::{ComputePipelineBuilder, GraphicsPipelineBuilder, Pipeline, PipelineMode, Shader};
-pub use renderer::{LightData, MaterialData, MeshRenderData, MeshRenderer, SkyboxRenderer};
+pub use renderer::{LightData, LightType, MaterialData, MeshRenderData, MeshRenderer, SkyboxRenderer};
 pub use texture::{Texture, TextureOptions};
-pub use types::{VkError, VulkanResult};
+pub use types::{VkError, VulkanResult, WindowSize};
 pub use vertex::{IndexInput, VertexInput};
+
+#[cfg(feature = "gltf")]
+pub mod gltf;
 
 #[cfg(feature = "egui")]
 pub mod gui;

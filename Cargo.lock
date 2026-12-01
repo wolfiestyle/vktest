@@ -3392,6 +3392,7 @@ dependencies = [
  "glam",
  "gltf-import",
  "gpu-allocator",
+ "image",
  "inline-spirv",
  "ktx2",
  "raw-window-handle",
@@ -3405,7 +3406,6 @@ name = "vktest"
 version = "0.1.0"
 dependencies = [
  "clap",
- "gltf-import",
  "image",
  "vkengine",
  "winit",

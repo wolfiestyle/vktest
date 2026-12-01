@@ -8,7 +8,6 @@ use crate::vertex::{IndexInput, VertexInput};
 use ash::vk;
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine3A, Mat3, Mat4, Vec3, Vec4};
-use gltf_import::LightType;
 use inline_spirv::include_spirv;
 use std::marker::PhantomData;
 use std::mem::size_of;
@@ -247,18 +246,6 @@ pub struct MeshRenderData {
     pub material_data: MaterialData,
 }
 
-impl MeshRenderData {
-    pub fn from_gltf(prims: &gltf_import::Primitives, material: &gltf_import::Material, descriptor: vk::DescriptorSet) -> Self {
-        Self {
-            index_offset: prims.index_offset,
-            index_count: prims.index_count,
-            vertex_offset: prims.vertex_offset,
-            descriptor,
-            material_data: MaterialData::from_gltf(material),
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct LightData {
@@ -268,6 +255,13 @@ pub struct LightData {
     pub spot_scale: f32,
     pub color: Vec3,
     pub spot_offset: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LightType {
+    Directional,
+    Point,
+    Spot { inner_angle: f32, outer_angle: f32 },
 }
 
 impl LightData {
@@ -307,31 +301,6 @@ impl LightData {
         [spot_scale, spot_offset]
     }
 
-    pub fn from_gltf(light: &gltf_import::Light, node: &gltf_import::Node) -> Self {
-        let pos = Vec3::from(node.transform.translation);
-        let direction = node.transform.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
-        let color = Vec3::from(light.color);
-        match light.type_ {
-            LightType::Directional => LightData {
-                pos,
-                type_: 0.0,
-                direction,
-                color: color * (light.intensity / 683.0), //FIXME: need physical units (blender sets a light with intensity 1 to this value)
-                ..Default::default()
-            },
-            LightType::Point => LightData {
-                pos,
-                type_: 1.0,
-                direction,
-                color: color * light.intensity,
-                ..Default::default()
-            },
-            LightType::Spot { inner_angle, outer_angle } => {
-                LightData::spot(pos, direction, color * light.intensity, inner_angle, outer_angle)
-            }
-        }
-    }
-
     pub fn is_directional(&self) -> bool {
         self.type_ == 0.0
     }
@@ -344,7 +313,7 @@ impl LightData {
         self.spot_scale != 0.0
     }
 
-    pub fn set_type(&mut self, type_: gltf_import::LightType) {
+    pub fn set_type(&mut self, type_: LightType) {
         match type_ {
             LightType::Directional => {
                 self.type_ = 0.0;
@@ -395,9 +364,6 @@ struct ObjectUniforms {
     num_lights: u32,
 }
 
-const UV_BITS: u32 = 1;
-const UV_MASK: u32 = (1 << UV_BITS) - 1;
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct MaterialData {
@@ -406,27 +372,6 @@ pub struct MaterialData {
     pub normal_scale: f32,
     pub emissive: Vec3,
     pub uv_sets: u32,
-}
-
-impl MaterialData {
-    pub fn from_gltf(material: &gltf_import::Material) -> Self {
-        let color_uv = material.color_tex.map(|tex| tex.uv_set & UV_MASK).unwrap_or_default();
-        let metrough_uv = material.metallic_roughness_tex.map(|tex| tex.uv_set & UV_MASK).unwrap_or_default();
-        let normal_uv = material.normal_tex.map(|tex| tex.uv_set & UV_MASK).unwrap_or_default();
-        let emiss_uv = material.emissive_tex.map(|tex| tex.uv_set & UV_MASK).unwrap_or_default();
-        let occl_uv = material.occlusion_tex.map(|tex| tex.uv_set & UV_MASK).unwrap_or_default();
-        Self {
-            base_color: material.base_color.into(),
-            base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
-            normal_scale: material.normal_scale,
-            emissive: material.emissive.into(),
-            uv_sets: (color_uv)
-                | (metrough_uv << UV_BITS)
-                | (normal_uv << (UV_BITS * 2))
-                | (emiss_uv << (UV_BITS * 3))
-                | (occl_uv << (UV_BITS * 4)),
-        }
-    }
 }
 
 // Match the std140 UvTransform and MaterialUvTransforms in pbr.vert.glsl.
@@ -438,10 +383,17 @@ struct UvTransform {
 }
 
 impl UvTransform {
+    const IDENTITY: Self = Self {
+        u: Vec4::new(1.0, 0.0, 0.0, 0.0),
+        v: Vec4::new(0.0, 1.0, 0.0, 0.0),
+    };
+
+    #[cfg(feature = "gltf")]
     fn from_gltf(texture: Option<gltf_import::TextureInfo>) -> Self {
-        let transform = texture
-            .map_or(gltf_import::UvTransform::IDENTITY, |texture| texture.transform)
-            .affine();
+        let Some(texture) = texture else {
+            return Self::IDENTITY;
+        };
+        let transform = texture.transform.affine();
         let [ux, vx] = transform.matrix2.x_axis.to_array();
         let [uy, vy] = transform.matrix2.y_axis.to_array();
         let [tx, ty] = transform.translation.to_array();
@@ -463,6 +415,15 @@ pub(crate) struct MaterialUvTransforms {
 }
 
 impl MaterialUvTransforms {
+    pub(crate) const IDENTITY: Self = Self {
+        base_color: UvTransform::IDENTITY,
+        metallic_roughness: UvTransform::IDENTITY,
+        normal: UvTransform::IDENTITY,
+        emissive: UvTransform::IDENTITY,
+        occlusion: UvTransform::IDENTITY,
+    };
+
+    #[cfg(feature = "gltf")]
     pub(crate) fn from_gltf(material: &gltf_import::Material) -> Self {
         Self {
             base_color: UvTransform::from_gltf(material.color_tex),
@@ -598,8 +559,10 @@ struct SkyboxParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gltf")]
     use gltf_import::{Material, TextureInfo};
 
+    #[cfg(feature = "gltf")]
     #[test]
     fn packs_mirrored_rotated_uvs_into_their_material_slot() {
         let material = Material {
@@ -630,6 +593,7 @@ mod tests {
         assert!((transforms.occlusion.v.dot(uv) - 0.7).abs() < 1e-6);
     }
 
+    #[cfg(feature = "gltf")]
     #[test]
     fn packs_each_material_texture_uv_set_into_its_shader_bit() {
         let uv1 = Some(TextureInfo::new(9, 1));

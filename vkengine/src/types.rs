@@ -41,6 +41,11 @@ pub enum VkError {
     #[error("{0}")]
     EngineError(&'static str),
 
+    #[cfg(feature = "gltf")]
+    #[error("glTF import failed: {0}")]
+    GltfImport(#[from] gltf_import::ImportError),
+
+    #[cfg(feature = "gltf")]
     #[error("glTF image {image}: {reason}")]
     GltfImage { image: usize, reason: String },
 

@@ -12,17 +12,6 @@ pub struct Camera {
 }
 
 impl Camera {
-    pub fn from_gltf(camera: &gltf_import::Camera, node: &gltf_import::Node) -> Self {
-        let mut this = Self::default();
-        this.set_transform(node.transform);
-        if let gltf_import::Projection::Perspective { yfov, znear, zfar, .. } = camera.projection {
-            this.fov = yfov;
-            this.near = znear;
-            this.far = zfar;
-        }
-        this
-    }
-
     pub fn look_at(&mut self, center: Vec3) {
         let dir = center - self.position;
         if let Some(dir) = dir.try_normalize() {

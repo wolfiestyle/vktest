@@ -1,4 +1,3 @@
-use crate::basis_texture::BasisTexture;
 use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, VkBuffer, VulkanDevice};
@@ -90,9 +89,7 @@ impl VulkanEngine {
         let image_desc_layout = Self::pbr_descriptor_layout(&device)?;
         let mut default_uv_transforms =
             device.allocate_cpu_buffer(size_of::<MaterialUvTransforms>() as _, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        default_uv_transforms
-            .map()?
-            .write_object(&MaterialUvTransforms::from_gltf(&gltf_import::Material::DEFAULT), 0);
+        default_uv_transforms.map()?.write_object(&MaterialUvTransforms::IDENTITY, 0);
 
         let camera = Camera::default();
         let now = Instant::now();
@@ -302,35 +299,6 @@ impl VulkanEngine {
         }
     }
 
-    pub fn create_gltf_texture(&self, tex_data: &gltf_import::Texture, gltf: &gltf_import::GltfData) -> VulkanResult<Texture> {
-        let sampler = self.get_sampler(SamplerOptions::from_gltf(tex_data))?;
-        if let Some(id) = tex_data.basis_image {
-            let basis = BasisTexture::read(&gltf[id].data, tex_data.srgb).and_then(|texture| {
-                let (target, format) = texture.target(&self.device)?;
-                let levels = texture.transcode(target)?;
-                Ok((texture.size, format, levels, texture.swizzle(target)))
-            });
-            match basis {
-                Ok((size, format, levels, swizzle)) => {
-                    let levels: Vec<_> = levels.iter().map(Vec::as_slice).collect();
-                    return Texture::from_mip_levels_with_swizzle(&self.device, size, format, &levels, sampler, swizzle);
-                }
-                Err(reason) => {
-                    let error = VkError::GltfImage { image: id.0, reason };
-                    if (tex_data.image.is_none() && tex_data.webp_image.is_none())
-                        || gltf.document.extensions_required().any(|name| name == "KHR_texture_basisu")
-                    {
-                        return Err(error);
-                    }
-                    eprintln!("{error}. Trying another glTF image source.");
-                }
-            }
-        }
-
-        let (image, srgb) = decoded_gltf_texture(tex_data, gltf)?;
-        Texture::from_dynamicimage(&self.device, image, srgb, true, sampler)
-    }
-
     pub fn create_cubemap(&self, width: u32, height: u32, cube_data: CubeData) -> VulkanResult<Texture> {
         let sampler = self.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
         Texture::new(
@@ -341,83 +309,6 @@ impl VulkanEngine {
             sampler,
             Default::default(),
         )
-    }
-
-    pub fn create_resources_for_model(&self, gltf: &gltf_import::GltfData) -> VulkanResult<ModelResources> {
-        let textures = gltf
-            .textures
-            .iter()
-            .map(|tex| self.create_gltf_texture(tex, gltf))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let count = gltf.materials.len() as u32 + 1;
-        let pool_sizes = [
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: count * 5,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: count,
-            },
-        ];
-        let desc_pool = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(count)
-            .pool_sizes(&pool_sizes)
-            .create_owned(&self.device)?;
-        self.device.debug(|d| d.set_object_name(*desc_pool, "glTF materials pool"));
-        let material_desc = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(*desc_pool)
-            .set_layouts(&vec![self.pbr_desc_layout(); count as usize])
-            .create(&self.device)?;
-
-        let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
-        let stride = transform_size.next_multiple_of(self.device.dev_info.min_uniform_buffer_offset_alignment);
-        let mut uv_transforms = self
-            .device
-            .allocate_cpu_buffer(stride * u64::from(count), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        {
-            let mut mapped = uv_transforms.map()?;
-            for (index, material) in std::iter::once(&gltf_import::Material::DEFAULT).chain(&gltf.materials).enumerate() {
-                let transforms = MaterialUvTransforms::from_gltf(material);
-                mapped.write_bytes(bytemuck::bytes_of(&transforms), index * stride as usize);
-            }
-        }
-        for (index, (material, &descriptor)) in std::iter::once(&gltf_import::Material::DEFAULT)
-            .chain(&gltf.materials)
-            .zip(&material_desc)
-            .enumerate()
-        {
-            let images = [
-                material.color_tex,
-                material.metallic_roughness_tex,
-                material.normal_tex,
-                material.emissive_tex,
-                material.occlusion_tex,
-            ]
-            .map(|texture| texture.map(|tex| &textures[tex.id].info));
-            let transform_info = vk::DescriptorBufferInfo {
-                buffer: uv_transforms.handle,
-                offset: index as u64 * stride,
-                range: transform_size,
-            };
-            self.write_pbr_descriptors(descriptor, images, &transform_info);
-            self.device.debug(|d| {
-                d.set_object_name(
-                    descriptor,
-                    &format!(
-                        "Descriptor material {}",
-                        material.name.as_deref().unwrap_or(if index == 0 { "default" } else { "" })
-                    ),
-                )
-            });
-        }
-        Ok(ModelResources {
-            textures,
-            desc_pool,
-            _uv_transforms: uv_transforms,
-            material_desc,
-        })
     }
 
     pub fn write_pbr_descriptor_set(
@@ -432,7 +323,7 @@ impl VulkanEngine {
         self.write_pbr_descriptors(descriptor, [color, metal_rough, normal, emissive, occlusion], &transform_info);
     }
 
-    fn write_pbr_descriptors(
+    pub(crate) fn write_pbr_descriptors(
         &self, descriptor: vk::DescriptorSet, images: [Option<&vk::DescriptorImageInfo>; 5], transforms: &vk::DescriptorBufferInfo,
     ) {
         let [color, metal_rough, normal, emissive, occlusion] = images;
@@ -690,82 +581,6 @@ impl VulkanEngine {
     }
 }
 
-fn decoded_gltf_texture<'a>(
-    texture: &gltf_import::Texture, gltf: &'a gltf_import::GltfData,
-) -> VulkanResult<(&'a gltf_import::DynamicImage, bool)> {
-    let decode = |id: gltf_import::ImageId, webp: bool| {
-        let info = &gltf[id];
-        let reason = match &info.data {
-            gltf_import::ImageData::Decoded(image) if !webp || info.mime_type.as_deref() == Some("image/webp") => {
-                return Ok((image, texture.srgb.unwrap_or(info.srgb)));
-            }
-            gltf_import::ImageData::Missing(error) => error.to_string(),
-            _ if webp => "EXT_texture_webp expects a WebP image".into(),
-            _ => "expected a decoded core glTF image".into(),
-        };
-        Err(VkError::GltfImage { image: id.0, reason })
-    };
-    if let Some(id) = texture.webp_image {
-        match decode(id, true) {
-            Ok(image) => return Ok(image),
-            Err(error) if texture.image.is_some() && !gltf.document.extensions_required().any(|name| name == "EXT_texture_webp") => {
-                eprintln!("{error}. Using the core glTF texture.");
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    let id = texture.image.ok_or(VkError::EngineError("missing glTF texture image source"))?;
-    decode(id, false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gltf_import::GltfData;
-
-    #[test]
-    fn resolves_required_and_optional_webp_with_core_fallback() {
-        // A 2x1 lossless WebP and a 1x1 PNG, distinguishable by width after decoding.
-        let webp = "UklGRh4AAABXRUJQVlA4TBEAAAAvAQAAAAdQuiKVuf+BiOh/AAA=";
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQcZ4GAAF0APb9fABpAAAAAElFTkSuQmCC";
-        for (required, alternate, expected_width) in [
-            (true, webp, Some(2)),
-            (false, webp, Some(2)),
-            (false, "AA==", Some(1)),
-            (true, "AA==", None),
-        ] {
-            let (required, core) = if required {
-                (r#""extensionsRequired": ["EXT_texture_webp"],"#, "")
-            } else {
-                ("", r#""source": 1,"#)
-            };
-            let model = format!(
-                r#"{{
-                    "asset": {{"version": "2.0"}},
-                    "extensionsUsed": ["EXT_texture_webp"],
-                    {required}
-                    "images": [
-                        {{"uri": "data:application/octet-stream;base64,{alternate}"}},
-                        {{"uri": "data:image/png;base64,{png}"}}
-                    ],
-                    "textures": [{{{core} "extensions": {{"EXT_texture_webp": {{"source": 0}}}}}}],
-                    "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}]
-                }}"#
-            );
-            let gltf = GltfData::from_memory(model.as_bytes()).unwrap();
-            let resolved = decoded_gltf_texture(&gltf.textures[0], &gltf);
-            match expected_width {
-                Some(width) => {
-                    let (image, srgb) = resolved.unwrap();
-                    assert_eq!(image.width(), width);
-                    assert!(srgb);
-                }
-                None => assert!(matches!(resolved, Err(VkError::GltfImage { image: 0, .. }))),
-            }
-        }
-    }
-}
-
 impl Drop for VulkanEngine {
     fn drop(&mut self) {
         unsafe {
@@ -1003,40 +818,6 @@ pub struct SamplerOptions {
 }
 
 impl SamplerOptions {
-    const DEFAULT_ANISO: u8 = 16;
-
-    pub fn from_gltf(texture: &gltf_import::Texture) -> Self {
-        use gltf_import::{MagFilter, MinFilter, WrappingMode};
-        SamplerOptions {
-            mag_filter: match texture.mag_filter {
-                MagFilter::Nearest => vk::Filter::NEAREST,
-                MagFilter::Linear => vk::Filter::LINEAR,
-            },
-            min_filter: match texture.min_filter {
-                MinFilter::Nearest | MinFilter::NearestMipmapNearest | MinFilter::NearestMipmapLinear => vk::Filter::NEAREST,
-                MinFilter::Linear | MinFilter::LinearMipmapNearest | MinFilter::LinearMipmapLinear => vk::Filter::LINEAR,
-            },
-            mipmap_mode: match texture.min_filter {
-                MinFilter::Nearest | MinFilter::Linear | MinFilter::NearestMipmapNearest | MinFilter::LinearMipmapNearest => {
-                    vk::SamplerMipmapMode::NEAREST
-                }
-                MinFilter::NearestMipmapLinear | MinFilter::LinearMipmapLinear => vk::SamplerMipmapMode::LINEAR,
-            },
-            mipmapping: !matches!(texture.min_filter, MinFilter::Nearest | MinFilter::Linear),
-            wrap_u: match texture.wrap_u {
-                WrappingMode::Repeat => vk::SamplerAddressMode::REPEAT,
-                WrappingMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
-                WrappingMode::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
-            },
-            wrap_v: match texture.wrap_v {
-                WrappingMode::Repeat => vk::SamplerAddressMode::REPEAT,
-                WrappingMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
-                WrappingMode::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
-            },
-            anisotropy: Some(Self::DEFAULT_ANISO),
-        }
-    }
-
     fn create_sampler(&self, device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<vk::Sampler>> {
         vk::SamplerCreateInfo::default()
             .mag_filter(self.mag_filter)
@@ -1093,18 +874,5 @@ impl From<vk::SamplerAddressMode> for SamplerOptions {
             wrap_v: wrap,
             ..Default::default()
         }
-    }
-}
-
-pub struct ModelResources {
-    desc_pool: VkOwned<vk::DescriptorPool>,
-    _uv_transforms: VkBuffer,
-    pub textures: Vec<Texture>,
-    pub material_desc: Vec<vk::DescriptorSet>,
-}
-
-impl ModelResources {
-    pub fn desc_pool(&self) -> vk::DescriptorPool {
-        *self.desc_pool
     }
 }
