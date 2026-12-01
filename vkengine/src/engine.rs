@@ -1,3 +1,4 @@
+use crate::basis_texture::BasisTexture;
 use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, VkBuffer, VulkanDevice};
@@ -290,12 +291,46 @@ impl VulkanEngine {
     }
 
     pub fn create_gltf_texture(&self, tex_data: &gltf_import::Texture, gltf: &gltf_import::GltfData) -> VulkanResult<Texture> {
-        let image_info = &gltf[tex_data.image];
-        let gltf_import::ImageData::Decoded(image) = &image_info.data else {
-            return Err(VkError::EngineError("missing texture image"));
-        };
         let sampler = self.get_sampler(SamplerOptions::from_gltf(tex_data))?;
-        Texture::from_dynamicimage(&self.device, image, image_info.srgb, true, sampler)
+        if let Some(id) = tex_data.basis_image {
+            let basis = BasisTexture::read(&gltf[id].data, tex_data.srgb).and_then(|texture| {
+                let (target, format) = texture.target(&self.device)?;
+                let levels = texture.transcode(target)?;
+                Ok((texture.size, format, levels))
+            });
+            match basis {
+                Ok((size, format, levels)) => {
+                    let levels: Vec<_> = levels.iter().map(Vec::as_slice).collect();
+                    return Texture::from_mip_levels(&self.device, size, format, &levels, sampler);
+                }
+                Err(reason) => {
+                    let error = VkError::GltfImage { image: id.0, reason };
+                    if tex_data.image.is_none() || gltf.document.extensions_required().any(|name| name == "KHR_texture_basisu") {
+                        return Err(error);
+                    }
+                    eprintln!("{error}. Using the core glTF texture.");
+                }
+            }
+        }
+
+        let id = tex_data.image.ok_or(VkError::EngineError("missing glTF texture image source"))?;
+        let image_info = &gltf[id];
+        let image = match &image_info.data {
+            gltf_import::ImageData::Decoded(image) => image,
+            gltf_import::ImageData::Missing(error) => {
+                return Err(VkError::GltfImage {
+                    image: id.0,
+                    reason: error.to_string(),
+                });
+            }
+            _ => {
+                return Err(VkError::GltfImage {
+                    image: id.0,
+                    reason: "expected a decoded core glTF image".into(),
+                });
+            }
+        };
+        Texture::from_dynamicimage(&self.device, image, tex_data.srgb.unwrap_or(image_info.srgb), true, sampler)
     }
 
     pub fn create_cubemap(&self, width: u32, height: u32, cube_data: CubeData) -> VulkanResult<Texture> {
@@ -840,6 +875,7 @@ pub struct SamplerOptions {
     pub mag_filter: vk::Filter,
     pub min_filter: vk::Filter,
     pub mipmap_mode: vk::SamplerMipmapMode,
+    pub mipmapping: bool,
     pub wrap_u: vk::SamplerAddressMode,
     pub wrap_v: vk::SamplerAddressMode,
     pub anisotropy: Option<u8>,
@@ -860,9 +896,12 @@ impl SamplerOptions {
                 MinFilter::Linear | MinFilter::LinearMipmapNearest | MinFilter::LinearMipmapLinear => vk::Filter::LINEAR,
             },
             mipmap_mode: match texture.min_filter {
-                MinFilter::Nearest | MinFilter::NearestMipmapNearest | MinFilter::LinearMipmapNearest => vk::SamplerMipmapMode::NEAREST,
-                MinFilter::Linear | MinFilter::NearestMipmapLinear | MinFilter::LinearMipmapLinear => vk::SamplerMipmapMode::LINEAR,
+                MinFilter::Nearest | MinFilter::Linear | MinFilter::NearestMipmapNearest | MinFilter::LinearMipmapNearest => {
+                    vk::SamplerMipmapMode::NEAREST
+                }
+                MinFilter::NearestMipmapLinear | MinFilter::LinearMipmapLinear => vk::SamplerMipmapMode::LINEAR,
             },
+            mipmapping: !matches!(texture.min_filter, MinFilter::Nearest | MinFilter::Linear),
             wrap_u: match texture.wrap_u {
                 WrappingMode::Repeat => vk::SamplerAddressMode::REPEAT,
                 WrappingMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
@@ -891,8 +930,13 @@ impl SamplerOptions {
             .compare_enable(false)
             .compare_op(vk::CompareOp::ALWAYS)
             .min_lod(0.0)
-            .max_lod(vk::LOD_CLAMP_NONE)
-            .mipmap_mode(self.mipmap_mode)
+            // A positive clamp preserves the minification filter for base-level sampling.
+            .max_lod(if self.mipmapping { vk::LOD_CLAMP_NONE } else { 0.25 })
+            .mipmap_mode(if self.mipmapping {
+                self.mipmap_mode
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            })
             .create_owned(device)
     }
 }
@@ -903,6 +947,7 @@ impl Default for SamplerOptions {
             mag_filter: vk::Filter::LINEAR,
             min_filter: vk::Filter::LINEAR,
             mipmap_mode: vk::SamplerMipmapMode::LINEAR,
+            mipmapping: true,
             wrap_u: vk::SamplerAddressMode::REPEAT,
             wrap_v: vk::SamplerAddressMode::REPEAT,
             anisotropy: None,

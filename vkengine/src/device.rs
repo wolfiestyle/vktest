@@ -531,20 +531,8 @@ impl VulkanDevice {
 
     pub(crate) fn create_image_from_mips(self: &Arc<Self>, size: UVec2, format: vk::Format, mips: &[&[u8]]) -> VulkanResult<VkImage> {
         let (staging_size, regions) = mip_upload_layout(size, format, mips.iter().map(|level| level.len()))?;
-        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let supported = unsafe {
-            self.instance.get_physical_device_image_format_properties(
-                self.dev_info.phys_dev,
-                format,
-                vk::ImageType::TYPE_2D,
-                vk::ImageTiling::OPTIMAL,
-                usage,
-                vk::ImageCreateFlags::empty(),
-            )
-        }
-        .describe_err("Format does not support sampled mip uploads")?;
-        if size.x > supported.max_extent.width || size.y > supported.max_extent.height || mips.len() > supported.max_mip_levels as usize {
-            return VkError::InvalidArgument("Image dimensions or mip count exceed device limits").into();
+        if !self.supports_sampled_mips(size, format, mips.len() as u32) {
+            return VkError::InvalidArgument("Device does not support mip uploads for this format, extent, or mip count").into();
         }
         let params = ImageParams {
             width: size.x,
@@ -553,7 +541,12 @@ impl VulkanDevice {
             mip_levels: mips.len() as u32,
             ..Default::default()
         };
-        let image = self.allocate_image(params, vk::ImageCreateFlags::empty(), usage, MemoryLocation::GpuOnly)?;
+        let image = self.allocate_image(
+            params,
+            vk::ImageCreateFlags::empty(),
+            Self::MIP_UPLOAD_USAGE,
+            MemoryLocation::GpuOnly,
+        )?;
         let mut staging = self.allocate_cpu_buffer(staging_size as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC)?;
         {
             let mut mem = staging.map()?;
@@ -594,6 +587,24 @@ impl VulkanDevice {
         }
         self.end_one_time_commands(cmd)?;
         Ok(image)
+    }
+
+    const MIP_UPLOAD_USAGE: vk::ImageUsageFlags =
+        vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw());
+
+    pub(crate) fn supports_sampled_mips(&self, size: UVec2, format: vk::Format, levels: u32) -> bool {
+        let supported = unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.dev_info.phys_dev,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                Self::MIP_UPLOAD_USAGE,
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        supported
+            .is_ok_and(|limits| size.x <= limits.max_extent.width && size.y <= limits.max_extent.height && levels <= limits.max_mip_levels)
     }
 
     pub fn create_image_from_data(

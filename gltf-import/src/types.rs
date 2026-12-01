@@ -40,4 +40,10 @@ pub enum ImportError {
 
     #[error("Invalid mesh {mesh} primitive {primitive}: {reason}")]
     InvalidPrimitive { mesh: usize, primitive: usize, reason: String },
+
+    #[error("Invalid texture {texture}: {reason}")]
+    InvalidTexture { texture: usize, reason: String },
+
+    #[error("Unsupported required glTF extension: {0}")]
+    UnsupportedExtension(String),
 }

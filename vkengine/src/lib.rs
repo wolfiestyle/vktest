@@ -1,4 +1,5 @@
 mod baker;
+mod basis_texture;
 mod camera;
 mod create;
 mod debug;

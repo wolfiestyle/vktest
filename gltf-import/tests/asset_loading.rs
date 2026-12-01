@@ -1,5 +1,5 @@
 use base64::{DecodeError, Engine as _, engine::general_purpose::STANDARD};
-use gltf_import::{GltfData, ImageData, ImportError};
+use gltf_import::{GltfData, ImageData, ImageId, ImportError};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use std::{io::Cursor, path::Path};
 
@@ -137,4 +137,64 @@ fn preserves_a_decode_error_on_the_failed_image() {
         panic!("expected an image decode error, got {:?}", data.images[0].data);
     };
     assert!(matches!(error.as_ref(), ImportError::Image(_)));
+}
+
+#[test]
+fn retains_the_basis_source_and_optional_core_fallback() {
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([32, 64, 96, 128])))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let png_uri = STANDARD.encode(png.into_inner());
+    let model = format!(
+        r#"{{
+        "asset": {{"version": "2.0"}},
+        "extensionsUsed": ["KHR_texture_basisu"],
+        "images": [
+            {{"uri": "data:image/png;base64,{png_uri}"}},
+            {{"uri": "data:application/octet-stream;base64,q0tUWCAyMLsNChoK"}}
+        ],
+        "textures": [{{"source": 0, "extensions": {{"KHR_texture_basisu": {{"source": 1}}}}}}],
+        "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}]
+    }}"#
+    );
+    let data = GltfData::from_memory(model.as_bytes()).unwrap();
+    assert_eq!(data.textures[0].image, Some(ImageId(0)));
+    assert_eq!(data.textures[0].basis_image, Some(ImageId(1)));
+    assert_eq!(data.textures[0].srgb, Some(true));
+    assert!(matches!(&data.images[0].data, ImageData::Decoded(_)));
+    assert!(matches!(&data.images[1].data, ImageData::Ktx2(bytes) if bytes == b"\xABKTX 20\xBB\r\n\x1A\n"));
+}
+
+#[test]
+fn imports_a_required_basis_source_from_a_buffer_view_without_a_core_source() {
+    let model = br#"{
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_texture_basisu"],
+        "extensionsRequired": ["KHR_texture_basisu"],
+        "buffers": [{"byteLength": 4, "uri": "data:application/octet-stream;base64,AAEs/w=="}],
+        "bufferViews": [{"buffer": 0, "byteLength": 4}],
+        "images": [{"bufferView": 0, "mimeType": "image/ktx2"}],
+        "textures": [{"extensions": {"KHR_texture_basisu": {"source": 0}}}],
+        "materials": [{"normalTexture": {"index": 0}}]
+    }"#;
+    let data = GltfData::from_memory(model).unwrap();
+    assert_eq!(data.textures[0].image, None);
+    assert_eq!(data.textures[0].basis_image, Some(ImageId(0)));
+    assert_eq!(data.textures[0].srgb, Some(false));
+    assert!(matches!(&data.images[0].data, ImageData::Ktx2(bytes) if bytes == &[0, 1, b',', 255]));
+}
+
+#[test]
+fn reports_an_out_of_range_basis_image_index() {
+    let model = br#"{
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_texture_basisu"],
+        "extensionsRequired": ["KHR_texture_basisu"],
+        "textures": [{"extensions": {"KHR_texture_basisu": {"source": 9}}}]
+    }"#;
+    assert!(matches!(
+        GltfData::from_memory(model),
+        Err(ImportError::InvalidTexture { texture: 0, reason }) if reason.contains("9")
+    ));
 }

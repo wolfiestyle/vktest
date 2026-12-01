@@ -10,6 +10,8 @@ egui = ["dep:egui", "dep:egui-winit", "winit"]
 
 [dependencies]
 ash = { workspace = true }
+basisu = "0.1.0"
+ktx2 = "0.5"
 raw-window-handle = { workspace = true, features = ["std"] }
 inline-spirv = { workspace = true }
 glam = { workspace = true, features = ["bytemuck"] }

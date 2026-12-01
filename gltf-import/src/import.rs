@@ -42,11 +42,24 @@ impl GltfData {
     }
 
     fn import_gltf(gltf: gltf::Gltf, base_path: Option<&Path>) -> ImportResult<Self> {
+        // allow_empty_texture also admits these extensions. The importer must enforce required support.
+        if let Some(ext) = gltf
+            .document
+            .extensions_required()
+            .find(|ext| matches!(*ext, "EXT_texture_webp" | "MSFT_texture_dds"))
+        {
+            return Err(ImportError::UnsupportedExtension(ext.to_owned()));
+        }
+        let image_count = gltf.document.images().len();
+        let textures = gltf
+            .document
+            .textures()
+            .map(|texture| Texture::from_gltf(texture, image_count))
+            .collect::<ImportResult<_>>()?;
         let buffers = BufferData::import_buffers(&gltf.document, gltf.blob, base_path)?;
         let images = Image::import_images(&gltf.document, &buffers, base_path);
         let meshes = MeshData::import_meshes(&gltf.document, &buffers)?;
         let materials = gltf.document.materials().map(From::from).collect();
-        let textures = gltf.document.textures().map(From::from).collect();
         let nodes = gltf.document.nodes().map(From::from).collect();
         let scenes = gltf.document.scenes().map(From::from).collect();
         let cameras = gltf.document.cameras().map(From::from).collect();
@@ -126,15 +139,20 @@ impl GltfData {
     }
 
     fn set_srgb_images(&mut self) {
-        let image_ids: Vec<_> = self
-            .materials
-            .iter()
-            .flat_map(|mat| [mat.color_tex, mat.emissive_tex])
-            .flatten()
-            .map(|texi| self[texi].image)
-            .collect();
-        for id in image_ids {
-            self.images[id.0].srgb = true;
+        for material in &self.materials {
+            for info in [material.normal_tex, material.metallic_roughness_tex, material.occlusion_tex]
+                .into_iter()
+                .flatten()
+            {
+                self.textures[info.id].srgb.get_or_insert(false);
+            }
+            for info in [material.color_tex, material.emissive_tex].into_iter().flatten() {
+                let texture = &mut self.textures[info.id];
+                texture.srgb = Some(true);
+                for id in [texture.image, texture.basis_image].into_iter().flatten() {
+                    self.images[id.0].srgb = true;
+                }
+            }
         }
     }
 }
@@ -275,6 +293,7 @@ impl Image {
 #[derive(Debug, Clone)]
 pub enum ImageData {
     Decoded(DynamicImage),
+    Ktx2(Vec<u8>),
     Raw(Vec<u8>),
     Uri(String),
     Missing(Arc<ImportError>),
@@ -285,12 +304,12 @@ impl ImageData {
         use gltf::image::Source;
 
         match image_src.source() {
-            Source::Uri { uri, .. } => {
+            Source::Uri { uri, mime_type } => {
                 let uri = match Uri::parse(uri) {
                     Ok(uri) => uri,
                     Err(err) => return (Self::Missing(err.into()), None),
                 };
-                let mtype = uri.media_type();
+                let mtype = mime_type.or_else(|| uri.media_type());
                 let image = match uri.read_contents(base_path) {
                     Ok(data) => Self::decode(mtype, data.into()),
                     Err(ImportError::UnsupportedUri(uri)) => Self::Uri(uri),
@@ -307,6 +326,9 @@ impl ImageData {
     }
 
     fn decode(mime_type: Option<&str>, data: Cow<[u8]>) -> Self {
+        if mime_type == Some("image/ktx2") || data.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
+            return Self::Ktx2(data.into_owned());
+        }
         let format = match mime_type {
             Some("image/png") => Some(ImageFormat::Png),
             Some("image/jpeg") => Some(ImageFormat::Jpeg),

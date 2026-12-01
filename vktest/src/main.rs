@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut vk_app = VulkanEngine::new(&window, "vulkan test", Default::default())?;
 
-    let resources = vk_app.create_resources_for_model(&gltf).unwrap();
+    let resources = vk_app.create_resources_for_model(&gltf)?;
 
     let mut scenes = gltf
         .scenes

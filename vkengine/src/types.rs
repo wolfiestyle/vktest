@@ -41,6 +41,9 @@ pub enum VkError {
     #[error("{0}")]
     EngineError(&'static str),
 
+    #[error("glTF image {image}: {reason}")]
+    GltfImage { image: usize, reason: String },
+
     #[error("Unsuitable device")]
     UnsuitableDevice, // used internally
 

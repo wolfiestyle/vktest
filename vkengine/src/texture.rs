@@ -1,6 +1,6 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ImageData, ImageParams, VkImage, VulkanDevice};
-use crate::types::VulkanResult;
+use crate::types::{VkError, VulkanResult};
 use ash::vk;
 use glam::UVec2;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ pub struct Texture {
     _image_view: VkOwned<vk::ImageView>,
     pub image: VkImage,
     pub info: vk::DescriptorImageInfo,
+    uploaded_mip_chain: bool,
 }
 
 impl Texture {
@@ -34,12 +35,14 @@ impl Texture {
         Self::from_uploaded_image(image, data.view_type(), sampler, options.swizzle)
     }
 
-    /// Upload a sampled 2D texture from tightly packed mip data, starting at level zero.
+    /// Upload an immutable sampled 2D texture from tightly packed mip data, starting at level zero.
     pub fn from_mip_levels(
         device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: vk::Sampler,
     ) -> VulkanResult<Self> {
         let image = device.create_image_from_mips(size, format, mips)?;
-        Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, None)
+        let mut texture = Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, None)?;
+        texture.uploaded_mip_chain = true;
+        Ok(texture)
     }
 
     fn from_uploaded_image(
@@ -57,6 +60,7 @@ impl Texture {
             },
             _image_view: image_view,
             image,
+            uploaded_mip_chain: false,
         })
     }
 
@@ -86,6 +90,7 @@ impl Texture {
             },
             _image_view: image_view,
             image,
+            uploaded_mip_chain: false,
         })
     }
 
@@ -177,6 +182,9 @@ impl Texture {
     }
 
     pub fn update(&mut self, pos: UVec2, size: UVec2, data: &[u8]) -> VulkanResult<()> {
+        if self.uploaded_mip_chain {
+            return VkError::InvalidArgument("Cannot replace base-level pixels on a texture with supplied mip data").into();
+        }
         self.device()
             .update_image_from_data(&self.image, pos, size, 0, ImageData::Single(data))
     }

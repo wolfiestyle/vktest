@@ -1,3 +1,4 @@
+use crate::types::{ImportError, ImportResult};
 use gltf::material::{AlphaMode, NormalTexture, OcclusionTexture};
 use gltf::texture::{MagFilter, MinFilter, WrappingMode};
 
@@ -113,7 +114,12 @@ pub struct ImageId(pub usize);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Texture {
-    pub image: ImageId,
+    /// Core glTF image, used as the fallback when a Basis image is also provided.
+    pub image: Option<ImageId>,
+    /// Alternate image declared by `KHR_texture_basisu`.
+    pub basis_image: Option<ImageId>,
+    /// Transfer function expected by the material slots that use this texture.
+    pub srgb: Option<bool>,
     pub mag_filter: MagFilter,
     pub min_filter: MinFilter,
     pub wrap_u: WrappingMode,
@@ -121,16 +127,40 @@ pub struct Texture {
     pub name: Option<String>,
 }
 
-impl From<gltf::Texture<'_>> for Texture {
-    fn from(tex: gltf::Texture) -> Self {
+impl Texture {
+    pub(crate) fn from_gltf(tex: gltf::Texture<'_>, image_count: usize) -> ImportResult<Self> {
         let sampler = tex.sampler();
-        Self {
-            image: ImageId(tex.source().index()),
+        let image = tex.source().map(|source| ImageId(source.index()));
+        let basis_image = tex
+            .extension_value("KHR_texture_basisu")
+            .map(|extension| {
+                extension
+                    .get("source")
+                    .and_then(|source| source.as_u64())
+                    .and_then(|source| usize::try_from(source).ok())
+                    .filter(|&source| source < image_count)
+                    .map(ImageId)
+                    .ok_or_else(|| ImportError::InvalidTexture {
+                        texture: tex.index(),
+                        reason: format!("invalid KHR_texture_basisu image source in {extension}"),
+                    })
+            })
+            .transpose()?;
+        if image.is_none() && basis_image.is_none() {
+            return Err(ImportError::InvalidTexture {
+                texture: tex.index(),
+                reason: "missing image source".into(),
+            });
+        }
+        Ok(Self {
+            image,
+            basis_image,
+            srgb: None,
             mag_filter: sampler.mag_filter().unwrap_or(MagFilter::Linear),
-            min_filter: sampler.min_filter().unwrap_or(MinFilter::Linear),
+            min_filter: sampler.min_filter().unwrap_or(MinFilter::LinearMipmapLinear),
             wrap_u: sampler.wrap_s(),
             wrap_v: sampler.wrap_t(),
             name: tex.name().map(str::to_string),
-        }
+        })
     }
 }
