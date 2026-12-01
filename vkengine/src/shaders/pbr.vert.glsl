@@ -8,6 +8,7 @@ layout(binding = 0) uniform ObjectUniforms {
     mat4 normal_matrix;
     vec3 view_pos;
     uint num_lights;
+    float model_orientation;
 };
 
 layout(push_constant) uniform PushConstants {
@@ -59,7 +60,8 @@ void main() {
     frag.Pos = (model * vec4(inPosition, 1.0)).xyz;
     frag.Color = vec4(pow(inColor.rgb, vec3(2.2)), inColor.a);
     frag.Normal = normalize(mat3(normal_matrix) * inNormal);
-    frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w);
+    // Reflections also reverse the handedness of the tangent frame.
+    frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w * model_orientation);
     frag.uvColor = materialUV(0, uv_transforms.base_color);
     frag.uvMetalRough = materialUV(1, uv_transforms.metallic_roughness);
     frag.uvNormal = materialUV(2, uv_transforms.normal);

@@ -58,8 +58,11 @@ impl Pipeline {
             ..Default::default()
         };
 
-        let dynamic_state_ci =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+        let mut dynamic_states = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        if params.dynamic_front_face {
+            dynamic_states.push(vk::DynamicState::FRONT_FACE);
+        }
+        let dynamic_state_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
         let rasterizer_ci = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
@@ -184,6 +187,7 @@ pub struct GraphicsPipelineBuilder<'a> {
     pub depth_format: vk::Format,
     pub mode: PipelineMode,
     pub topology: vk::PrimitiveTopology,
+    pub dynamic_front_face: bool,
     pub spec_entries: &'a [vk::SpecializationMapEntry],
     pub spec_data: &'a [u8],
 }
@@ -200,6 +204,7 @@ impl<'a> GraphicsPipelineBuilder<'a> {
             depth_format: vk::Format::UNDEFINED,
             mode: PipelineMode::Opaque,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            dynamic_front_face: false,
             spec_entries: &[],
             spec_data: &[],
         }
@@ -239,6 +244,12 @@ impl<'a> GraphicsPipelineBuilder<'a> {
 
     pub fn topology(mut self, topology: vk::PrimitiveTopology) -> Self {
         self.topology = topology;
+        self
+    }
+
+    /// Require the caller to set the front face before drawing with this pipeline.
+    pub fn dynamic_front_face(mut self) -> Self {
+        self.dynamic_front_face = true;
         self
     }
 

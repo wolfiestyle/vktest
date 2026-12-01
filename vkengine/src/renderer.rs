@@ -85,6 +85,7 @@ impl<V: VertexInput> MeshRenderer<V> {
         };
         let pipeline = Pipeline::builder_graphics(&shader)
             .vertex_input::<V>()
+            .dynamic_front_face()
             .descriptor_layouts(&[*push_desc_layout, engine.pbr_desc_layout()])
             .push_constants(slice::from_ref(&push_constants))
             .render_to_swapchain(&engine.swapchain)
@@ -126,6 +127,11 @@ impl<V: VertexInput> MeshRenderer<V> {
 
         let ubo = self.calc_uniforms(engine);
         self.obj_uniforms.map(engine)?.write_object(&ubo, 0);
+        let front_face = if ubo.model_orientation < 0.0 {
+            vk::FrontFace::CLOCKWISE
+        } else {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        };
 
         unsafe {
             // object
@@ -135,6 +141,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[engine.swapchain.extent_rect()]);
+            self.device.cmd_set_front_face(cmd_buffer, front_face);
             let obj_buffer_info = self.obj_uniforms.descriptor(engine);
             let light_buffer_info = engine.light_buffer.descriptor(engine);
             self.device.pushdesc_fn.cmd_push_descriptor_set(
@@ -214,12 +221,15 @@ impl<V: VertexInput> MeshRenderer<V> {
             normal_matrix: Mat4::from_mat3(normal_matrix),
             view_pos: engine.camera.position,
             num_lights: engine.uploaded_light_count,
+            model_orientation: if linear_model.determinant() < 0.0 { -1.0 } else { 1.0 },
+            _padding: [0.0; 3],
         }
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         let pipeline = Pipeline::builder_graphics(&self.shader)
             .vertex_input::<V>()
+            .dynamic_front_face()
             .descriptor_layouts(&[*self.push_desc_layout, engine.pbr_desc_layout()])
             .push_constants(slice::from_ref(&self.push_constants))
             .render_to_swapchain(&engine.swapchain)
@@ -362,6 +372,8 @@ struct ObjectUniforms {
     normal_matrix: Mat4,
     view_pos: Vec3,
     num_lights: u32,
+    model_orientation: f32,
+    _padding: [f32; 3],
 }
 
 #[repr(C)]

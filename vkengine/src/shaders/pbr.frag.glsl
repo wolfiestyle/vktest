@@ -14,6 +14,7 @@ layout(set = 0, binding = 0) uniform ObjectUniforms {
     mat4 normal_matrix;
     vec3 view_pos;
     uint num_lights;
+    float model_orientation;
 };
 
 layout(set = 0, binding = 1, std140) readonly buffer LightBuffer {
