@@ -101,10 +101,6 @@ pub trait IndexInput: Copy {
     const VK_INDEX_TYPE: vk::IndexType;
 }
 
-impl IndexInput for u8 {
-    const VK_INDEX_TYPE: vk::IndexType = vk::IndexType::UINT8_EXT;
-}
-
 impl IndexInput for u16 {
     const VK_INDEX_TYPE: vk::IndexType = vk::IndexType::UINT16;
 }

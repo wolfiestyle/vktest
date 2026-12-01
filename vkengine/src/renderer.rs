@@ -16,7 +16,7 @@ use std::slice;
 use std::sync::Arc;
 
 #[derive(Debug)]
-pub struct MeshRenderer<V, I> {
+pub struct MeshRenderer<V> {
     device: Arc<VulkanDevice>,
     push_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
@@ -24,17 +24,18 @@ pub struct MeshRenderer<V, I> {
     pipeline: Pipeline,
     vertex_buffer: VkBuffer,
     index_buffer: VkBuffer,
+    index_type: vk::IndexType,
     cmd_buffers: CmdBufferRing,
     obj_uniforms: UploadBuffer,
     pub model: Affine3A,
-    _p: PhantomData<(V, I)>,
+    _p: PhantomData<V>,
 }
 
-impl<V: VertexInput, I: IndexInput> MeshRenderer<V, I> {
-    pub fn new(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self>
+impl<V: VertexInput> MeshRenderer<V> {
+    pub fn new<I>(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self>
     where
         V: bytemuck::NoUninit,
-        I: bytemuck::NoUninit,
+        I: IndexInput + bytemuck::NoUninit,
     {
         let device = engine.device.clone();
 
@@ -110,6 +111,7 @@ impl<V: VertexInput, I: IndexInput> MeshRenderer<V, I> {
             pipeline,
             vertex_buffer,
             index_buffer,
+            index_type: I::VK_INDEX_TYPE,
             cmd_buffers,
             obj_uniforms,
             model: transform,
@@ -167,7 +169,7 @@ impl<V: VertexInput, I: IndexInput> MeshRenderer<V, I> {
             self.device
                 .cmd_bind_vertex_buffers(cmd_buffer, 0, slice::from_ref(&*self.vertex_buffer), &[0]);
             self.device
-                .cmd_bind_index_buffer(cmd_buffer, self.index_buffer.handle, 0, I::VK_INDEX_TYPE);
+                .cmd_bind_index_buffer(cmd_buffer, self.index_buffer.handle, 0, self.index_type);
 
             for submesh in submeshes {
                 self.device.cmd_bind_descriptor_sets(
@@ -228,7 +230,7 @@ impl<V: VertexInput, I: IndexInput> MeshRenderer<V, I> {
     }
 }
 
-impl<V, I> Drop for MeshRenderer<V, I> {
+impl<V> Drop for MeshRenderer<V> {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().unwrap();

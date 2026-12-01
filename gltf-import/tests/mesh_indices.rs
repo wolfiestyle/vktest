@@ -1,23 +1,37 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gltf_import::{GltfData, ImportError};
+use gltf_import::{GltfData, ImportError, Indices};
 
 fn triangle_model(indices: &[u8], count: usize, primitives: &str) -> String {
     triangle_model_with_uvs(indices, count, primitives, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
 }
 
 fn triangle_model_with_uvs(indices: &[u8], count: usize, primitives: &str, uvs: [[f32; 2]; 3]) -> String {
+    triangle_model_with_accessors(&[(indices, count, 5121)], primitives, uvs)
+}
+
+fn triangle_model_with_accessors(index_accessors: &[(&[u8], usize, u32)], primitives: &str, uvs: [[f32; 2]; 3]) -> String {
     let positions = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let normals = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
-    let bytes: Vec<_> = positions
+    let mut bytes: Vec<_> = positions
         .into_iter()
         .chain(normals)
         .chain(uvs.into_iter().flatten())
         .flat_map(f32::to_le_bytes)
-        .chain(indices.iter().copied())
         .collect();
+    let index_start = bytes.len();
+    let mut accessors = String::new();
+    for &(indices, count, component_type) in index_accessors {
+        let start = bytes.len().next_multiple_of(4);
+        bytes.resize(start, 0);
+        bytes.extend_from_slice(indices);
+        let offset = start - index_start;
+        accessors.push_str(&format!(
+            r#", {{"bufferView": 3, "byteOffset": {offset}, "componentType": {component_type}, "count": {count}, "type": "SCALAR"}}"#
+        ));
+    }
     let encoded = STANDARD.encode(&bytes);
     let length = bytes.len();
-    let index_bytes = indices.len();
+    let index_bytes = length - index_start;
     format!(
         r#"{{
             "asset": {{"version": "2.0"}},
@@ -31,8 +45,7 @@ fn triangle_model_with_uvs(indices: &[u8], count: usize, primitives: &str, uvs: 
             "accessors": [
                 {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]}},
                 {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}},
-                {{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"}},
-                {{"bufferView": 3, "componentType": 5121, "count": {count}, "type": "SCALAR"}}
+                {{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"}}{accessors}
             ],
             "meshes": [{{"primitives": [{primitives}]}}]
         }}"#
@@ -58,16 +71,26 @@ fn reports_malformed_triangle_indices() {
 }
 
 #[test]
-fn imports_valid_indexed_triangle() {
-    let indices = [0, 2, 1];
-    let model = triangle_model(
-        &indices,
-        indices.len(),
-        r#"{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3}"#,
-    );
-    let data = GltfData::from_memory(model.as_bytes()).unwrap();
-    assert_eq!(data.meshes[0].indices, indices.map(u32::from));
-    assert_eq!(data.meshes[0].vertices.len(), 3);
+fn widens_u8_and_keeps_authored_u16_and_u32_indices() {
+    let u8_indices = [0, 2, 1];
+    let u16_indices = [0u16, 2, 1].map(u16::to_le_bytes).concat();
+    let u32_indices = [0u32, 2, 1].map(u32::to_le_bytes).concat();
+    for (bytes, component_type, expected) in [
+        (&u8_indices[..], 5121, Indices::U16(vec![0, 2, 1])),
+        (&u16_indices, 5123, Indices::U16(vec![0, 2, 1])),
+        (&u32_indices, 5125, Indices::U32(vec![0, 2, 1])),
+    ] {
+        let model = triangle_model_with_accessors(
+            &[(bytes, 3, component_type)],
+            r#"{"attributes": {"POSITION": 0, "TEXCOORD_0": 2}, "indices": 3}"#,
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        );
+        let data = GltfData::from_memory(model.as_bytes()).unwrap();
+        assert_eq!(data.meshes[0].indices, expected);
+        assert_eq!(data.meshes[0].vertices.len(), 3);
+        assert!(data.meshes[0].vertices.iter().all(|v| v.normal == [0, 0, -i16::MAX, 0]));
+        assert!(data.meshes[0].vertices.iter().all(|v| v.tangent[0] == i16::MAX));
+    }
 }
 
 #[test]
@@ -82,7 +105,10 @@ fn generates_indices_normals_and_tangents_for_an_unindexed_triangle() {
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
     let mesh = &data.meshes[0];
     let unindexed = &mesh.primitives[0];
-    assert_eq!(mesh.indices[unindexed.index_range()], [0, 1, 2]);
+    let Indices::U16(indices) = &mesh.indices else {
+        panic!("small generated and u8 indices should share a u16 buffer");
+    };
+    assert_eq!(indices[unindexed.index_range()], [0, 1, 2]);
     for vertex in &mesh.vertices[unindexed.vertex_range()] {
         assert_eq!(vertex.normal, [0, 0, i16::MAX, 0]);
         assert_eq!(vertex.tangent, [i16::MAX, 0, 0, -i16::MAX]);
@@ -173,8 +199,41 @@ fn keeps_indices_local_to_each_primitive_in_a_shared_mesh() {
     assert_eq!(second.index_range(), 3..9);
     assert_eq!(mesh.vertices.len(), 6);
     assert_eq!(mesh.indices.len(), 9);
-    assert_eq!(mesh.indices[first.index_range()], [0, 1, 2]);
-    assert_eq!(mesh.indices[second.index_range()], indices.map(u32::from));
+    let Indices::U16(packed) = &mesh.indices else {
+        panic!("small generated and u8 indices should share a u16 buffer");
+    };
+    assert_eq!(packed[first.index_range()], [0, 1, 2]);
+    assert_eq!(packed[second.index_range()], indices.map(u16::from));
+}
+
+#[test]
+fn promotes_mixed_width_primitives_without_changing_offsets_or_order() {
+    let narrow = [0u16, 1, 2].map(u16::to_le_bytes).concat();
+    let wide = [0u32, 2, 1, 1, 2, 0].map(u32::to_le_bytes).concat();
+    for (first, second) in [(3, 4), (4, 3)] {
+        let primitives = format!(
+            r#"{{"attributes": {{"POSITION": 0, "NORMAL": 1}}, "indices": {first}}},
+               {{"attributes": {{"POSITION": 0, "NORMAL": 1}}, "indices": {second}}}"#
+        );
+        let model = triangle_model_with_accessors(
+            &[(&narrow, 3, 5123), (&wide, 6, 5125)],
+            &primitives,
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        );
+        let data = GltfData::from_memory(model.as_bytes()).unwrap();
+        let mesh = &data.meshes[0];
+        let Indices::U32(indices) = &mesh.indices else {
+            panic!("mixed widths should use a u32 buffer");
+        };
+        let expected: [&[u32]; 2] = [&[0, 1, 2], &[0, 2, 1, 1, 2, 0]];
+        let first_indices = expected[first - 3];
+        let second_indices = expected[second - 3];
+        assert_eq!(mesh.primitives[0].index_range(), 0..first_indices.len());
+        assert_eq!(mesh.primitives[1].index_range(), first_indices.len()..9);
+        assert_eq!(mesh.primitives[0].vertex_range(), 0..3);
+        assert_eq!(mesh.primitives[1].vertex_range(), 3..6);
+        assert_eq!(indices, &[first_indices, second_indices].concat());
+    }
 }
 
 #[test]

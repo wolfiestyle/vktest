@@ -5,7 +5,7 @@ use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Vec3, Vec3A};
 use gltf::Semantic;
-use gltf::mesh::Mode;
+use gltf::mesh::{Mode, util::ReadIndices};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -70,10 +70,73 @@ impl Primitives {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Indices {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl Indices {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U16(indices) => indices.len(),
+            Self::U32(indices) => indices.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        (0..self.len()).map(|offset| self.at(offset))
+    }
+
+    fn at(&self, offset: usize) -> u32 {
+        match self {
+            Self::U16(indices) => u32::from(indices[offset]),
+            Self::U32(indices) => indices[offset],
+        }
+    }
+
+    fn sequential(count: u32) -> Self {
+        if count <= u32::from(u16::MAX) + 1 {
+            Self::U16((0..count).map(|index| index as u16).collect())
+        } else {
+            Self::U32((0..count).collect())
+        }
+    }
+
+    fn append(&mut self, incoming: Self) {
+        match self {
+            Self::U16(indices) => match incoming {
+                Self::U16(incoming) => indices.extend(incoming),
+                Self::U32(incoming) if indices.is_empty() => *self = Self::U32(incoming),
+                Self::U32(incoming) => {
+                    let mut wide = Vec::with_capacity(indices.len() + incoming.len());
+                    wide.extend(indices.iter().copied().map(u32::from));
+                    wide.extend(incoming);
+                    *self = Self::U32(wide);
+                }
+            },
+            Self::U32(indices) => match incoming {
+                Self::U16(incoming) => indices.extend(incoming.into_iter().map(u32::from)),
+                Self::U32(incoming) => indices.extend(incoming),
+            },
+        }
+    }
+}
+
+impl Default for Indices {
+    fn default() -> Self {
+        Self::U16(Vec::new())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MeshData {
     pub vertices: Vec<Vertex>,
-    pub indices: Vec<u32>,
+    pub indices: Indices,
     pub primitives: Vec<Primitives>,
     pub name: Option<String>,
     pub(crate) vert_offset: usize,
@@ -147,7 +210,7 @@ impl MeshData {
                 color,
             });
         self.vertices.extend(verts);
-        self.indices.extend(prims.indices);
+        self.indices.append(prims.indices);
         self.vert_offset = vert_offset;
         self.idx_offset = idx_offset;
 
@@ -176,7 +239,7 @@ struct PrimData {
     tangent_uv_set: u32,
     tangent_uv_transform: Affine2,
     colors: Vec<[u8; 4]>,
-    indices: Vec<u32>,
+    indices: Indices,
 }
 
 impl PrimData {
@@ -235,18 +298,19 @@ impl PrimData {
 
         let reader = prim.reader(|buffer| buffers.get(buffer.index()).map(|buf| buf.data.as_slice()));
 
-        let indices: Vec<_> = if let Some(accessor) = prim.indices() {
-            let indices: Vec<_> = reader
-                .read_indices()
-                .ok_or_else(|| invalid("unreadable index accessor".into()))?
-                .into_u32()
-                .collect();
+        let indices = if let Some(accessor) = prim.indices() {
+            let indices = match reader.read_indices().ok_or_else(|| invalid("unreadable index accessor".into()))? {
+                ReadIndices::U8(indices) => Indices::U16(indices.map(u16::from).collect()),
+                ReadIndices::U16(indices) => Indices::U16(indices.collect()),
+                ReadIndices::U32(indices) => Indices::U32(indices.collect()),
+            };
             if indices.len() != accessor.count() {
                 return Err(invalid(format!("decoded {} indices, expected {}", indices.len(), accessor.count())));
             }
             indices
         } else {
-            (0..vert_count as u32).collect()
+            let count = u32::try_from(vert_count).map_err(|_| invalid("too many vertices to generate indices".into()))?;
+            Indices::sequential(count)
         };
         if mode == Mode::Triangles && (indices.is_empty() || indices.len() % 3 != 0) {
             return Err(invalid(format!(
@@ -254,7 +318,7 @@ impl PrimData {
                 indices.len()
             )));
         }
-        if let Some((offset, index)) = indices.iter().copied().enumerate().find(|&(_, index)| index as usize >= vert_count) {
+        if let Some((offset, index)) = indices.iter().enumerate().find(|&(_, index)| index as usize >= vert_count) {
             return Err(invalid(format!(
                 "index {index} at element {offset} is outside the {vert_count} vertices"
             )));
@@ -270,7 +334,10 @@ impl PrimData {
             iter.collect()
         } else if mode == Mode::Triangles {
             eprintln!("Generating normals for {vert_count} vertices");
-            generate_normals(&positions, &indices)
+            match &indices {
+                Indices::U16(indices) => generate_normals(&positions, indices),
+                Indices::U32(indices) => generate_normals(&positions, indices),
+            }
         } else {
             eprintln!("Can't generate normals for {mode:?}");
             vec![[0.0; 3]; vert_count]
@@ -358,11 +425,11 @@ impl Geometry for PrimData {
     }
 
     fn position(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.positions[self.indices[face * 3 + vert] as usize]
+        self.positions[self.indices.at(face * 3 + vert) as usize]
     }
 
     fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.normals[self.indices[face * 3 + vert] as usize]
+        self.normals[self.indices.at(face * 3 + vert) as usize]
     }
 
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
@@ -371,12 +438,12 @@ impl Geometry for PrimData {
         } else {
             &self.texcoords0
         };
-        let uv = texcoords[self.indices[face * 3 + vert] as usize];
+        let uv = texcoords[self.indices.at(face * 3 + vert) as usize];
         self.tangent_uv_transform.transform_point2(uv.into()).to_array()
     }
 
     fn set_tangent(&mut self, tangent_space: Option<TangentSpace>, face: usize, vert: usize) {
-        let index = self.indices[face * 3 + vert] as usize;
+        let index = self.indices.at(face * 3 + vert) as usize;
         let tangent = &mut self.tangents[index];
         if let Some(tangent_space) = tangent_space {
             let [x, y, z, w] = tangent_space.tangent_encoded();
@@ -390,10 +457,10 @@ impl Geometry for PrimData {
     }
 }
 
-fn generate_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+fn generate_normals<I: Copy + Into<u32>>(positions: &[[f32; 3]], indices: &[I]) -> Vec<[f32; 3]> {
     let mut normals = vec![Vec3A::ZERO; positions.len()];
     for &[ia, ib, ic] in indices.as_chunks::<3>().0 {
-        let [ia, ib, ic] = [ia, ib, ic].map(|index| index as usize);
+        let [ia, ib, ic] = [ia, ib, ic].map(|index| index.into() as usize);
         let posa = Vec3A::from_array(positions[ia]);
         let posb = Vec3A::from_array(positions[ib]);
         let posc = Vec3A::from_array(positions[ic]);
@@ -420,4 +487,25 @@ fn linear_to_srgb_approx([x, y, z, a]: [f32; 4]) -> [u8; 4] {
     let color = Vec3 { x, y, z };
     let srgb = color.powf(1.0 / 2.2).extend(a) * U8_MAX_F;
     srgb.to_array().map(|n| n as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Indices;
+
+    #[test]
+    fn generates_sequential_indices_at_the_u16_boundary() {
+        let count = u32::from(u16::MAX) + 1;
+        let Indices::U16(narrow) = Indices::sequential(count) else {
+            panic!("the last index fits in a u16");
+        };
+        assert_eq!(narrow.len(), count as usize);
+        assert_eq!(narrow.last(), Some(&u16::MAX));
+
+        let Indices::U32(wide) = Indices::sequential(count + 1) else {
+            panic!("the last index requires a u32");
+        };
+        assert_eq!(wide.len(), count as usize + 1);
+        assert_eq!(wide.last(), Some(&count));
+    }
 }

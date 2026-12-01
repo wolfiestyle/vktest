@@ -1,5 +1,5 @@
 use clap::Parser;
-use gltf_import::{GltfData, LightType, Material, Vertex};
+use gltf_import::{GltfData, Indices, LightType, Material, Vertex};
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ struct Arguments {
 
 #[derive(Debug)]
 pub struct MeshNode {
-    renderer: MeshRenderer<Vertex, u32>,
+    renderer: MeshRenderer<Vertex>,
     slices: Vec<MeshRenderData>,
     name: String,
     enabled: bool,
@@ -76,7 +76,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                             MeshRenderData::from_gltf(prims, material, resources.material_desc[desc_id])
                         })
                         .collect();
-                    let renderer = MeshRenderer::new(&vk_app, &mesh.vertices, &mesh.indices, node.transform).unwrap();
+                    let renderer = match &mesh.indices {
+                        Indices::U16(indices) => MeshRenderer::new(&vk_app, &mesh.vertices, indices, node.transform),
+                        Indices::U32(indices) => MeshRenderer::new(&vk_app, &mesh.vertices, indices, node.transform),
+                    }
+                    .unwrap();
                     let name = mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0));
                     MeshNode {
                         renderer,
