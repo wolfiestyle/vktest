@@ -57,6 +57,7 @@ vec2 materialUV(int slot, UvTransform transform) {
 
 void main() {
     gl_Position = mvp * vec4(inPosition, 1.0);
+    gl_PointSize = 1.0;
     frag.Pos = (model * vec4(inPosition, 1.0)).xyz;
     frag.Color = vec4(pow(inColor.rgb, vec3(2.2)), inColor.a);
     frag.Normal = normalize(mat3(normal_matrix) * inNormal);

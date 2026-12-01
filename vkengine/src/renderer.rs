@@ -3,12 +3,13 @@ use crate::device::{VkBuffer, VulkanDevice};
 use crate::engine::{CmdBufferRing, DrawPayload, UploadBuffer, VulkanEngine};
 use crate::pipeline::{Pipeline, PipelineMode, Shader};
 use crate::texture::Texture;
-use crate::types::VulkanResult;
+use crate::types::{VkError, VulkanResult};
 use crate::vertex::{IndexInput, VertexInput};
 use ash::vk;
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine3A, Mat3, Mat4, Vec3, Vec4};
 use inline_spirv::include_spirv;
+use std::collections::{HashMap, hash_map::Entry};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::slice;
@@ -20,7 +21,7 @@ pub struct MeshRenderer<V> {
     push_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
     shader: Shader,
-    pipeline: Pipeline,
+    pipelines: HashMap<vk::PrimitiveTopology, Pipeline>,
     vertex_buffer: VkBuffer,
     index_buffer: VkBuffer,
     index_type: vk::IndexType,
@@ -32,6 +33,18 @@ pub struct MeshRenderer<V> {
 
 impl<V: VertexInput> MeshRenderer<V> {
     pub fn new<I>(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self>
+    where
+        V: bytemuck::NoUninit,
+        I: IndexInput + bytemuck::NoUninit,
+    {
+        Self::new_with_topologies(engine, vertices, indices, transform, [vk::PrimitiveTopology::TRIANGLE_LIST])
+    }
+
+    /// Create pipelines for the topologies that will be used by this mesh's draws.
+    pub fn new_with_topologies<I>(
+        engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
+        topologies: impl IntoIterator<Item = vk::PrimitiveTopology>,
+    ) -> VulkanResult<Self>
     where
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
@@ -83,13 +96,15 @@ impl<V: VertexInput> MeshRenderer<V> {
             offset: 0,
             size: size_of::<MaterialData>() as _,
         };
-        let pipeline = Pipeline::builder_graphics(&shader)
-            .vertex_input::<V>()
-            .dynamic_front_face()
-            .descriptor_layouts(&[*push_desc_layout, engine.pbr_desc_layout()])
-            .push_constants(slice::from_ref(&push_constants))
-            .render_to_swapchain(&engine.swapchain)
-            .build(engine)?;
+        let mut pipelines = HashMap::new();
+        for topology in topologies {
+            if let Entry::Vacant(entry) = pipelines.entry(topology) {
+                entry.insert(Self::build_pipeline(engine, &shader, *push_desc_layout, &push_constants, topology)?);
+            }
+        }
+        if pipelines.is_empty() {
+            return Err(VkError::InvalidArgument("mesh needs at least one primitive topology"));
+        }
 
         let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
@@ -108,7 +123,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             push_desc_layout,
             push_constants,
             shader,
-            pipeline,
+            pipelines,
             vertex_buffer,
             index_buffer,
             index_type: I::VK_INDEX_TYPE,
@@ -122,9 +137,17 @@ impl<V: VertexInput> MeshRenderer<V> {
     pub fn render(
         &mut self, engine: &VulkanEngine, submeshes: &[MeshRenderData], irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<DrawPayload> {
+        if submeshes.iter().any(|primitive| !self.pipelines.contains_key(&primitive.topology)) {
+            return Err(VkError::InvalidArgument("mesh draw uses a topology without a pipeline"));
+        }
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
 
+        let Some(first) = submeshes.first() else {
+            return Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?));
+        };
+        // The topology variants use identical descriptor layouts and push constant ranges.
+        let layout = *self.pipelines[&first.topology].layout;
         let ubo = self.calc_uniforms(engine);
         self.obj_uniforms.map(engine)?.write_object(&ubo, 0);
         let front_face = if ubo.model_orientation < 0.0 {
@@ -137,8 +160,6 @@ impl<V: VertexInput> MeshRenderer<V> {
             // object
             self.device
                 .debug(|d| d.cmd_begin_label(cmd_buffer, "3D object", [0.2, 0.6, 0.4, 1.0]));
-            self.device
-                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[engine.swapchain.extent_rect()]);
             self.device.cmd_set_front_face(cmd_buffer, front_face);
@@ -147,7 +168,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.device.pushdesc_fn.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                *self.pipeline.layout,
+                layout,
                 0,
                 &[
                     vk::WriteDescriptorSet::default()
@@ -177,18 +198,25 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.device
                 .cmd_bind_index_buffer(cmd_buffer, self.index_buffer.handle, 0, self.index_type);
 
+            let mut current_topology = None;
             for submesh in submeshes {
+                if current_topology != Some(submesh.topology) {
+                    let pipeline = &self.pipelines[&submesh.topology];
+                    self.device
+                        .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **pipeline);
+                    current_topology = Some(submesh.topology);
+                }
                 self.device.cmd_bind_descriptor_sets(
                     cmd_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
-                    *self.pipeline.layout,
+                    layout,
                     1,
                     slice::from_ref(&submesh.descriptor),
                     &[],
                 );
                 self.device.cmd_push_constants(
                     cmd_buffer,
-                    *self.pipeline.layout,
+                    layout,
                     vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&submesh.material_data),
@@ -227,15 +255,29 @@ impl<V: VertexInput> MeshRenderer<V> {
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
-        let pipeline = Pipeline::builder_graphics(&self.shader)
+        self.pipelines = self
+            .pipelines
+            .keys()
+            .map(|&topology| {
+                let pipeline = Self::build_pipeline(engine, &self.shader, *self.push_desc_layout, &self.push_constants, topology)?;
+                Ok((topology, pipeline))
+            })
+            .collect::<VulkanResult<_>>()?;
+        Ok(())
+    }
+
+    fn build_pipeline(
+        engine: &VulkanEngine, shader: &Shader, push_desc_layout: vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
+        topology: vk::PrimitiveTopology,
+    ) -> VulkanResult<Pipeline> {
+        Pipeline::builder_graphics(shader)
             .vertex_input::<V>()
             .dynamic_front_face()
-            .descriptor_layouts(&[*self.push_desc_layout, engine.pbr_desc_layout()])
-            .push_constants(slice::from_ref(&self.push_constants))
+            .topology(topology)
+            .descriptor_layouts(&[push_desc_layout, engine.pbr_desc_layout()])
+            .push_constants(slice::from_ref(push_constants))
             .render_to_swapchain(&engine.swapchain)
-            .build(engine)?;
-        self.pipeline = pipeline;
-        Ok(())
+            .build(engine)
     }
 }
 
@@ -252,6 +294,7 @@ pub struct MeshRenderData {
     pub index_offset: u32,
     pub index_count: u32,
     pub vertex_offset: u32,
+    pub topology: vk::PrimitiveTopology,
     pub descriptor: vk::DescriptorSet,
     pub material_data: MaterialData,
 }

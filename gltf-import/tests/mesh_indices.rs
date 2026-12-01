@@ -1,5 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gltf_import::{GltfData, ImportError, Indices};
+use gltf_import::{GltfData, ImportError, Indices, PrimitiveMode};
 
 fn triangle_model(indices: &[u8], count: usize, primitives: &str) -> String {
     triangle_model_with_uvs(indices, count, primitives, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
@@ -66,6 +66,62 @@ fn reports_malformed_triangle_indices() {
         assert!(
             matches!(&error, ImportError::InvalidPrimitive { mesh: 0, primitive: 0, reason } if reason.contains(expected)),
             "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn expands_mixed_primitive_modes_and_preserves_offsets() {
+    let strip = [0u32, 1, 2, 0].map(u32::to_le_bytes).concat();
+    let model = triangle_model_with_accessors(
+        &[(&strip, 4, 5125)],
+        r#"{"attributes":{"POSITION":0},"mode":0},
+           {"attributes":{"POSITION":0},"mode":2},
+           {"attributes":{"POSITION":0},"mode":3},
+           {"attributes":{"POSITION":0,"NORMAL":1},"indices":3,"mode":5},
+           {"attributes":{"POSITION":0},"mode":6}"#,
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+    );
+    let data = GltfData::from_memory(model.as_bytes()).unwrap();
+    let mesh = &data.meshes[0];
+    let Indices::U32(indices) = &mesh.indices else {
+        panic!("expected the authored u32 indices to promote the entire mesh");
+    };
+
+    let expected: [(PrimitiveMode, &[u32]); 5] = [
+        (PrimitiveMode::Points, &[0, 1, 2]),
+        (PrimitiveMode::Lines, &[0, 1, 1, 2, 2, 0]),
+        (PrimitiveMode::Lines, &[0, 1, 1, 2]),
+        (PrimitiveMode::Triangles, &[0, 1, 2, 1, 0, 2]),
+        (PrimitiveMode::Triangles, &[1, 2, 0]),
+    ];
+    assert_eq!(mesh.primitives.len(), expected.len());
+    let mut index_offset = 0;
+    for (i, (primitive, (mode, expected_indices))) in mesh.primitives.iter().zip(expected).enumerate() {
+        assert_eq!(primitive.mode, mode);
+        assert_eq!(primitive.index_offset, index_offset);
+        assert_eq!(primitive.vertex_range(), i * 3..(i + 1) * 3);
+        assert_eq!(&indices[primitive.index_range()], expected_indices);
+        index_offset += expected_indices.len() as u32;
+    }
+    assert_eq!(mesh.vertices[mesh.primitives[4].vertex_range().start].normal, [0, 0, i16::MAX, 0]);
+}
+
+#[test]
+fn validates_counts_before_expanding_primitive_modes() {
+    for (mode, count, expected) in [
+        (1, 3, "multiple of 2"),
+        (2, 1, "at least 2"),
+        (3, 1, "at least 2"),
+        (5, 2, "at least 3"),
+        (6, 2, "at least 3"),
+    ] {
+        let primitive = format!(r#"{{"attributes":{{"POSITION":0}},"mode":{mode},"indices":3}}"#);
+        let model = triangle_model(&[0, 1, 2][..count], count, &primitive);
+        let error = GltfData::from_memory(model.as_bytes()).unwrap_err();
+        assert!(
+            matches!(&error, ImportError::InvalidPrimitive { reason, .. } if reason.contains(expected)),
+            "{error}"
         );
     }
 }

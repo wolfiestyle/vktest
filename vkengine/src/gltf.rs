@@ -12,7 +12,7 @@ use crate::{
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
-use gltf_import::{GltfData, Indices, Material, MeshData, Vertex};
+use gltf_import::{GltfData, Indices, Material, MeshData, PrimitiveMode, Vertex};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -109,9 +109,10 @@ impl GltfMesh {
 impl MeshRenderer<Vertex> {
     /// Upload a glTF mesh with its imported 16-bit or 32-bit index width.
     pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A) -> VulkanResult<Self> {
+        let topologies = mesh.primitives.iter().map(|primitive| primitive_topology(primitive.mode));
         match &mesh.indices {
-            Indices::U16(indices) => Self::new(engine, &mesh.vertices, indices, transform),
-            Indices::U32(indices) => Self::new(engine, &mesh.vertices, indices, transform),
+            Indices::U16(indices) => Self::new_with_topologies(engine, &mesh.vertices, indices, transform, topologies),
+            Indices::U32(indices) => Self::new_with_topologies(engine, &mesh.vertices, indices, transform, topologies),
         }
     }
 }
@@ -349,9 +350,18 @@ impl MeshRenderData {
             index_offset: prims.index_offset,
             index_count: prims.index_count,
             vertex_offset: prims.vertex_offset,
+            topology: primitive_topology(prims.mode),
             descriptor,
             material_data: MaterialData::from_gltf(material),
         }
+    }
+}
+
+fn primitive_topology(mode: PrimitiveMode) -> vk::PrimitiveTopology {
+    match mode {
+        PrimitiveMode::Points => vk::PrimitiveTopology::POINT_LIST,
+        PrimitiveMode::Lines => vk::PrimitiveTopology::LINE_LIST,
+        PrimitiveMode::Triangles => vk::PrimitiveTopology::TRIANGLE_LIST,
     }
 }
 

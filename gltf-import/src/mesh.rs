@@ -52,8 +52,16 @@ pub struct Primitives {
     pub index_count: u32,
     pub vertex_offset: u32,
     pub vertex_count: u32,
-    pub mode: Mode,
+    /// Topology of the imported index buffer. Strips, loops, and fans are expanded into lists.
+    pub mode: PrimitiveMode,
     pub material: Option<MaterialId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimitiveMode {
+    Points,
+    Lines,
+    Triangles,
 }
 
 impl Primitives {
@@ -104,6 +112,16 @@ impl Indices {
             Self::U16((0..count).map(|index| index as u16).collect())
         } else {
             Self::U32((0..count).collect())
+        }
+    }
+
+    fn expand(self, mode: Mode, count: usize) -> Self {
+        if matches!(mode, Mode::Points | Mode::Lines | Mode::Triangles) {
+            return self;
+        }
+        match self {
+            Self::U16(indices) => Self::U16(expand_indices(&indices, mode, count)),
+            Self::U32(indices) => Self::U32(expand_indices(&indices, mode, count)),
         }
     }
 
@@ -229,7 +247,7 @@ impl MeshData {
 pub struct MeshId(pub usize);
 
 struct PrimData {
-    mode: Mode,
+    mode: PrimitiveMode,
     material: Option<MaterialId>,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -312,17 +330,14 @@ impl PrimData {
             let count = u32::try_from(vert_count).map_err(|_| invalid("too many vertices to generate indices".into()))?;
             Indices::sequential(count)
         };
-        if mode == Mode::Triangles && (indices.is_empty() || indices.len() % 3 != 0) {
-            return Err(invalid(format!(
-                "triangle list has {} indices or vertices, expected a positive multiple of 3",
-                indices.len()
-            )));
-        }
+        let (list_mode, index_count) = list_topology(mode, indices.len()).map_err(invalid)?;
         if let Some((offset, index)) = indices.iter().enumerate().find(|&(_, index)| index as usize >= vert_count) {
             return Err(invalid(format!(
                 "index {index} at element {offset} is outside the {vert_count} vertices"
             )));
         }
+        let indices = indices.expand(mode, index_count);
+        let mode = list_mode;
         let positions: Vec<_> = reader
             .read_positions()
             .ok_or_else(|| invalid("unreadable POSITION accessor".into()))?
@@ -332,14 +347,13 @@ impl PrimData {
         }
         let normals = if let Some(iter) = reader.read_normals() {
             iter.collect()
-        } else if mode == Mode::Triangles {
+        } else if mode == PrimitiveMode::Triangles {
             eprintln!("Generating normals for {vert_count} vertices");
             match &indices {
                 Indices::U16(indices) => generate_normals(&positions, indices),
                 Indices::U32(indices) => generate_normals(&positions, indices),
             }
         } else {
-            eprintln!("Can't generate normals for {mode:?}");
             vec![[0.0; 3]; vert_count]
         };
         let texcoords0 = if let Some(iter) = reader.read_tex_coords(0) {
@@ -390,7 +404,7 @@ impl PrimData {
             return Err(invalid("decoded vertex attributes have inconsistent lengths".into()));
         }
 
-        if mode == Mode::Triangles && !attribs.tangent {
+        if mode == PrimitiveMode::Triangles && !attribs.tangent {
             if prim.get(&Semantic::TexCoords(tangent_uv_set)).is_none() {
                 eprintln!("Generating improvised tangents for {vert_count} vertices");
                 primdata.generate_tangents_fallback();
@@ -407,6 +421,57 @@ impl PrimData {
             *tangent = orthogonal_tangent(normal).unwrap_or(Vec3::ZERO).extend(1.0).to_array();
         }
     }
+}
+
+fn list_topology(mode: Mode, count: usize) -> Result<(PrimitiveMode, usize), String> {
+    let (list_mode, list_count) = match mode {
+        Mode::Points if count > 0 => (PrimitiveMode::Points, Some(count)),
+        Mode::Lines if count > 0 && count.is_multiple_of(2) => (PrimitiveMode::Lines, Some(count)),
+        Mode::LineLoop if count >= 2 => (PrimitiveMode::Lines, count.checked_mul(2)),
+        Mode::LineStrip if count >= 2 => (PrimitiveMode::Lines, (count - 1).checked_mul(2)),
+        Mode::Triangles if count > 0 && count.is_multiple_of(3) => (PrimitiveMode::Triangles, Some(count)),
+        Mode::TriangleStrip | Mode::TriangleFan if count >= 3 => (PrimitiveMode::Triangles, (count - 2).checked_mul(3)),
+        _ => {
+            let expected = match mode {
+                Mode::Points => "at least 1",
+                Mode::Lines => "a positive multiple of 2",
+                Mode::LineLoop | Mode::LineStrip => "at least 2",
+                Mode::Triangles => "a positive multiple of 3",
+                Mode::TriangleStrip | Mode::TriangleFan => "at least 3",
+            };
+            return Err(format!("{mode:?} has {count} indices or vertices, expected {expected}"));
+        }
+    };
+    let list_count = list_count
+        .filter(|&count| u32::try_from(count).is_ok())
+        .ok_or_else(|| format!("{mode:?} expands to too many indices"))?;
+    Ok((list_mode, list_count))
+}
+
+fn expand_indices<I: Copy>(indices: &[I], mode: Mode, count: usize) -> Vec<I> {
+    let mut list = Vec::with_capacity(count);
+    match mode {
+        Mode::LineLoop | Mode::LineStrip => {
+            for edge in indices.windows(2) {
+                list.extend_from_slice(edge);
+            }
+            if mode == Mode::LineLoop {
+                list.extend([indices[indices.len() - 1], indices[0]]);
+            }
+        }
+        Mode::TriangleStrip => {
+            for (face, &[a, b, c]) in indices.array_windows().enumerate() {
+                list.extend(if face.is_multiple_of(2) { [a, b, c] } else { [a, c, b] });
+            }
+        }
+        Mode::TriangleFan => {
+            for &[a, b] in indices[1..].array_windows() {
+                list.extend([a, b, indices[0]]);
+            }
+        }
+        Mode::Points | Mode::Lines | Mode::Triangles => unreachable!("list topologies do not require expansion"),
+    }
+    list
 }
 
 fn orthogonal_tangent(normal: [f32; 3]) -> Option<Vec3> {
