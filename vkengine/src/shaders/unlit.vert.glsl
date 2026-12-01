@@ -1,14 +1,16 @@
 #version 450
 #include "mesh_vertex.inc.glsl"
 
-layout(location = 0) out vec4 fragColor;
-layout(location = 1) out vec2 uvColor;
-layout(location = 2) out vec2 uvEmissive;
+layout(location = 0) out FragOut {
+    vec4 Color;
+    vec2 uvColor;
+    vec2 uvEmissive;
+} frag;
 
 void main() {
     gl_Position = mvp * vec4(inPosition, 1.0);
     gl_PointSize = 1.0;
-    fragColor = linearVertexColor();
-    uvColor = materialUV(0, uv_transforms.base_color);
-    uvEmissive = materialUV(3, uv_transforms.emissive);
+    frag.Color = linearVertexColor();
+    frag.uvColor = materialUV(0, uv_transforms.base_color);
+    frag.uvEmissive = materialUV(3, uv_transforms.emissive);
 }

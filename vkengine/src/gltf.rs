@@ -400,6 +400,7 @@ impl MaterialData {
                 | (normal_uv << (Self::UV_BITS * 2))
                 | (emiss_uv << (Self::UV_BITS * 3))
                 | (occl_uv << (Self::UV_BITS * 4)),
+            ..Self::default()
         }
     }
 }
@@ -437,9 +438,9 @@ mod tests {
                 };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null());
                 assert_eq!(draw.pipeline_key(), (primitive_topology(mode), shading));
-                let mut expected_material = MaterialData::from_gltf(&material);
-                expected_material.set_normal_map_enabled(normal_map);
-                assert_eq!(draw.material_data.uv_sets, expected_material.uv_sets);
+                assert_eq!(draw.material_data.uv_sets, MaterialData::from_gltf(&material).uv_sets);
+                let shading_flags = if normal_map { 0 } else { MaterialData::DISABLE_NORMAL_MAP };
+                assert_eq!(draw.material_data.shading_flags, shading_flags);
             }
         }
     }
@@ -460,9 +461,6 @@ mod tests {
         .unwrap();
         let material = &document.materials[0];
         assert!(material.unlit);
-        let mut expected_material = MaterialData::from_gltf(material);
-        expected_material.set_normal_map_enabled(false);
-        expected_material.set_unlit_emissive_enabled(false);
 
         for mode in [PrimitiveMode::Points, PrimitiveMode::Lines, PrimitiveMode::Triangles] {
             let primitive = Primitives {
@@ -480,7 +478,10 @@ mod tests {
             };
             let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null());
             assert_eq!(draw.pipeline_key(), (primitive_topology(mode), MeshShading::Unlit));
-            assert_eq!(draw.material_data.uv_sets, expected_material.uv_sets);
+            assert_eq!(
+                draw.material_data.shading_flags,
+                MaterialData::DISABLE_NORMAL_MAP | MaterialData::UNLIT_BASE_COLOR_ONLY,
+            );
         }
     }
 

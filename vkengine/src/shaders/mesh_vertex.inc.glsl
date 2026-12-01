@@ -1,5 +1,12 @@
-const int UVbits = 1;
-const uint NumUVs = 1 << UVbits;
+const int UV_BITS = 1;
+const int NUM_UVS = 1 << UV_BITS;
+
+// Match the mesh vertex input layout in vertex.rs.
+const int POSITION_LOCATION = 0;
+const int NORMAL_LOCATION = 1;
+const int TANGENT_LOCATION = 2;
+const int TEXCOORD_LOCATION = 3;
+const int COLOR_LOCATION = TEXCOORD_LOCATION + NUM_UVS;
 
 layout(binding = 0) uniform ObjectUniforms {
     mat4 mvp;
@@ -25,12 +32,12 @@ layout(set = 1, binding = 5, std140) uniform MaterialUvTransforms {
     UvTransform occlusion;
 } uv_transforms;
 
-layout(location = 0) in vec3 inPosition;
-layout(location = 3) in vec2 inTexCoords[NumUVs];
-layout(location = 5) in vec4 inColor;
+layout(location = POSITION_LOCATION) in vec3 inPosition;
+layout(location = TEXCOORD_LOCATION) in vec2 inTexCoords[NUM_UVS];
+layout(location = COLOR_LOCATION) in vec4 inColor;
 
 vec2 materialUV(int slot, UvTransform transform) {
-    uint uv_set = bitfieldExtract(material.uv_sets, slot * UVbits, UVbits);
+    uint uv_set = bitfieldExtract(material.uv_sets, slot * UV_BITS, UV_BITS);
     vec3 uv = vec3(inTexCoords[uv_set], 1.0);
     return vec2(dot(transform.u.xyz, uv), dot(transform.v.xyz, uv));
 }

@@ -1,8 +1,8 @@
 #version 450
 #include "mesh_vertex.inc.glsl"
 
-layout(location = 1) in vec3 inNormal;
-layout(location = 2) in vec4 inTangent;
+layout(location = NORMAL_LOCATION) in vec3 inNormal;
+layout(location = TANGENT_LOCATION) in vec4 inTangent;
 
 layout(location = 0) out FragOut {
     vec3 Pos;

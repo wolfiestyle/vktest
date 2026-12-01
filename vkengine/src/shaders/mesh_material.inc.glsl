@@ -1,14 +1,19 @@
+// Match MaterialData in renderer.rs.
+const uint DISABLE_NORMAL_MAP = 1u << 0;
+const uint UNLIT_BASE_COLOR_ONLY = 1u << 1;
+
 layout(push_constant) uniform PushConstants {
     vec4 base_color;
     vec4 base_pbr;
     vec3 emissive;
     uint uv_sets;
+    uint shading_flags;
 } material;
 
 bool normalMapEnabled() {
-    return (material.uv_sets & (1u << 5)) == 0u;
+    return (material.shading_flags & DISABLE_NORMAL_MAP) == 0u;
 }
 
 bool unlitEmissiveEnabled() {
-    return (material.uv_sets & (1u << 6)) == 0u;
+    return (material.shading_flags & UNLIT_BASE_COLOR_ONLY) == 0u;
 }

@@ -327,7 +327,14 @@ impl<V: VertexInput> MeshRenderer<V> {
             .push_constants(slice::from_ref(push_constants))
             .render_to_swapchain(&engine.swapchain);
         if shading == MeshShading::Unlit {
-            builder.attrib_desc.retain(|attribute| matches!(attribute.location, 0 | 3..=5));
+            // Match the input locations in mesh_vertex.inc.glsl.
+            const POSITION_LOCATION: u32 = 0;
+            const TEXCOORD_LOCATION: u32 = 3;
+            const NUM_UVS: u32 = 2;
+            const COLOR_LOCATION: u32 = TEXCOORD_LOCATION + NUM_UVS;
+            builder.attrib_desc.retain(|attribute| {
+                attribute.location == POSITION_LOCATION || (TEXCOORD_LOCATION..=COLOR_LOCATION).contains(&attribute.location)
+            });
             let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(engine.swapchain.format));
             let specialization = vk::SpecializationMapEntry {
                 constant_id: 0,
@@ -494,20 +501,33 @@ pub struct MaterialData {
     pub base_pbr: Vec3,
     pub normal_scale: f32,
     pub emissive: Vec3,
-    /// UV selectors in bits 0–4. Higher bits are reserved for draw flags.
+    /// One packed UV selector per texture slot.
     pub uv_sets: u32,
+    /// Bit flags shared with mesh_material.inc.glsl.
+    pub shading_flags: u32,
+    #[doc(hidden)]
+    pub _padding: [u32; 3],
 }
 
 impl MaterialData {
+    pub(crate) const DISABLE_NORMAL_MAP: u32 = 1 << 0;
+    pub(crate) const UNLIT_BASE_COLOR_ONLY: u32 = 1 << 1;
+
     pub fn set_normal_map_enabled(&mut self, enabled: bool) {
-        const DISABLE_NORMAL_MAP: u32 = 1 << 5;
-        self.uv_sets = (self.uv_sets & !DISABLE_NORMAL_MAP) | (u32::from(!enabled) * DISABLE_NORMAL_MAP);
+        self.set_shading_flag(Self::DISABLE_NORMAL_MAP, !enabled);
     }
 
     /// Include the emissive term in the unlit shader, as used by glTF points and lines without normals.
     pub fn set_unlit_emissive_enabled(&mut self, enabled: bool) {
-        const UNLIT_BASE_COLOR_ONLY: u32 = 1 << 6;
-        self.uv_sets = (self.uv_sets & !UNLIT_BASE_COLOR_ONLY) | (u32::from(!enabled) * UNLIT_BASE_COLOR_ONLY);
+        self.set_shading_flag(Self::UNLIT_BASE_COLOR_ONLY, !enabled);
+    }
+
+    fn set_shading_flag(&mut self, flag: u32, set: bool) {
+        if set {
+            self.shading_flags |= flag;
+        } else {
+            self.shading_flags &= !flag;
+        }
     }
 }
 
@@ -698,6 +718,34 @@ mod tests {
     use super::*;
     #[cfg(feature = "gltf")]
     use gltf_import::{Material, TextureInfo};
+
+    #[test]
+    fn material_draw_flags_have_separate_push_constant_offsets() {
+        use std::mem::offset_of;
+
+        assert_eq!(offset_of!(MaterialData, uv_sets), 44);
+        assert_eq!(offset_of!(MaterialData, shading_flags), 48);
+        assert_eq!(size_of::<MaterialData>(), 64);
+    }
+
+    #[test]
+    fn changing_shading_flags_preserves_other_flags_and_uv_selectors() {
+        let mut material = MaterialData {
+            uv_sets: u32::MAX,
+            ..MaterialData::default()
+        };
+        material.set_normal_map_enabled(false);
+        material.set_unlit_emissive_enabled(false);
+        assert_eq!(
+            material.shading_flags,
+            MaterialData::DISABLE_NORMAL_MAP | MaterialData::UNLIT_BASE_COLOR_ONLY
+        );
+        material.set_normal_map_enabled(true);
+        assert_eq!(material.shading_flags, MaterialData::UNLIT_BASE_COLOR_ONLY);
+        material.set_unlit_emissive_enabled(true);
+        assert_eq!(material.shading_flags, 0);
+        assert_eq!(material.uv_sets, u32::MAX);
+    }
 
     #[cfg(feature = "gltf")]
     #[test]
