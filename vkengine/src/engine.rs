@@ -305,32 +305,18 @@ impl VulkanEngine {
                 }
                 Err(reason) => {
                     let error = VkError::GltfImage { image: id.0, reason };
-                    if tex_data.image.is_none() || gltf.document.extensions_required().any(|name| name == "KHR_texture_basisu") {
+                    if (tex_data.image.is_none() && tex_data.webp_image.is_none())
+                        || gltf.document.extensions_required().any(|name| name == "KHR_texture_basisu")
+                    {
                         return Err(error);
                     }
-                    eprintln!("{error}. Using the core glTF texture.");
+                    eprintln!("{error}. Trying another glTF image source.");
                 }
             }
         }
 
-        let id = tex_data.image.ok_or(VkError::EngineError("missing glTF texture image source"))?;
-        let image_info = &gltf[id];
-        let image = match &image_info.data {
-            gltf_import::ImageData::Decoded(image) => image,
-            gltf_import::ImageData::Missing(error) => {
-                return Err(VkError::GltfImage {
-                    image: id.0,
-                    reason: error.to_string(),
-                });
-            }
-            _ => {
-                return Err(VkError::GltfImage {
-                    image: id.0,
-                    reason: "expected a decoded core glTF image".into(),
-                });
-            }
-        };
-        Texture::from_dynamicimage(&self.device, image, tex_data.srgb.unwrap_or(image_info.srgb), true, sampler)
+        let (image, srgb) = decoded_gltf_texture(tex_data, gltf)?;
+        Texture::from_dynamicimage(&self.device, image, srgb, true, sampler)
     }
 
     pub fn create_cubemap(&self, width: u32, height: u32, cube_data: CubeData) -> VulkanResult<Texture> {
@@ -642,6 +628,82 @@ impl VulkanEngine {
         }
         drop(draw_commands);
         Ok(())
+    }
+}
+
+fn decoded_gltf_texture<'a>(
+    texture: &gltf_import::Texture, gltf: &'a gltf_import::GltfData,
+) -> VulkanResult<(&'a gltf_import::DynamicImage, bool)> {
+    let decode = |id: gltf_import::ImageId, webp: bool| {
+        let info = &gltf[id];
+        let reason = match &info.data {
+            gltf_import::ImageData::Decoded(image) if !webp || info.mime_type.as_deref() == Some("image/webp") => {
+                return Ok((image, texture.srgb.unwrap_or(info.srgb)));
+            }
+            gltf_import::ImageData::Missing(error) => error.to_string(),
+            _ if webp => "EXT_texture_webp expects a WebP image".into(),
+            _ => "expected a decoded core glTF image".into(),
+        };
+        Err(VkError::GltfImage { image: id.0, reason })
+    };
+    if let Some(id) = texture.webp_image {
+        match decode(id, true) {
+            Ok(image) => return Ok(image),
+            Err(error) if texture.image.is_some() && !gltf.document.extensions_required().any(|name| name == "EXT_texture_webp") => {
+                eprintln!("{error}. Using the core glTF texture.");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let id = texture.image.ok_or(VkError::EngineError("missing glTF texture image source"))?;
+    decode(id, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gltf_import::GltfData;
+
+    #[test]
+    fn resolves_required_and_optional_webp_with_core_fallback() {
+        // A 2x1 lossless WebP and a 1x1 PNG, distinguishable by width after decoding.
+        let webp = "UklGRh4AAABXRUJQVlA4TBEAAAAvAQAAAAdQuiKVuf+BiOh/AAA=";
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQcZ4GAAF0APb9fABpAAAAAElFTkSuQmCC";
+        for (required, alternate, expected_width) in [
+            (true, webp, Some(2)),
+            (false, webp, Some(2)),
+            (false, "AA==", Some(1)),
+            (true, "AA==", None),
+        ] {
+            let (required, core) = if required {
+                (r#""extensionsRequired": ["EXT_texture_webp"],"#, "")
+            } else {
+                ("", r#""source": 1,"#)
+            };
+            let model = format!(
+                r#"{{
+                    "asset": {{"version": "2.0"}},
+                    "extensionsUsed": ["EXT_texture_webp"],
+                    {required}
+                    "images": [
+                        {{"uri": "data:application/octet-stream;base64,{alternate}"}},
+                        {{"uri": "data:image/png;base64,{png}"}}
+                    ],
+                    "textures": [{{{core} "extensions": {{"EXT_texture_webp": {{"source": 0}}}}}}],
+                    "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}]
+                }}"#
+            );
+            let gltf = GltfData::from_memory(model.as_bytes()).unwrap();
+            let resolved = decoded_gltf_texture(&gltf.textures[0], &gltf);
+            match expected_width {
+                Some(width) => {
+                    let (image, srgb) = resolved.unwrap();
+                    assert_eq!(image.width(), width);
+                    assert!(srgb);
+                }
+                None => assert!(matches!(resolved, Err(VkError::GltfImage { image: 0, .. }))),
+            }
+        }
     }
 }
 

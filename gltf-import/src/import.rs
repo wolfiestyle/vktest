@@ -42,13 +42,9 @@ impl GltfData {
     }
 
     fn import_gltf(gltf: gltf::Gltf, base_path: Option<&Path>) -> ImportResult<Self> {
-        // allow_empty_texture also admits these extensions. The importer must enforce required support.
-        if let Some(ext) = gltf
-            .document
-            .extensions_required()
-            .find(|ext| matches!(*ext, "EXT_texture_webp" | "MSFT_texture_dds"))
-        {
-            return Err(ImportError::UnsupportedExtension(ext.to_owned()));
+        // allow_empty_texture also admits DDS, which the importer does not implement.
+        if gltf.document.extensions_required().any(|ext| ext == "MSFT_texture_dds") {
+            return Err(ImportError::UnsupportedExtension("MSFT_texture_dds".into()));
         }
         let image_count = gltf.document.images().len();
         let textures = gltf
@@ -149,7 +145,7 @@ impl GltfData {
             for info in [material.color_tex, material.emissive_tex].into_iter().flatten() {
                 let texture = &mut self.textures[info.id];
                 texture.srgb = Some(true);
-                for id in [texture.image, texture.basis_image].into_iter().flatten() {
+                for id in [texture.image, texture.basis_image, texture.webp_image].into_iter().flatten() {
                     self.images[id.0].srgb = true;
                 }
             }
@@ -310,24 +306,22 @@ impl ImageData {
                     Err(err) => return (Self::Missing(err.into()), None),
                 };
                 let mtype = mime_type.or_else(|| uri.media_type());
-                let image = match uri.read_contents(base_path) {
+                match uri.read_contents(base_path) {
                     Ok(data) => Self::decode(mtype, data.into()),
-                    Err(ImportError::UnsupportedUri(uri)) => Self::Uri(uri),
-                    Err(err) => Self::Missing(err.into()),
-                };
-                (image, mtype.map(str::to_string))
+                    Err(ImportError::UnsupportedUri(uri)) => (Self::Uri(uri), mtype.map(str::to_string)),
+                    Err(err) => (Self::Missing(err.into()), mtype.map(str::to_string)),
+                }
             }
             Source::View { view, mime_type } => {
                 let data = BufferData::view_slice(buffers, &view);
-                let image = Self::decode(Some(mime_type), data.into());
-                (image, Some(mime_type.to_string()))
+                Self::decode(Some(mime_type), data.into())
             }
         }
     }
 
-    fn decode(mime_type: Option<&str>, data: Cow<[u8]>) -> Self {
+    fn decode(mime_type: Option<&str>, data: Cow<[u8]>) -> (Self, Option<String>) {
         if mime_type == Some("image/ktx2") || data.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
-            return Self::Ktx2(data.into_owned());
+            return (Self::Ktx2(data.into_owned()), Some("image/ktx2".into()));
         }
         let format = match mime_type {
             Some("image/png") => Some(ImageFormat::Png),
@@ -337,13 +331,15 @@ impl ImageData {
             Some("image/bmp") => Some(ImageFormat::Bmp),
             _ => image::guess_format(&data).ok(),
         };
-        if let Some(fmt) = format {
+        let actual_mime = format.as_ref().map(ImageFormat::to_mime_type).or(mime_type).map(str::to_owned);
+        let image = if let Some(fmt) = format {
             match image::load_from_memory_with_format(&data, fmt) {
                 Ok(image) => Self::Decoded(image),
                 Err(err) => Self::Missing(ImportError::Image(err).into()),
             }
         } else {
             Self::Raw(data.into_owned())
-        }
+        };
+        (image, actual_mime)
     }
 }
