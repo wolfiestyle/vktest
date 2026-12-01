@@ -2,6 +2,7 @@ use crate::import::BufferData;
 use crate::material::{Material, MaterialId, UvTransform};
 use crate::types::{ImportError, ImportResult};
 use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
+use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Vec3, Vec3A};
 use gltf::Semantic;
 use gltf::mesh::Mode;
@@ -17,7 +18,7 @@ pub struct VertexAttribs {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [i16; 4],

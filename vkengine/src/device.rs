@@ -239,7 +239,9 @@ impl VulkanDevice {
         self.end_one_time_commands(cmd_buffer)
     }
 
-    pub fn create_buffer_from_data<T: Copy>(self: &Arc<Self>, data: &[T], usage: vk::BufferUsageFlags) -> VulkanResult<VkBuffer> {
+    pub fn create_buffer_from_data<T: bytemuck::NoUninit>(
+        self: &Arc<Self>, data: &[T], usage: vk::BufferUsageFlags,
+    ) -> VulkanResult<VkBuffer> {
         let size = size_of_val(data) as _;
         let mut src_buffer = self.allocate_cpu_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
         let dst_buffer = self.allocate_gpu_buffer(size, vk::BufferUsageFlags::TRANSFER_DST | usage)?;
@@ -1026,10 +1028,9 @@ impl MappedMemory<'_> {
     }
 
     #[inline]
-    pub fn write_slice<T: Copy>(&mut self, slice: &[T], offset: usize) {
-        let (_, bytes, _) = unsafe { slice.align_to() };
+    pub fn write_slice<T: bytemuck::NoUninit>(&mut self, slice: &[T], offset: usize) {
         let byte_offset = offset * size_of::<T>();
-        self.write_bytes(bytes, byte_offset)
+        self.write_bytes(bytemuck::cast_slice(slice), byte_offset)
     }
 
     #[inline]

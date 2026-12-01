@@ -31,7 +31,11 @@ pub struct MeshRenderer<V, I> {
 }
 
 impl<V: VertexInput, I: IndexInput> MeshRenderer<V, I> {
-    pub fn new(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self> {
+    pub fn new(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self>
+    where
+        V: bytemuck::NoUninit,
+        I: bytemuck::NoUninit,
+    {
         let device = engine.device.clone();
 
         let shader = Shader::new(
