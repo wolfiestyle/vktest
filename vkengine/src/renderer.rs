@@ -778,59 +778,6 @@ mod tests {
         assert!((transforms.occlusion.v.dot(uv) - 0.7).abs() < 1e-6);
     }
 
-    #[cfg(feature = "gltf")]
-    #[test]
-    fn packs_each_material_texture_uv_set_into_its_shader_bit() {
-        let uv1 = Some(TextureInfo::new(9, 1));
-        for (material, expected) in [
-            (Material::DEFAULT, 0b00000),
-            (
-                Material {
-                    color_tex: uv1,
-                    ..Material::DEFAULT
-                },
-                0b00001,
-            ),
-            (
-                Material {
-                    metallic_roughness_tex: uv1,
-                    ..Material::DEFAULT
-                },
-                0b00010,
-            ),
-            (
-                Material {
-                    normal_tex: uv1,
-                    ..Material::DEFAULT
-                },
-                0b00100,
-            ),
-            (
-                Material {
-                    emissive_tex: uv1,
-                    ..Material::DEFAULT
-                },
-                0b01000,
-            ),
-            (
-                Material {
-                    occlusion_tex: uv1,
-                    ..Material::DEFAULT
-                },
-                0b10000,
-            ),
-        ] {
-            assert_eq!(MaterialData::from_gltf(&material).uv_sets, expected, "{material:?}");
-        }
-        let material = Material {
-            color_tex: Some(TextureInfo::new(9, 0)),
-            normal_tex: uv1,
-            occlusion_tex: uv1,
-            ..Material::DEFAULT
-        };
-        assert_eq!(MaterialData::from_gltf(&material).uv_sets, 0b10100);
-    }
-
     #[test]
     fn spotlight_coefficients_map_outer_and_inner_cone_edges_to_zero_and_one() {
         let inner = 15.0_f32.to_radians();

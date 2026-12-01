@@ -12,7 +12,7 @@ use crate::{
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
-use gltf_import::{GltfData, Indices, Material, MeshData, PrimitiveMode, Vertex};
+use gltf_import::{GltfData, Indices, Material, MeshData, PrimitiveMode, TextureUvSets, Vertex};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -49,7 +49,7 @@ impl GltfModel {
             for node in scene.nodes(gltf) {
                 if let Some(id) = node.mesh {
                     let mesh = &gltf[id];
-                    let primitives: Vec<_> = mesh
+                    let primitives = mesh
                         .primitives
                         .iter()
                         .map(|primitive| {
@@ -57,7 +57,7 @@ impl GltfModel {
                             let descriptor = resources.material_desc[primitive.material.map_or(0, |id| id.0 + 1)];
                             MeshRenderData::from_gltf(primitive, material, descriptor)
                         })
-                        .collect();
+                        .collect::<VulkanResult<Vec<_>>>()?;
                     let renderer = MeshRenderer::from_gltf(engine, mesh, node.transform, &primitives)?;
                     loaded.meshes.push(GltfMesh {
                         renderer,
@@ -345,19 +345,21 @@ impl LightData {
 }
 
 impl MeshRenderData {
-    pub fn from_gltf(prims: &gltf_import::Primitives, material: &gltf_import::Material, descriptor: vk::DescriptorSet) -> Self {
+    pub fn from_gltf(
+        prims: &gltf_import::Primitives, material: &gltf_import::Material, descriptor: vk::DescriptorSet,
+    ) -> VulkanResult<Self> {
         let is_triangle = prims.mode == PrimitiveMode::Triangles;
         let shading = if material.unlit || (!is_triangle && !prims.attributes.normal) {
             MeshShading::Unlit
         } else {
             MeshShading::Pbr
         };
-        let mut material_data = MaterialData::from_gltf(material);
+        let mut material_data = MaterialData::from_gltf(material, prims.uv_sets)?;
         material_data.set_normal_map_enabled(
             shading == MeshShading::Pbr && material.normal_tex.is_some() && (is_triangle || prims.attributes.tangent),
         );
         material_data.set_unlit_emissive_enabled(!material.unlit);
-        Self {
+        Ok(Self {
             index_offset: prims.index_offset,
             index_count: prims.index_count,
             vertex_offset: prims.vertex_offset,
@@ -365,7 +367,7 @@ impl MeshRenderData {
             shading,
             descriptor,
             material_data,
-        }
+        })
     }
 }
 
@@ -377,31 +379,41 @@ fn primitive_topology(mode: PrimitiveMode) -> vk::PrimitiveTopology {
     }
 }
 
-impl MaterialData {
-    const UV_BITS: u32 = 1;
-    const UV_MASK: u32 = (1 << Self::UV_BITS) - 1;
+// Match the six-bit texture slot selectors in mesh_vertex.inc.glsl.
+#[bitfield_struct::bitfield(u32, order = Lsb)]
+struct PackedUvSets {
+    #[bits(6)]
+    base_color: u8,
+    #[bits(6)]
+    metallic_roughness: u8,
+    #[bits(6)]
+    normal: u8,
+    #[bits(6)]
+    emissive: u8,
+    #[bits(6)]
+    occlusion: u8,
+    #[bits(2)]
+    __: u8,
+}
 
-    pub fn from_gltf(material: &gltf_import::Material) -> Self {
-        let color_uv = material.color_tex.map(|tex| tex.uv_set & Self::UV_MASK).unwrap_or_default();
-        let metrough_uv = material
-            .metallic_roughness_tex
-            .map(|tex| tex.uv_set & Self::UV_MASK)
-            .unwrap_or_default();
-        let normal_uv = material.normal_tex.map(|tex| tex.uv_set & Self::UV_MASK).unwrap_or_default();
-        let emiss_uv = material.emissive_tex.map(|tex| tex.uv_set & Self::UV_MASK).unwrap_or_default();
-        let occl_uv = material.occlusion_tex.map(|tex| tex.uv_set & Self::UV_MASK).unwrap_or_default();
-        Self {
+impl MaterialData {
+    /// Build draw constants from a shared glTF material and the primitive's local UV selectors.
+    pub fn from_gltf(material: &gltf_import::Material, uv_sets: TextureUvSets) -> VulkanResult<Self> {
+        let packed_uvs = PackedUvSets::new()
+            .with_base_color_checked(uv_sets.base_color)
+            .and_then(|packed| packed.with_metallic_roughness_checked(uv_sets.metallic_roughness))
+            .and_then(|packed| packed.with_normal_checked(uv_sets.normal))
+            .and_then(|packed| packed.with_emissive_checked(uv_sets.emissive))
+            .and_then(|packed| packed.with_occlusion_checked(uv_sets.occlusion))
+            .map_err(|_| VkError::InvalidArgument("local UV selector exceeds 63"))?;
+        Ok(Self {
             base_color: material.base_color.into(),
             base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
             normal_scale: material.normal_scale,
             emissive: material.emissive.into(),
-            uv_sets: (color_uv)
-                | (metrough_uv << Self::UV_BITS)
-                | (normal_uv << (Self::UV_BITS * 2))
-                | (emiss_uv << (Self::UV_BITS * 3))
-                | (occl_uv << (Self::UV_BITS * 4)),
+            uv_sets: packed_uvs.into_bits(),
             ..Self::default()
-        }
+        })
     }
 }
 
@@ -409,6 +421,21 @@ impl MaterialData {
 mod tests {
     use super::*;
     use gltf_import::{GltfData, Primitives, TextureInfo, VertexAttribs};
+
+    #[test]
+    fn packs_five_six_bit_uv_selectors_in_shader_order() {
+        let sets = TextureUvSets {
+            base_color: 12,
+            metallic_roughness: 23,
+            normal: 34,
+            emissive: 45,
+            occlusion: 63,
+        };
+        let material = MaterialData::from_gltf(&Material::DEFAULT, sets).unwrap();
+        assert_eq!(material.uv_sets, 0x3FB6_25CC);
+        let out_of_range = TextureUvSets { normal: 64, ..sets };
+        assert!(MaterialData::from_gltf(&Material::DEFAULT, out_of_range).is_err());
+    }
 
     #[test]
     fn point_and_line_shading_depends_on_authored_attributes_per_draw() {
@@ -435,10 +462,14 @@ mod tests {
                         ..VertexAttribs::default()
                     },
                     material: None,
+                    uv_sets: TextureUvSets {
+                        normal: 1,
+                        ..TextureUvSets::default()
+                    },
                 };
-                let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null());
+                let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
                 assert_eq!(draw.pipeline_key(), (primitive_topology(mode), shading));
-                assert_eq!(draw.material_data.uv_sets, MaterialData::from_gltf(&material).uv_sets);
+                assert_eq!(draw.material_data.uv_sets, 1 << 12);
                 let shading_flags = if normal_map { 0 } else { MaterialData::DISABLE_NORMAL_MAP };
                 assert_eq!(draw.material_data.shading_flags, shading_flags);
             }
@@ -475,8 +506,9 @@ mod tests {
                     ..VertexAttribs::default()
                 },
                 material: None,
+                uv_sets: TextureUvSets::default(),
             };
-            let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null());
+            let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null()).unwrap();
             assert_eq!(draw.pipeline_key(), (primitive_topology(mode), MeshShading::Unlit));
             assert_eq!(
                 draw.material_data.shading_flags,

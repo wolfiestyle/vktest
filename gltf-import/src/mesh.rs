@@ -23,7 +23,9 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [i16; 4],
     pub tangent: [i16; 4],
+    /// Local UV slot 0. See `Primitives::uv_sets` for texture selectors.
     pub texcoord0: [f32; 2],
+    /// Local UV slot 1.
     pub texcoord1: [f32; 2],
     pub color: [u8; 4],
 }
@@ -57,6 +59,17 @@ pub struct Primitives {
     /// Attributes supplied by the asset, before the importer fills missing data.
     pub attributes: VertexAttribs,
     pub material: Option<MaterialId>,
+    /// Texture slots select local UVs in the imported vertices.
+    pub uv_sets: TextureUvSets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextureUvSets {
+    pub base_color: u8,
+    pub metallic_roughness: u8,
+    pub normal: u8,
+    pub emissive: u8,
+    pub occlusion: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +255,7 @@ impl MeshData {
             mode: prims.mode,
             attributes: prims.attributes,
             material: prims.material,
+            uv_sets: prims.uv_sets,
         });
     }
 }
@@ -253,13 +267,12 @@ struct PrimData {
     mode: PrimitiveMode,
     attributes: VertexAttribs,
     material: Option<MaterialId>,
+    uv_sets: TextureUvSets,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     tangents: Vec<[f32; 4]>,
     texcoords0: Vec<[f32; 2]>,
     texcoords1: Vec<[f32; 2]>,
-    tangent_uv_set: u32,
-    tangent_uv_transform: Affine2,
     colors: Vec<[u8; 4]>,
     indices: Indices,
 }
@@ -295,21 +308,46 @@ impl PrimData {
         let mode = prim.mode();
         let material = prim.material().index().map(MaterialId);
         let material_data = material.map(|id| &materials[id.0]).unwrap_or(&Material::DEFAULT);
-        for (slot, texture) in [
-            ("base color", material_data.color_tex),
-            ("metallic-roughness", material_data.metallic_roughness_tex),
-            ("normal", material_data.normal_tex),
-            ("emissive", material_data.emissive_tex),
-            ("occlusion", material_data.occlusion_tex),
-        ] {
+        let mut uv_sets = TextureUvSets::default();
+        let texture_slots = [
+            ("base color", material_data.color_tex, &mut uv_sets.base_color),
+            (
+                "metallic-roughness",
+                material_data.metallic_roughness_tex,
+                &mut uv_sets.metallic_roughness,
+            ),
+            ("normal", material_data.normal_tex, &mut uv_sets.normal),
+            ("emissive", material_data.emissive_tex, &mut uv_sets.emissive),
+            ("occlusion", material_data.occlusion_tex, &mut uv_sets.occlusion),
+        ];
+        let mut source_sets = Vec::new();
+        for (slot, texture, _) in &texture_slots {
             if let Some(texture) = texture {
                 let uv_set = texture.uv_set;
-                if uv_set >= Vertex::NUM_UVS {
-                    return Err(invalid(format!("{slot} texture selects unsupported TEXCOORD_{uv_set}")));
-                }
                 if prim.get(&Semantic::TexCoords(uv_set)).is_none() {
                     return Err(invalid(format!("{slot} texture requires missing TEXCOORD_{uv_set}")));
                 }
+                source_sets.push(uv_set);
+            }
+        }
+        source_sets.sort_unstable();
+        source_sets.dedup();
+        if source_sets.len() > Vertex::NUM_UVS as usize {
+            return Err(invalid(format!(
+                "material uses {} distinct UV sets, but the importer supports {} per primitive",
+                source_sets.len(),
+                Vertex::NUM_UVS,
+            )));
+        }
+
+        let mut inline_uvs = [0, 1];
+        if source_sets.last().is_some_and(|&set| set >= Vertex::NUM_UVS) {
+            inline_uvs[..source_sets.len()].copy_from_slice(&source_sets);
+        }
+        for (_, texture, selector) in texture_slots {
+            if let Some(texture) = texture {
+                let local_set = inline_uvs.iter().position(|&source| source == texture.uv_set);
+                *selector = local_set.expect("each referenced UV set has an inline slot") as u8;
             }
         }
         let tangent_uv_set = material_data.normal_tex.map_or(0, |texture| texture.uv_set);
@@ -360,16 +398,24 @@ impl PrimData {
         } else {
             vec![[0.0; 3]; vert_count]
         };
-        let texcoords0 = if let Some(iter) = reader.read_tex_coords(0) {
-            iter.into_f32().collect()
-        } else {
-            vec![[0.0; 2]; vert_count]
+        let read_texcoords = |source| {
+            if let Some(iter) = reader.read_tex_coords(source) {
+                let coords: Vec<_> = iter.into_f32().collect();
+                if coords.len() != vert_count {
+                    return Err(invalid(format!(
+                        "decoded {} TEXCOORD_{source} values, expected {vert_count}",
+                        coords.len()
+                    )));
+                }
+                Ok(coords)
+            } else if prim.get(&Semantic::TexCoords(source)).is_some() {
+                Err(invalid(format!("unreadable TEXCOORD_{source} accessor")))
+            } else {
+                Ok(vec![[0.0; 2]; vert_count])
+            }
         };
-        let texcoords1 = if let Some(iter) = reader.read_tex_coords(1) {
-            iter.into_f32().collect()
-        } else {
-            vec![[0.0; 2]; vert_count]
-        };
+        let texcoords0 = read_texcoords(inline_uvs[0])?;
+        let texcoords1 = read_texcoords(inline_uvs[1])?;
         let tangents = if let Some(iter) = reader.read_tangents() {
             iter.collect()
         } else {
@@ -385,26 +431,19 @@ impl PrimData {
             mode,
             attributes: attribs,
             material,
+            uv_sets,
             positions,
             normals,
             tangents,
             texcoords0,
             texcoords1,
-            tangent_uv_set,
-            tangent_uv_transform,
             colors,
             indices,
         };
 
-        if [
-            primdata.normals.len(),
-            primdata.tangents.len(),
-            primdata.texcoords0.len(),
-            primdata.texcoords1.len(),
-            primdata.colors.len(),
-        ]
-        .into_iter()
-        .any(|count| count != vert_count)
+        if [primdata.normals.len(), primdata.tangents.len(), primdata.colors.len()]
+            .into_iter()
+            .any(|count| count != vert_count)
         {
             return Err(invalid("decoded vertex attributes have inconsistent lengths".into()));
         }
@@ -415,7 +454,25 @@ impl PrimData {
                 primdata.generate_tangents_fallback();
             } else {
                 eprintln!("Generating MikkTSpace tangents for {vert_count} vertices");
-                generate_tangents(&mut primdata).map_err(|err| invalid(format!("MikkTSpace tangent generation failed: {err}")))?;
+                let source_coords;
+                let texcoords = match inline_uvs {
+                    [source, _] if source == tangent_uv_set => &primdata.texcoords0,
+                    [_, source] if source == tangent_uv_set => &primdata.texcoords1,
+                    _ => {
+                        // Preserve the authored UV0 tangent fallback when remapping displaced it.
+                        source_coords = read_texcoords(tangent_uv_set)?;
+                        &source_coords
+                    }
+                };
+                let mut geometry = TangentGeometry {
+                    indices: &primdata.indices,
+                    positions: &primdata.positions,
+                    normals: &primdata.normals,
+                    texcoords,
+                    transform: tangent_uv_transform,
+                    tangents: &mut primdata.tangents,
+                };
+                generate_tangents(&mut geometry).map_err(|err| invalid(format!("MikkTSpace tangent generation failed: {err}")))?;
             }
         }
         Ok(primdata)
@@ -485,7 +542,16 @@ fn orthogonal_tangent(normal: [f32; 3]) -> Option<Vec3> {
     up.cross(normal).try_normalize()
 }
 
-impl Geometry for PrimData {
+struct TangentGeometry<'a> {
+    indices: &'a Indices,
+    positions: &'a [[f32; 3]],
+    normals: &'a [[f32; 3]],
+    texcoords: &'a [[f32; 2]],
+    transform: Affine2,
+    tangents: &'a mut [[f32; 4]],
+}
+
+impl Geometry for TangentGeometry<'_> {
     fn num_faces(&self) -> usize {
         self.indices.len() / 3
     }
@@ -503,13 +569,8 @@ impl Geometry for PrimData {
     }
 
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
-        let texcoords = if self.tangent_uv_set == 1 {
-            &self.texcoords1
-        } else {
-            &self.texcoords0
-        };
-        let uv = texcoords[self.indices.at(face * 3 + vert) as usize];
-        self.tangent_uv_transform.transform_point2(uv.into()).to_array()
+        let uv = self.texcoords[self.indices.at(face * 3 + vert) as usize];
+        self.transform.transform_point2(uv.into()).to_array()
     }
 
     fn set_tangent(&mut self, tangent_space: Option<TangentSpace>, face: usize, vert: usize) {

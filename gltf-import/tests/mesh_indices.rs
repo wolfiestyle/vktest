@@ -310,6 +310,7 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
            "meshes":"#,
     );
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
+    assert_eq!(data.meshes[0].primitives[0].uv_sets.normal, 1);
     for vertex in &data.meshes[0].vertices {
         let [x, y, z, _] = vertex.tangent;
         assert_eq!([x, y, z], [0, i16::MAX, 0]);
@@ -320,9 +321,37 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
         GltfData::from_memory(missing_uv_set.as_bytes()),
         Err(ImportError::InvalidPrimitive { reason, .. }) if reason.contains("missing TEXCOORD_1")
     ));
-    let unsupported_uv_set = model.replace(r#""texCoord": 1"#, r#""texCoord": 2"#);
-    assert!(matches!(
-        GltfData::from_memory(unsupported_uv_set.as_bytes()),
-        Err(ImportError::InvalidPrimitive { reason, .. }) if reason.contains("unsupported TEXCOORD_2")
-    ));
+
+    for source in [2, 64] {
+        let attributes = (0..=source)
+            .map(|set| format!(r#""TEXCOORD_{set}": 2"#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let remapped = model
+            .replace(r#""TEXCOORD_1": 2"#, &attributes)
+            .replace(r#""texCoord": 1"#, &format!(r#""texCoord": {source}"#))
+            .replace(
+                r#""normalTexture":"#,
+                &format!(r#""occlusionTexture": {{"index": 0, "texCoord": {source}}}, "normalTexture":"#),
+            );
+        let remapped_data = GltfData::from_memory(remapped.as_bytes()).unwrap();
+        let mesh = &remapped_data.meshes[0];
+        assert_eq!(remapped_data.materials[0].normal_tex.unwrap().uv_set, source);
+        assert_eq!(mesh.primitives[0].uv_sets.normal, 0);
+        assert_eq!(mesh.primitives[0].uv_sets.occlusion, 0);
+        for (vertex, original) in mesh.vertices.iter().zip(&data.meshes[0].vertices) {
+            assert_eq!(vertex.texcoord0, original.texcoord1);
+            assert_eq!(vertex.tangent, original.tangent);
+        }
+
+        let three_sets = remapped.replace(
+            r#""occlusionTexture":"#,
+            r#""pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 0, "texCoord": 1}},
+               "occlusionTexture":"#,
+        );
+        assert!(matches!(
+            GltfData::from_memory(three_sets.as_bytes()),
+            Err(ImportError::InvalidPrimitive { reason, .. }) if reason.contains("uses 3 distinct UV sets")
+        ));
+    }
 }

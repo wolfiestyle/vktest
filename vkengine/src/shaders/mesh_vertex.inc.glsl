@@ -1,5 +1,6 @@
-const int UV_BITS = 1;
-const int NUM_UVS = 1 << UV_BITS;
+// Match PackedUvSets in gltf.rs.
+const int UV_BITS = 6;
+const int NUM_UVS = 2;
 
 // Match the mesh vertex input layout in vertex.rs.
 const int POSITION_LOCATION = 0;
