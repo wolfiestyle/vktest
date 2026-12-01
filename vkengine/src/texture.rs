@@ -39,8 +39,15 @@ impl Texture {
     pub fn from_mip_levels(
         device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: vk::Sampler,
     ) -> VulkanResult<Self> {
+        Self::from_mip_levels_with_swizzle(device, size, format, mips, sampler, None)
+    }
+
+    pub(crate) fn from_mip_levels_with_swizzle(
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: vk::Sampler,
+        swizzle: Option<vk::ComponentMapping>,
+    ) -> VulkanResult<Self> {
         let image = device.create_image_from_mips(size, format, mips)?;
-        let mut texture = Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, None)?;
+        let mut texture = Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, swizzle)?;
         texture.uploaded_mip_chain = true;
         Ok(texture)
     }

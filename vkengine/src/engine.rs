@@ -296,12 +296,12 @@ impl VulkanEngine {
             let basis = BasisTexture::read(&gltf[id].data, tex_data.srgb).and_then(|texture| {
                 let (target, format) = texture.target(&self.device)?;
                 let levels = texture.transcode(target)?;
-                Ok((texture.size, format, levels))
+                Ok((texture.size, format, levels, texture.swizzle(target)))
             });
             match basis {
-                Ok((size, format, levels)) => {
+                Ok((size, format, levels, swizzle)) => {
                     let levels: Vec<_> = levels.iter().map(Vec::as_slice).collect();
-                    return Texture::from_mip_levels(&self.device, size, format, &levels, sampler);
+                    return Texture::from_mip_levels_with_swizzle(&self.device, size, format, &levels, sampler, swizzle);
                 }
                 Err(reason) => {
                     let error = VkError::GltfImage { image: id.0, reason };

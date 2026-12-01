@@ -202,6 +202,7 @@ impl VulkanInstance {
         unsafe { self.instance.get_physical_device_features2(phys_dev, &mut features) };
         let texture_compression_bc = features.features.texture_compression_bc != vk::FALSE;
         let texture_compression_astc_ldr = features.features.texture_compression_astc_ldr != vk::FALSE;
+        let texture_compression_etc2 = features.features.texture_compression_etc2 != vk::FALSE;
         if features.features.sampler_anisotropy == vk::FALSE {
             eprintln!("Device '{name}' doesn't support sampler anisotropy");
             return Err(VkError::UnsuitableDevice);
@@ -290,6 +291,7 @@ impl VulkanInstance {
             timestamp_period: limits.timestamp_period,
             texture_compression_bc,
             texture_compression_astc_ldr,
+            texture_compression_etc2,
         })
     }
 
@@ -336,6 +338,7 @@ impl VulkanInstance {
             .sampler_anisotropy(true)
             .texture_compression_bc(dev_info.texture_compression_bc)
             .texture_compression_astc_ldr(dev_info.texture_compression_astc_ldr)
+            .texture_compression_etc2(dev_info.texture_compression_etc2)
             .shader_storage_image_write_without_format(true);
 
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -416,6 +419,7 @@ pub struct DeviceInfo {
     pub timestamp_period: f32,
     pub texture_compression_bc: bool,
     pub texture_compression_astc_ldr: bool,
+    pub texture_compression_etc2: bool,
 }
 
 impl DeviceInfo {
