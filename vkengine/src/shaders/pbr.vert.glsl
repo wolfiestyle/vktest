@@ -17,6 +17,19 @@ layout(push_constant) uniform PushConstants {
     uint uv_sets;
 } material;
 
+struct UvTransform {
+    vec4 u;
+    vec4 v;
+};
+
+layout(set = 1, binding = 5, std140) uniform MaterialUvTransforms {
+    UvTransform base_color;
+    UvTransform metallic_roughness;
+    UvTransform normal;
+    UvTransform emissive;
+    UvTransform occlusion;
+} uv_transforms;
+
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec4 inTangent;
@@ -35,20 +48,21 @@ layout(location = 0) out FragOut {
     vec2 uvOcclusion;
 } frag;
 
+vec2 materialUV(int slot, UvTransform transform) {
+    uint uv_set = bitfieldExtract(material.uv_sets, slot * UVbits, UVbits);
+    vec3 uv = vec3(inTexCoords[uv_set], 1.0);
+    return vec2(dot(transform.u.xyz, uv), dot(transform.v.xyz, uv));
+}
+
 void main() {
     gl_Position = mvp * vec4(inPosition, 1.0);
     frag.Pos = (model * vec4(inPosition, 1.0)).xyz;
     frag.Color = vec4(pow(inColor.rgb, vec3(2.2)), inColor.a);
     frag.Normal = normalize(mat3(normal_matrix) * inNormal);
     frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w);
-    uint color_uvset = bitfieldExtract(material.uv_sets, 0, UVbits);
-    uint metrgh_uvset = bitfieldExtract(material.uv_sets, UVbits, UVbits);
-    uint normal_uvset = bitfieldExtract(material.uv_sets, UVbits * 2, UVbits);
-    uint emiss_uvset = bitfieldExtract(material.uv_sets, UVbits * 3, UVbits);
-    uint occl_uvset = bitfieldExtract(material.uv_sets, UVbits * 4, UVbits);
-    frag.uvColor = inTexCoords[color_uvset];
-    frag.uvMetalRough = inTexCoords[metrgh_uvset];
-    frag.uvNormal = inTexCoords[normal_uvset];
-    frag.uvEmissive = inTexCoords[emiss_uvset];
-    frag.uvOcclusion = inTexCoords[occl_uvset];
+    frag.uvColor = materialUV(0, uv_transforms.base_color);
+    frag.uvMetalRough = materialUV(1, uv_transforms.metallic_roughness);
+    frag.uvNormal = materialUV(2, uv_transforms.normal);
+    frag.uvEmissive = materialUV(3, uv_transforms.emissive);
+    frag.uvOcclusion = materialUV(4, uv_transforms.occlusion);
 }

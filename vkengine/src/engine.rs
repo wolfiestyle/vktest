@@ -3,7 +3,7 @@ use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, VkBuffer, VulkanDevice};
 use crate::instance::DeviceSelection;
-use crate::renderer::LightData;
+use crate::renderer::{LightData, MaterialUvTransforms};
 use crate::swapchain::Swapchain;
 use crate::texture::Texture;
 use crate::types::{ErrorDescription, VkError, VulkanResult, WindowSize};
@@ -34,6 +34,7 @@ pub struct VulkanEngine {
     pub(crate) default_normalmap: Texture,
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
+    default_uv_transforms: VkBuffer,
     samplers: Mutex<HashMap<SamplerOptions, VkOwned<vk::Sampler>>>,
     prev_frame_time: Instant,
     last_frame_time: Instant,
@@ -87,6 +88,11 @@ impl VulkanEngine {
         // TODO: save/load cache data
         let pipeline_cache = vk::PipelineCacheCreateInfo::default().create_owned(&device)?;
         let image_desc_layout = Self::pbr_descriptor_layout(&device)?;
+        let mut default_uv_transforms =
+            device.allocate_cpu_buffer(size_of::<MaterialUvTransforms>() as _, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        default_uv_transforms
+            .map()?
+            .write_object(&MaterialUvTransforms::from_gltf(&gltf_import::Material::DEFAULT), 0);
 
         let camera = Camera::default();
         let now = Instant::now();
@@ -112,6 +118,7 @@ impl VulkanEngine {
             samplers: Default::default(),
             pipeline_cache,
             pbr_desc_layout: image_desc_layout,
+            default_uv_transforms,
             prev_frame_time: now,
             last_frame_time: now,
             cpu_time_start: now,
@@ -165,6 +172,11 @@ impl VulkanEngine {
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(5)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
             ])
             .create_owned(device)?;
         device.debug(|d| d.set_object_name(*desc_layout, "PBR desc layout"));
@@ -339,10 +351,16 @@ impl VulkanEngine {
             .collect::<Result<Vec<_>, _>>()?;
 
         let count = gltf.materials.len() as u32 + 1;
-        let pool_sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: count * 5,
-        }];
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: count * 5,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: count,
+            },
+        ];
         let desc_pool = vk::DescriptorPoolCreateInfo::default()
             .max_sets(count)
             .pool_sizes(&pool_sizes)
@@ -353,27 +371,51 @@ impl VulkanEngine {
             .set_layouts(&vec![self.pbr_desc_layout(); count as usize])
             .create(&self.device)?;
 
-        self.write_pbr_descriptor_set(material_desc[0], None, None, None, None, None);
-        self.device
-            .debug(|d| d.set_object_name(material_desc[0], "Descriptor default material"));
-
-        for (material, &descriptor) in gltf.materials.iter().zip(material_desc.iter().skip(1)) {
-            let color = material.color_tex.map(|tex| &textures[tex.id].info);
-            let metal_rough = material.metallic_roughness_tex.map(|tex| &textures[tex.id].info);
-            let normal = material.normal_tex.map(|tex| &textures[tex.id].info);
-            let emissive = material.emissive_tex.map(|tex| &textures[tex.id].info);
-            let occlusion = material.occlusion_tex.map(|tex| &textures[tex.id].info);
-            self.write_pbr_descriptor_set(descriptor, color, metal_rough, normal, emissive, occlusion);
+        let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
+        let stride = transform_size.next_multiple_of(self.device.dev_info.min_uniform_buffer_offset_alignment);
+        let mut uv_transforms = self
+            .device
+            .allocate_cpu_buffer(stride * u64::from(count), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        {
+            let mut mapped = uv_transforms.map()?;
+            for (index, material) in std::iter::once(&gltf_import::Material::DEFAULT).chain(&gltf.materials).enumerate() {
+                let transforms = MaterialUvTransforms::from_gltf(material);
+                mapped.write_bytes(bytemuck::bytes_of(&transforms), index * stride as usize);
+            }
+        }
+        for (index, (material, &descriptor)) in std::iter::once(&gltf_import::Material::DEFAULT)
+            .chain(&gltf.materials)
+            .zip(&material_desc)
+            .enumerate()
+        {
+            let images = [
+                material.color_tex,
+                material.metallic_roughness_tex,
+                material.normal_tex,
+                material.emissive_tex,
+                material.occlusion_tex,
+            ]
+            .map(|texture| texture.map(|tex| &textures[tex.id].info));
+            let transform_info = vk::DescriptorBufferInfo {
+                buffer: uv_transforms.handle,
+                offset: index as u64 * stride,
+                range: transform_size,
+            };
+            self.write_pbr_descriptors(descriptor, images, &transform_info);
             self.device.debug(|d| {
                 d.set_object_name(
                     descriptor,
-                    &format!("Descriptor material {}", material.name.as_deref().unwrap_or("")),
+                    &format!(
+                        "Descriptor material {}",
+                        material.name.as_deref().unwrap_or(if index == 0 { "default" } else { "" })
+                    ),
                 )
             });
         }
         Ok(ModelResources {
             textures,
             desc_pool,
+            _uv_transforms: uv_transforms,
             material_desc,
         })
     }
@@ -382,6 +424,18 @@ impl VulkanEngine {
         &self, descriptor: vk::DescriptorSet, color: Option<&vk::DescriptorImageInfo>, metal_rough: Option<&vk::DescriptorImageInfo>,
         normal: Option<&vk::DescriptorImageInfo>, emissive: Option<&vk::DescriptorImageInfo>, occlusion: Option<&vk::DescriptorImageInfo>,
     ) {
+        let transform_info = vk::DescriptorBufferInfo {
+            buffer: self.default_uv_transforms.handle,
+            offset: 0,
+            range: size_of::<MaterialUvTransforms>() as _,
+        };
+        self.write_pbr_descriptors(descriptor, [color, metal_rough, normal, emissive, occlusion], &transform_info);
+    }
+
+    fn write_pbr_descriptors(
+        &self, descriptor: vk::DescriptorSet, images: [Option<&vk::DescriptorImageInfo>; 5], transforms: &vk::DescriptorBufferInfo,
+    ) {
+        let [color, metal_rough, normal, emissive, occlusion] = images;
         let desc_writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(descriptor)
@@ -408,6 +462,11 @@ impl VulkanEngine {
                 .dst_binding(4)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(slice::from_ref(occlusion.unwrap_or(&self.default_texture.info))),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor)
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(slice::from_ref(transforms)),
         ];
         unsafe {
             self.device.update_descriptor_sets(&desc_writes, &[]);
@@ -1039,6 +1098,7 @@ impl From<vk::SamplerAddressMode> for SamplerOptions {
 
 pub struct ModelResources {
     desc_pool: VkOwned<vk::DescriptorPool>,
+    _uv_transforms: VkBuffer,
     pub textures: Vec<Texture>,
     pub material_desc: Vec<vk::DescriptorSet>,
 }

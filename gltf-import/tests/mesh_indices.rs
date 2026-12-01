@@ -176,3 +176,38 @@ fn keeps_indices_local_to_each_primitive_in_a_shared_mesh() {
     assert_eq!(mesh.indices[first.index_range()], [0, 1, 2]);
     assert_eq!(mesh.indices[second.index_range()], indices.map(u32::from));
 }
+
+#[test]
+fn generates_tangents_from_the_transformed_normal_map_uv_set() {
+    let model = triangle_model(
+        &[0, 1, 2],
+        3,
+        r#"{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_1": 2}, "indices": 3, "material": 0}"#,
+    )
+    .replace(
+        r#""meshes":"#,
+        r#""extensionsUsed": ["KHR_texture_transform"],
+           "images": [{"uri": "data:image/png;base64,"}],
+           "textures": [{"source": 0}],
+           "materials": [{
+               "normalTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"texCoord": 1, "rotation": 1.57079632679}}}
+           }],
+           "meshes":"#,
+    );
+    let data = GltfData::from_memory(model.as_bytes()).unwrap();
+    for vertex in &data.meshes[0].vertices {
+        let [x, y, z, _] = vertex.tangent;
+        assert_eq!([x, y, z], [0, i16::MAX, 0]);
+    }
+
+    let missing_uv_set = model.replace(r#""TEXCOORD_1""#, r#""TEXCOORD_0""#);
+    assert!(matches!(
+        GltfData::from_memory(missing_uv_set.as_bytes()),
+        Err(ImportError::InvalidPrimitive { reason, .. }) if reason.contains("missing TEXCOORD_1")
+    ));
+    let unsupported_uv_set = model.replace(r#""texCoord": 1"#, r#""texCoord": 2"#);
+    assert!(matches!(
+        GltfData::from_memory(unsupported_uv_set.as_bytes()),
+        Err(ImportError::InvalidPrimitive { reason, .. }) if reason.contains("unsupported TEXCOORD_2")
+    ));
+}

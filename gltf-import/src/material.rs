@@ -92,6 +92,11 @@ impl UvTransform {
         rotation: 0.0,
         scale: [1.0; 2],
     };
+
+    pub fn affine(self) -> glam::Affine2 {
+        // Positive glTF rotation is counterclockwise in UV space, where V points down.
+        glam::Affine2::from_scale_angle_translation(self.scale.into(), -self.rotation, self.offset.into())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

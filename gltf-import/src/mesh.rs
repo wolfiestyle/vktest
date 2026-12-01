@@ -1,8 +1,8 @@
 use crate::import::BufferData;
-use crate::material::{Material, MaterialId};
+use crate::material::{Material, MaterialId, UvTransform};
 use crate::types::{ImportError, ImportResult};
 use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
-use glam::{Vec3, Vec3A};
+use glam::{Affine2, Vec3, Vec3A};
 use gltf::Semantic;
 use gltf::mesh::Mode;
 use std::ops::Range;
@@ -173,6 +173,7 @@ struct PrimData {
     texcoords0: Vec<[f32; 2]>,
     texcoords1: Vec<[f32; 2]>,
     tangent_uv_set: u32,
+    tangent_uv_transform: Affine2,
     colors: Vec<[u8; 4]>,
     indices: Vec<u32>,
 }
@@ -226,6 +227,10 @@ impl PrimData {
             }
         }
         let tangent_uv_set = material_data.normal_tex.map_or(0, |texture| texture.uv_set);
+        let tangent_uv_transform = material_data
+            .normal_tex
+            .map_or(UvTransform::IDENTITY, |texture| texture.transform)
+            .affine();
 
         let reader = prim.reader(|buffer| buffers.get(buffer.index()).map(|buf| buf.data.as_slice()));
 
@@ -299,6 +304,7 @@ impl PrimData {
             texcoords0,
             texcoords1,
             tangent_uv_set,
+            tangent_uv_transform,
             colors,
             indices,
         };
@@ -364,7 +370,8 @@ impl Geometry for PrimData {
         } else {
             &self.texcoords0
         };
-        texcoords[self.indices[face * 3 + vert] as usize]
+        let uv = texcoords[self.indices[face * 3 + vert] as usize];
+        self.tangent_uv_transform.transform_point2(uv.into()).to_array()
     }
 
     fn set_tangent(&mut self, tangent_space: Option<TangentSpace>, face: usize, vert: usize) {

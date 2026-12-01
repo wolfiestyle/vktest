@@ -423,6 +423,51 @@ impl MaterialData {
     }
 }
 
+// Match the std140 UvTransform and MaterialUvTransforms in pbr.vert.glsl.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct UvTransform {
+    u: Vec4,
+    v: Vec4,
+}
+
+impl UvTransform {
+    fn from_gltf(texture: Option<gltf_import::TextureInfo>) -> Self {
+        let transform = texture
+            .map_or(gltf_import::UvTransform::IDENTITY, |texture| texture.transform)
+            .affine();
+        let [ux, vx] = transform.matrix2.x_axis.to_array();
+        let [uy, vy] = transform.matrix2.y_axis.to_array();
+        let [tx, ty] = transform.translation.to_array();
+        Self {
+            u: Vec4::new(ux, uy, tx, 0.0),
+            v: Vec4::new(vx, vy, ty, 0.0),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct MaterialUvTransforms {
+    base_color: UvTransform,
+    metallic_roughness: UvTransform,
+    normal: UvTransform,
+    emissive: UvTransform,
+    occlusion: UvTransform,
+}
+
+impl MaterialUvTransforms {
+    pub(crate) fn from_gltf(material: &gltf_import::Material) -> Self {
+        Self {
+            base_color: UvTransform::from_gltf(material.color_tex),
+            metallic_roughness: UvTransform::from_gltf(material.metallic_roughness_tex),
+            normal: UvTransform::from_gltf(material.normal_tex),
+            emissive: UvTransform::from_gltf(material.emissive_tex),
+            occlusion: UvTransform::from_gltf(material.occlusion_tex),
+        }
+    }
+}
+
 pub struct SkyboxRenderer {
     device: Arc<VulkanDevice>,
     desc_layout: VkOwned<vk::DescriptorSetLayout>,
@@ -548,6 +593,36 @@ struct SkyboxParams {
 mod tests {
     use super::*;
     use gltf_import::{Material, TextureInfo};
+
+    #[test]
+    fn packs_mirrored_rotated_uvs_into_their_material_slot() {
+        let material = Material {
+            occlusion_tex: Some(TextureInfo {
+                transform: gltf_import::UvTransform {
+                    offset: [0.1, 0.2],
+                    rotation: std::f32::consts::FRAC_PI_2,
+                    scale: [-2.0, 3.0],
+                },
+                ..TextureInfo::new(9, 1)
+            }),
+            ..Material::DEFAULT
+        };
+        let transforms = MaterialUvTransforms::from_gltf(&material);
+        assert_eq!(size_of::<MaterialUvTransforms>(), 5 * 32);
+
+        let uv = Vec4::new(0.25, 0.5, 1.0, 0.0);
+        for transform in [
+            transforms.base_color,
+            transforms.metallic_roughness,
+            transforms.normal,
+            transforms.emissive,
+        ] {
+            assert_eq!(transform.u.dot(uv), 0.25);
+            assert_eq!(transform.v.dot(uv), 0.5);
+        }
+        assert!((transforms.occlusion.u.dot(uv) - 1.6).abs() < 1e-6);
+        assert!((transforms.occlusion.v.dot(uv) - 0.7).abs() < 1e-6);
+    }
 
     #[test]
     fn packs_each_material_texture_uv_set_into_its_shader_bit() {
