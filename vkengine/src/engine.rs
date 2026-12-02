@@ -416,6 +416,7 @@ impl VulkanEngine {
             );
         }
 
+        let clear_color = clear_color.or_else(|| (self.scene_rect().extent != self.swapchain.extent).then_some([0.0, 0.0, 0.0, 1.0]));
         let color_attach = self.swapchain.color_attachment(image_idx, clear_color);
         let depth_attach = self.swapchain.depth_attachment(self.reverse_depth);
         let render_info = vk::RenderingInfo::default()
@@ -473,6 +474,20 @@ impl VulkanEngine {
                 .describe_err("Failed to end recording secondary command buffer")?;
         }
         Ok(cmd_buffer)
+    }
+
+    pub(crate) fn scene_rect(&self) -> vk::Rect2D {
+        fit_scene_rect(self.swapchain.extent, self.camera.fixed_aspect_ratio())
+    }
+
+    pub(crate) fn scene_viewport(&self, rect: vk::Rect2D) -> vk::Viewport {
+        vk::Viewport {
+            x: rect.offset.x as f32,
+            y: rect.offset.y as f32,
+            width: rect.extent.width as f32,
+            height: rect.extent.height as f32,
+            ..self.swapchain.viewport()
+        }
     }
 
     pub fn update(&mut self) {
@@ -603,6 +618,39 @@ impl VulkanEngine {
         drop(draw_commands);
         Ok(())
     }
+}
+
+fn fit_scene_rect(extent: vk::Extent2D, aspect: Option<f32>) -> vk::Rect2D {
+    let Some(aspect) = aspect else {
+        return vk::Rect2D {
+            extent,
+            offset: vk::Offset2D::default(),
+        };
+    };
+    let width = extent.width.min(((extent.height as f32 * aspect).round() as u32).max(1));
+    let height = extent.height.min(((extent.width as f32 / aspect).round() as u32).max(1));
+    vk::Rect2D {
+        offset: vk::Offset2D {
+            x: ((extent.width - width) / 2) as i32,
+            y: ((extent.height - height) / 2) as i32,
+        },
+        extent: vk::Extent2D { width, height },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fits_fixed_camera_aspect_in_wide_and_tall_windows() {
+    let wide = vk::Extent2D { width: 800, height: 600 };
+    let tall = vk::Extent2D { width: 600, height: 800 };
+    let square = vk::Extent2D { width: 600, height: 600 };
+    let letterbox = fit_scene_rect(wide, Some(1.0));
+    assert_eq!(letterbox.extent, square);
+    assert_eq!(letterbox.offset, vk::Offset2D { x: 100, y: 0 });
+    let letterbox = fit_scene_rect(tall, Some(1.0));
+    assert_eq!(letterbox.extent, square);
+    assert_eq!(letterbox.offset, vk::Offset2D { x: 0, y: 100 });
+    assert_eq!(fit_scene_rect(wide, None).extent, wide);
 }
 
 impl Drop for VulkanEngine {

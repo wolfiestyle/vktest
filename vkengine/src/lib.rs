@@ -17,7 +17,7 @@ mod window_surface;
 pub use baker::Baker;
 #[cfg(feature = "winit")]
 pub use camera::CameraInput;
-pub use camera::{Camera, CameraController};
+pub use camera::{Camera, CameraController, CameraProjection};
 pub use create::{CreateFromInfo, VkOwned};
 pub use device::{CubeData, ImageData, VkBuffer, VkImage, VulkanDevice};
 pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, SamplerOptions, UploadBuffer, VulkanEngine};

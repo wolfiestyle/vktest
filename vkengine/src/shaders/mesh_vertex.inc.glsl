@@ -13,9 +13,10 @@ layout(binding = 0) uniform ObjectUniforms {
     mat4 mvp;
     mat4 model;
     mat4 normal_matrix;
-    vec3 view_pos;
+    vec3 view_vector;
     uint num_lights;
     float model_orientation;
+    float perspective;
 };
 
 #include "mesh_material.inc.glsl"

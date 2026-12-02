@@ -404,11 +404,20 @@ impl Camera {
     pub fn from_gltf(camera: &gltf_import::Camera, node: &gltf_import::Node) -> Self {
         let mut this = Self::default();
         this.set_transform(node.transform);
-        if let gltf_import::Projection::Perspective { yfov, znear, zfar, .. } = camera.projection {
-            this.fov = yfov;
-            this.near = znear;
-            this.far = zfar;
-        }
+        this.projection = match camera.projection {
+            gltf_import::Projection::Perspective { aspect, yfov, znear, zfar } => crate::CameraProjection::Perspective {
+                fov: yfov,
+                aspect_ratio: aspect,
+                near: znear,
+                far: zfar,
+            },
+            gltf_import::Projection::Ortographic { xmag, ymag, znear, zfar } => crate::CameraProjection::Orthographic {
+                half_width: xmag,
+                half_height: ymag,
+                near: znear,
+                far: zfar,
+            },
+        };
         this
     }
 }
@@ -536,6 +545,57 @@ mod tests {
         min: [0.0; 3],
         max: [0.0; 3],
     };
+
+    #[test]
+    fn imports_orthographic_and_perspective_camera_projections() {
+        let data = GltfData::from_memory(
+            br#"{
+                "asset": {"version": "2.0"},
+                "scenes": [{"nodes": [0, 1, 2]}],
+                "nodes": [{"camera": 0}, {"camera": 1}, {"camera": 2}],
+                "cameras": [
+                    {"type": "orthographic", "orthographic": {"xmag": 2.0, "ymag": 1.5, "znear": 0.0, "zfar": 16.0}},
+                    {"type": "perspective", "perspective": {"aspectRatio": 1.0, "yfov": 0.7, "znear": 0.5, "zfar": 12.0}},
+                    {"type": "perspective", "perspective": {"yfov": 0.7, "znear": 0.5}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let cameras: Vec<_> = data.scenes[0]
+            .nodes(&data)
+            .map(|node| Camera::from_gltf(&data[node.camera.unwrap()], node))
+            .collect();
+
+        assert_eq!(
+            cameras[0].projection,
+            crate::CameraProjection::Orthographic {
+                half_width: 2.0,
+                half_height: 1.5,
+                near: 0.0,
+                far: 16.0
+            }
+        );
+        assert_eq!(
+            cameras[1].projection,
+            crate::CameraProjection::Perspective {
+                fov: 0.7,
+                aspect_ratio: Some(1.0),
+                near: 0.5,
+                far: Some(12.0)
+            }
+        );
+        assert_eq!(cameras[1].get_projection(2.0, true), cameras[1].get_projection(1.0, true));
+        assert_eq!(
+            cameras[2].projection,
+            crate::CameraProjection::Perspective {
+                fov: 0.7,
+                aspect_ratio: None,
+                near: 0.5,
+                far: None
+            }
+        );
+        assert_ne!(cameras[2].get_projection(2.0, true), cameras[2].get_projection(1.0, true));
+    }
 
     #[test]
     fn packs_five_six_bit_uv_selectors_in_shader_order() {

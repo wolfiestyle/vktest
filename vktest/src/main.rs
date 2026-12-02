@@ -5,7 +5,7 @@ use std::time::Duration;
 use vkengine::gltf::import::GltfData;
 use vkengine::gui::egui;
 use vkengine::scene::{Background, EnvironmentOptions, Frame, SceneRenderer, SkyboxView};
-use vkengine::{CameraController, CameraInput, LightType, VkError};
+use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightType, VkError};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::EventLoop;
@@ -57,7 +57,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     drop(gltf);
 
     let mut cur_scene = renderer.default_scene(model)?;
+    let mut camera_index = 0;
     let mut camera = renderer.initial_camera(cur_scene)?;
+    let mut clip_planes = ClipPlaneInputs::new(camera.projection);
     let mut controller = CameraController::new(&camera);
     let mut lights = renderer.scene(cur_scene)?.lights.clone();
 
@@ -82,7 +84,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut fullscreen = false;
     let mut settings = renderer.settings();
     let mut num_lights = lights.len();
-    let mut fov = camera.fov.to_degrees();
     let mut debug_mode = DebugMode::None;
     let mut solid_background = args.solid_background || environment.is_none();
     let mut clear_rgb = [0.02; 3];
@@ -203,6 +204,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             });
                         ui.checkbox(&mut settings.vsync, "VSync");
                         ui.add_space(10.0);
+                        let previous_scene = cur_scene;
                         egui::ComboBox::from_label("Scene")
                             .selected_text(format!("Scene {}", cur_scene.index()))
                             .show_ui(ui, |ui| {
@@ -212,29 +214,32 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 }
                                 if s != cur_scene.index() {
                                     cur_scene = renderer.scene_id(model, s).unwrap();
-                                    lights.clone_from(&renderer.scene(cur_scene).unwrap().lights);
-                                    num_lights = lights.len();
                                 }
                             });
-                        ui.label("Camera:");
-                        ui.horizontal(|ui| {
-                            ui.label("X");
-                            ui.add(egui::DragValue::new(&mut camera.position.x).speed(0.1).range(-10000.0..=10000.0));
-                            ui.label("Y");
-                            ui.add(egui::DragValue::new(&mut camera.position.y).speed(0.1).range(-10000.0..=10000.0));
-                            ui.label("Z");
-                            ui.add(egui::DragValue::new(&mut camera.position.z).speed(0.1).range(-10000.0..=10000.0));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Roll");
-                            ui.add(egui::DragValue::new(&mut controller.roll).range(-360.0..=360.0));
-                            ui.checkbox(&mut controller.flying, "Flying");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("fov: ");
-                            ui.add(egui::Slider::new(&mut fov, 1.0..=120.0));
-                            camera.fov = fov.to_radians();
-                        });
+                        let scene = renderer.scene(cur_scene).unwrap();
+                        let scene_changed = cur_scene != previous_scene;
+                        if scene_changed {
+                            lights.clone_from(&scene.lights);
+                            num_lights = lights.len();
+                            camera_index = 0;
+                        }
+                        let selected_camera = camera_picker(ui, &scene.cameras, camera_index);
+                        if scene_changed || selected_camera.is_some() {
+                            camera_index = selected_camera.unwrap_or(camera_index);
+                            camera = scene
+                                .cameras
+                                .get(camera_index)
+                                .copied()
+                                .unwrap_or_else(|| renderer.initial_camera(cur_scene).unwrap());
+                            clip_planes = ClipPlaneInputs::new(camera.projection);
+                            controller = CameraController {
+                                flying: controller.flying,
+                                ..CameraController::new(&camera)
+                            };
+                            camera_input = CameraInput::default();
+                        }
+                        camera_controls(ui, &mut camera, &mut controller);
+                        clip_planes.show(ui, &mut camera.projection);
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.label("Lights:");
@@ -341,6 +346,179 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn camera_picker(ui: &mut egui::Ui, cameras: &[Camera], index: usize) -> Option<usize> {
+    let label = |index: usize| {
+        let Some(camera) = cameras.get(index) else {
+            return "Default camera".to_owned();
+        };
+        let projection = match camera.projection {
+            CameraProjection::Perspective { .. } => "Perspective",
+            CameraProjection::Orthographic { .. } => "Orthographic",
+        };
+        format!("Camera {} ({projection})", index + 1)
+    };
+    egui::ComboBox::from_id_salt("scene_camera")
+        .selected_text(label(index))
+        .show_ui(ui, |ui| {
+            let mut picked = None;
+            for i in 0..cameras.len().max(1) {
+                if ui.selectable_label(index == i, label(i)).clicked() {
+                    picked = Some(i);
+                }
+            }
+            picked
+        })
+        .inner
+        .flatten()
+}
+
+fn camera_controls(ui: &mut egui::Ui, camera: &mut Camera, controller: &mut CameraController) {
+    ui.horizontal(|ui| {
+        for (axis, coord) in [
+            ("X", &mut camera.position.x),
+            ("Y", &mut camera.position.y),
+            ("Z", &mut camera.position.z),
+        ] {
+            ui.label(axis);
+            ui.add(egui::DragValue::new(coord).speed(0.1).range(-10000.0..=10000.0));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Roll");
+        ui.add(egui::DragValue::new(&mut controller.roll).range(-360.0..=360.0));
+        ui.checkbox(&mut controller.flying, "Flying");
+    });
+    match &mut camera.projection {
+        CameraProjection::Perspective { fov, .. } => {
+            ui.horizontal(|ui| {
+                ui.label("Vertical FOV");
+                let mut degrees = fov.to_degrees();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut degrees, 1.0..=179.9)
+                            .clamping(egui::SliderClamping::Edits)
+                            .suffix("°"),
+                    )
+                    .changed()
+                {
+                    *fov = degrees.to_radians();
+                }
+            });
+        }
+        CameraProjection::Orthographic {
+            half_width, half_height, ..
+        } => {
+            for (label, extent, editable) in [
+                ("Half-width", half_width, !camera.use_window_aspect_ratio),
+                ("Half-height", half_height, true),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    if editable {
+                        ui.add(
+                            egui::DragValue::new(extent)
+                                .speed(0.01)
+                                .range(f32::MIN_POSITIVE..=f32::MAX)
+                                .clamp_existing_to_range(false),
+                        );
+                    } else {
+                        ui.label("Fits window");
+                    }
+                });
+            }
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label("Aspect ratio");
+        if let Some(ratio) = camera.projection.aspect_ratio() {
+            let ratio = format!("{ratio:.3}");
+            let ratio = ratio.trim_end_matches('0').trim_end_matches('.');
+            ui.radio_value(&mut camera.use_window_aspect_ratio, false, format!("{ratio}:1"));
+            ui.radio_value(&mut camera.use_window_aspect_ratio, true, "window");
+        } else {
+            ui.label("window");
+        }
+    });
+}
+
+struct ClipPlaneInputs {
+    near: String,
+    far: String,
+}
+
+impl ClipPlaneInputs {
+    fn new(projection: CameraProjection) -> Self {
+        let (near, far) = match projection {
+            CameraProjection::Perspective { near, far, .. } => (near, far),
+            CameraProjection::Orthographic { near, far, .. } => (near, Some(far)),
+        };
+        Self {
+            near: near.to_string(),
+            far: far.map_or_else(String::new, |far| far.to_string()),
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, projection: &mut CameraProjection) {
+        let perspective = matches!(projection, CameraProjection::Perspective { .. });
+        ui.horizontal(|ui| {
+            ui.label("Near");
+            ui.add(egui::TextEdit::singleline(&mut self.near).desired_width(55.0));
+            ui.label("Far");
+            let mut far = egui::TextEdit::singleline(&mut self.far).desired_width(55.0);
+            if perspective {
+                far = far.hint_text("∞");
+            }
+            ui.add(far);
+        });
+        if let Err(message) = self.apply(projection) {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+    }
+
+    fn apply(&self, projection: &mut CameraProjection) -> Result<(), &'static str> {
+        let perspective = matches!(projection, CameraProjection::Perspective { .. });
+        let near = self.near.trim().parse::<f32>().map_err(|_| "Enter a number for the near plane.")?;
+        if !near.is_finite() || near < 0.0 || (perspective && near == 0.0) {
+            return Err(if perspective {
+                "Near must be positive and finite."
+            } else {
+                "Near must be finite and at least zero."
+            });
+        }
+
+        let far_text = self.far.trim();
+        let far = if perspective && far_text.is_empty() {
+            None
+        } else {
+            let far = far_text.parse::<f32>().map_err(|_| "Enter a number for the far plane.")?;
+            if !far.is_finite() || far <= near {
+                return Err("Far must be finite and greater than near.");
+            }
+            Some(far)
+        };
+
+        match projection {
+            CameraProjection::Perspective {
+                near: camera_near,
+                far: camera_far,
+                ..
+            } => {
+                *camera_near = near;
+                *camera_far = far;
+            }
+            CameraProjection::Orthographic {
+                near: camera_near,
+                far: camera_far,
+                ..
+            } => {
+                *camera_near = near;
+                *camera_far = far.unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DebugMode {
     None,
@@ -350,9 +528,49 @@ enum DebugMode {
 
 #[cfg(test)]
 mod tests {
-    use super::Arguments;
+    use super::{Arguments, Camera, CameraProjection, ClipPlaneInputs};
     use clap::{Parser, error::ErrorKind};
     use std::path::Path;
+
+    #[test]
+    fn clip_plane_inputs_update_only_valid_projections() {
+        let mut projection = Camera::default().projection;
+        let mut inputs = ClipPlaneInputs::new(projection);
+        inputs.near = "0.5".to_owned();
+        inputs.far = "25".to_owned();
+        inputs.apply(&mut projection).unwrap();
+        assert!(matches!(
+            projection,
+            CameraProjection::Perspective {
+                near: 0.5,
+                far: Some(25.0),
+                ..
+            }
+        ));
+
+        let valid = projection;
+        for invalid_far in ["1e", "0.25", "inf"] {
+            inputs.far = invalid_far.to_owned();
+            assert!(inputs.apply(&mut projection).is_err());
+            assert_eq!(projection, valid);
+        }
+        inputs.far.clear();
+        inputs.apply(&mut projection).unwrap();
+        assert!(matches!(projection, CameraProjection::Perspective { near: 0.5, far: None, .. }));
+        inputs.near = "0".to_owned();
+        assert!(inputs.apply(&mut projection).is_err());
+
+        let mut orthographic = CameraProjection::Orthographic {
+            half_width: 1.0,
+            half_height: 1.0,
+            near: 0.5,
+            far: 10.0,
+        };
+        assert!(inputs.apply(&mut orthographic).is_err());
+        inputs.far = "20".to_owned();
+        inputs.apply(&mut orthographic).unwrap();
+        assert!(matches!(orthographic, CameraProjection::Orthographic { near: 0.0, far: 20.0, .. }));
+    }
 
     #[test]
     fn leaves_unspecified_options_unset() {

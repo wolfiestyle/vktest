@@ -11,12 +11,50 @@ use winit::{
 pub struct Camera {
     pub position: Vec3,
     pub rotation: Quat,
-    pub fov: f32,
-    pub near: f32,
-    pub far: Option<f32>,
+    pub projection: CameraProjection,
+    /// Fill the viewport while preserving vertical framing.
+    pub use_window_aspect_ratio: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CameraProjection {
+    Perspective {
+        /// Vertical field of view in radians.
+        fov: f32,
+        /// Width divided by height. `None` uses the viewport aspect ratio.
+        aspect_ratio: Option<f32>,
+        near: f32,
+        far: Option<f32>,
+    },
+    Orthographic {
+        half_width: f32,
+        half_height: f32,
+        near: f32,
+        far: f32,
+    },
+}
+
+impl CameraProjection {
+    /// The projection's fixed width-to-height ratio, when it defines one.
+    pub fn aspect_ratio(self) -> Option<f32> {
+        match self {
+            Self::Perspective { aspect_ratio, .. } => aspect_ratio,
+            Self::Orthographic {
+                half_width, half_height, ..
+            } => Some((half_width / half_height).abs()),
+        }
+    }
 }
 
 impl Camera {
+    pub(crate) fn fixed_aspect_ratio(&self) -> Option<f32> {
+        if self.use_window_aspect_ratio {
+            None
+        } else {
+            self.projection.aspect_ratio()
+        }
+    }
+
     pub fn look_at(&mut self, center: Vec3) {
         let dir = center - self.position;
         if let Some(dir) = dir.try_normalize() {
@@ -60,13 +98,41 @@ impl Camera {
         Affine3A::from_quat(self.rotation.conjugate())
     }
 
+    pub(crate) fn skybox_viewproj_inverse(&self, scene_projection: Mat4, viewport_aspect: f32, reverse_depth: bool) -> Mat4 {
+        let projection = match self.projection {
+            CameraProjection::Perspective { .. } => scene_projection,
+            // The sky is a backdrop. Give it a perspective view even when the
+            // scene geometry uses parallel projection.
+            CameraProjection::Orthographic { .. } => Self::default().get_projection(viewport_aspect, reverse_depth),
+        };
+        (projection * self.get_view_rotation()).inverse()
+    }
+
     pub(crate) fn get_projection(&self, aspect: f32, reverse_depth: bool) -> Mat4 {
-        if reverse_depth {
-            vulkan::perspective_infinite_reverse(self.fov, aspect, self.near)
-        } else if let Some(far) = self.far {
-            vulkan::perspective(self.fov, aspect, self.near, far)
-        } else {
-            vulkan::perspective_infinite(self.fov, aspect, self.near)
+        match self.projection {
+            CameraProjection::Perspective { fov, near, far, .. } => {
+                let aspect = self.fixed_aspect_ratio().unwrap_or(aspect);
+                match (far, reverse_depth) {
+                    (Some(far), false) => vulkan::perspective(fov, aspect, near, far),
+                    (Some(far), true) => vulkan::perspective(fov, aspect, far, near),
+                    (None, false) => vulkan::perspective_infinite(fov, aspect, near),
+                    (None, true) => vulkan::perspective_infinite_reverse(fov, aspect, near),
+                }
+            }
+            CameraProjection::Orthographic {
+                half_width,
+                half_height,
+                near,
+                far,
+            } => {
+                let half_width = if self.use_window_aspect_ratio {
+                    (half_height.abs() * aspect).copysign(half_width)
+                } else {
+                    half_width
+                };
+                let (near, far) = if reverse_depth { (far, near) } else { (near, far) };
+                vulkan::orthographic(-half_width, half_width, -half_height, half_height, near, far)
+            }
         }
     }
 }
@@ -77,9 +143,13 @@ impl Default for Camera {
         Self {
             position: Vec3::ZERO,
             rotation: Quat::IDENTITY,
-            fov: 60.0_f32.to_radians(),
-            near: 0.05,
-            far: None,
+            projection: CameraProjection::Perspective {
+                fov: 60.0_f32.to_radians(),
+                aspect_ratio: None,
+                near: 0.05,
+                far: None,
+            },
+            use_window_aspect_ratio: false,
         }
     }
 }
@@ -287,20 +357,33 @@ mod tests {
     #[test]
     fn finite_projection_maps_near_and_far_to_zero_and_one() {
         let camera = Camera {
-            near: 0.5,
-            far: Some(64.0),
+            projection: CameraProjection::Perspective {
+                fov: 1.0,
+                aspect_ratio: None,
+                near: 0.5,
+                far: Some(64.0),
+            },
             ..Camera::default()
         };
         let projection = camera.get_projection(1.5, false);
+        let reverse = camera.get_projection(1.5, true);
 
         assert_depth(projection, 0.5, 0.0);
         assert_depth(projection, 64.0, 1.0);
+        assert_depth(reverse, 0.5, 1.0);
+        assert_depth(reverse, 64.0, 0.0);
+        assert!(reverse.project_point3(Vec3::NEG_Z * 128.0).z < 0.0);
     }
 
     #[test]
     fn infinite_projections_map_depth_in_opposite_directions() {
         let camera = Camera {
-            near: 0.5,
+            projection: CameraProjection::Perspective {
+                fov: 1.0,
+                aspect_ratio: None,
+                near: 0.5,
+                far: None,
+            },
             ..Camera::default()
         };
         let forward = camera.get_projection(1.5, false);
@@ -318,11 +401,97 @@ mod tests {
         let above_center = Vec3::new(0.0, 1.0, -4.0);
         let infinite = camera.get_projection(1.5, false);
         let reverse = camera.get_projection(1.5, true);
-        camera.far = Some(64.0);
+        camera.projection = CameraProjection::Perspective {
+            fov: 1.0,
+            aspect_ratio: None,
+            near: 0.5,
+            far: Some(64.0),
+        };
         let finite = camera.get_projection(1.5, false);
 
         for projection in [infinite, reverse, finite] {
             assert!(projection.project_point3(above_center).y < 0.0);
+        }
+    }
+
+    #[test]
+    fn orthographic_projection_preserves_size_and_clipping_planes() {
+        let camera = Camera {
+            projection: CameraProjection::Orthographic {
+                half_width: 2.0,
+                half_height: 1.0,
+                near: 0.0,
+                far: 10.0,
+            },
+            ..Camera::default()
+        };
+        for (reverse, near_depth, far_depth) in [(false, 0.0, 1.0), (true, 1.0, 0.0)] {
+            let projection = camera.get_projection(1.5, reverse);
+            assert_depth(projection, 0.0, near_depth);
+            assert_depth(projection, 10.0, far_depth);
+            for distance in [1.0, 9.0] {
+                let projected = projection.project_point3(Vec3::new(2.0, 1.0, -distance));
+                assert!((projected.x - 1.0).abs() < EPSILON);
+                assert!((projected.y + 1.0).abs() < EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn window_aspect_override_preserves_vertical_framing_and_restores_fixed_projection() {
+        for projection in [
+            CameraProjection::Perspective {
+                fov: 1.0,
+                aspect_ratio: Some(1.0),
+                near: 0.1,
+                far: None,
+            },
+            CameraProjection::Orthographic {
+                half_width: 1.0,
+                half_height: 1.0,
+                near: 0.0,
+                far: 10.0,
+            },
+        ] {
+            let mut camera = Camera {
+                projection,
+                ..Camera::default()
+            };
+            let fixed = camera.get_projection(2.0, true);
+            assert_eq!(camera.fixed_aspect_ratio(), Some(1.0));
+
+            camera.use_window_aspect_ratio = true;
+            let full = camera.get_projection(2.0, true);
+            assert_eq!(camera.fixed_aspect_ratio(), None);
+            assert_eq!(full.x_axis.x, fixed.x_axis.x / 2.0);
+            assert_eq!(full.y_axis, fixed.y_axis);
+            assert_eq!(full.z_axis, fixed.z_axis);
+            assert_eq!(full.w_axis, fixed.w_axis);
+
+            camera.use_window_aspect_ratio = false;
+            assert_eq!(camera.get_projection(2.0, true), fixed);
+        }
+    }
+
+    #[test]
+    fn orthographic_camera_skybox_rays_vary_across_the_viewport() {
+        let camera = Camera {
+            position: Vec3::new(3.0, 2.0, 1.0),
+            rotation: Quat::from_rotation_y(0.5),
+            projection: CameraProjection::Orthographic {
+                half_width: 2.0,
+                half_height: 1.0,
+                near: 0.0,
+                far: 10.0,
+            },
+            ..Camera::default()
+        };
+        for (reverse, far_depth) in [(false, 1.0), (true, 0.0)] {
+            let inverse = camera.skybox_viewproj_inverse(camera.get_projection(2.0, reverse), 2.0, reverse);
+            // Match the skybox vertex shader, which uses the xyz components as a direction.
+            let ray = |x| (inverse * glam::Vec4::new(x, 0.0, far_depth, 1.0)).truncate().normalize();
+            assert!(ray(0.0).abs_diff_eq(camera.rotation * Vec3::NEG_Z, EPSILON));
+            assert!(ray(-1.0).dot(ray(1.0)) < 0.5);
         }
     }
 

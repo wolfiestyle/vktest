@@ -12,9 +12,10 @@ layout(set = 0, binding = 0) uniform ObjectUniforms {
     mat4 mvp;
     mat4 model;
     mat4 normal_matrix;
-    vec3 view_pos;
+    vec3 view_vector;
     uint num_lights;
     float model_orientation;
+    float perspective;
 };
 
 layout(set = 0, binding = 1, std140) readonly buffer LightBuffer {
@@ -57,7 +58,8 @@ void decodeLight(LightData light, out vec3 L, out vec3 radiance) {
 }
 
 vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao) {
-    vec3 V = normalize(view_pos - frag.Pos);
+    // Parallel view rays for orthographic cameras, rays to the eye for perspective.
+    vec3 V = normalize(view_vector - frag.Pos * perspective);
     vec3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), Epsilon);
     vec3 F0 = mix(Fdielectric, albedo, metallic);

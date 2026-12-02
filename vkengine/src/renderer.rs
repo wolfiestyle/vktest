@@ -441,8 +441,9 @@ impl<V: VertexInput> MeshRenderer<V> {
             // object
             self.device
                 .debug(|d| d.cmd_begin_label(cmd_buffer, "3D object", [0.2, 0.6, 0.4, 1.0]));
-            self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
-            self.device.cmd_set_scissor(cmd_buffer, 0, &[engine.swapchain.extent_rect()]);
+            let rect = engine.scene_rect();
+            self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
+            self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
             self.device.cmd_set_front_face(cmd_buffer, front_face);
             let obj_buffer_info = self.obj_uniforms.descriptor(engine);
             let light_buffer_info = engine.light_buffer.descriptor(engine);
@@ -534,14 +535,19 @@ impl<V: VertexInput> MeshRenderer<V> {
             .try_inverse()
             .map(|inverse| inverse.transpose())
             .unwrap_or(linear_model);
+        let (view_vector, perspective) = match engine.camera.projection {
+            crate::CameraProjection::Perspective { .. } => (engine.camera.position, 1.0),
+            crate::CameraProjection::Orthographic { .. } => (engine.camera.rotation * Vec3::Z, 0.0),
+        };
         ObjectUniforms {
             mvp: engine.view_proj * self.model,
             model: self.model.into(),
             normal_matrix: Mat4::from_mat3(normal_matrix),
-            view_pos: engine.camera.position,
+            view_vector,
             num_lights: engine.uploaded_light_count,
             model_orientation: if linear_model.determinant() < 0.0 { -1.0 } else { 1.0 },
-            _padding: [0.0; 3],
+            perspective,
+            _padding: [0.0; 2],
         }
     }
 
@@ -700,10 +706,11 @@ struct ObjectUniforms {
     mvp: Mat4,
     model: Mat4,
     normal_matrix: Mat4,
-    view_pos: Vec3,
+    view_vector: Vec3,
     num_lights: u32,
     model_orientation: f32,
-    _padding: [f32; 3],
+    perspective: f32,
+    _padding: [f32; 2],
 }
 
 #[repr(C)]
@@ -870,8 +877,12 @@ impl SkyboxRenderer {
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
 
         let far_depth = if engine.reverse_depth { 0.0 } else { 1.0 };
+        let rect = engine.scene_rect();
+        let aspect = rect.extent.width as f32 / rect.extent.height as f32;
         let params = SkyboxParams {
-            viewproj_inv: (engine.projection * engine.camera.get_view_rotation()).inverse(),
+            viewproj_inv: engine
+                .camera
+                .skybox_viewproj_inverse(engine.projection, aspect, engine.reverse_depth),
             params: Vec4::new(self.lod, 0.0, far_depth, 0.0),
         };
         unsafe {
@@ -880,8 +891,8 @@ impl SkyboxRenderer {
                 .debug(|d| d.cmd_begin_label(cmd_buffer, "Background", [0.2, 0.4, 0.6, 1.0]));
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
-            self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
-            self.device.cmd_set_scissor(cmd_buffer, 0, &[engine.swapchain.extent_rect()]);
+            self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
+            self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
             self.device.pushdesc_fn.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
