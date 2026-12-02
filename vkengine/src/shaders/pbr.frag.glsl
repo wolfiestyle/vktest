@@ -117,5 +117,5 @@ void main() {
     }
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion) + emissive;
     vec3 color = tonemapReinhard(radiance);
-    outColor = vec4(color, 1.0);
+    outColor = meshOutputColor(color, albedo.a);
 }

@@ -23,5 +23,5 @@ void main() {
         color += texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     }
     // sRGB attachments encode linear RGB on write.
-    outColor = vec4(targetIsSrgb ? color : linearToSrgb(color), 1.0);
+    outColor = meshOutputColor(targetIsSrgb ? color : linearToSrgb(color), baseColor.a);
 }

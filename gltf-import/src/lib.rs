@@ -11,5 +11,6 @@ pub use mesh::*;
 pub use scene::*;
 pub use types::*;
 
+pub use gltf::mesh::BoundingBox;
 pub use gltf::texture::{MagFilter, MinFilter, WrappingMode};
 pub use image::DynamicImage;

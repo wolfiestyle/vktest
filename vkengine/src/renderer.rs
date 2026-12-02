@@ -41,11 +41,13 @@ impl MeshShading {
 }
 
 /// How a mesh draw treats the alpha component of its base color.
+#[repr(u32)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum MeshAlphaMode {
     #[default]
-    Opaque,
-    Mask,
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2,
 }
 
 type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode);
@@ -169,29 +171,31 @@ impl MeshPipelineCache {
                 let mut builder = Pipeline::builder_graphics(shader)
                     .dynamic_front_face()
                     .topology(topology)
+                    .mode(if alpha_mode == MeshAlphaMode::Blend {
+                        PipelineMode::Transparent
+                    } else {
+                        PipelineMode::Opaque
+                    })
                     .descriptor_layouts(&layouts)
                     .push_constants(&push_constants)
                     .render_to_swapchain(&engine.swapchain);
                 builder.binding_desc.push(binding);
                 builder.attrib_desc = attributes;
 
-                let bool_size = size_of::<vk::Bool32>();
+                let word_size = size_of::<u32>();
                 let specialization = [
                     vk::SpecializationMapEntry {
-                        constant_id: 1, // ALPHA_MASK in both mesh fragment shaders
+                        constant_id: 1, // ALPHA_MODE in both mesh fragment shaders
                         offset: 0,
-                        size: bool_size,
+                        size: word_size,
                     },
                     vk::SpecializationMapEntry {
                         constant_id: 0, // targetIsSrgb in unlit.frag.glsl
-                        offset: bool_size as u32,
-                        size: bool_size,
+                        offset: word_size as u32,
+                        size: word_size,
                     },
                 ];
-                let values = [
-                    vk::Bool32::from(alpha_mode == MeshAlphaMode::Mask),
-                    vk::Bool32::from(FormatInfo::is_srgb(target.color_format)),
-                ];
+                let values = [alpha_mode as u32, vk::Bool32::from(FormatInfo::is_srgb(target.color_format))];
                 let count = if shading == MeshShading::Unlit { 2 } else { 1 };
                 let pipeline = builder
                     .spec_constants(&specialization[..count], bytemuck::cast_slice(&values[..count]))
@@ -401,20 +405,33 @@ impl<V: VertexInput> MeshRenderer<V> {
             return Err(VkError::InvalidArgument("mesh draw uses extra UVs without a UV buffer"));
         }
         if !submeshes.is_empty() {
-            self.rebuild_pipeline(engine)?;
+            self.prepare_draws(engine)?;
         }
 
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
+        self.record_draws(engine, cmd_buffer, submeshes, irrmap, prefmap, brdf_lut);
+        Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?))
+    }
 
-        let Some(first) = submeshes.first() else {
-            return Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?));
+    pub(crate) fn prepare_draws(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
+        self.rebuild_pipeline(engine)?;
+        let ubo = self.calc_uniforms(engine);
+        self.obj_uniforms.map(engine)?.write_object(&ubo, 0);
+        Ok(())
+    }
+
+    pub(crate) fn record_draws<'a>(
+        &self, engine: &VulkanEngine, cmd_buffer: vk::CommandBuffer, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
+        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+    ) {
+        let mut submeshes = submeshes.into_iter().peekable();
+        let Some(first) = submeshes.peek() else {
+            return;
         };
         // All mesh pipelines use identical descriptor layouts and push constant ranges.
         let layout = *self.pipelines[&first.pipeline_key()].layout;
-        let ubo = self.calc_uniforms(engine);
-        self.obj_uniforms.map(engine)?.write_object(&ubo, 0);
-        let front_face = if ubo.model_orientation < 0.0 {
+        let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
             vk::FrontFace::CLOCKWISE
         } else {
             vk::FrontFace::COUNTER_CLOCKWISE
@@ -509,8 +526,6 @@ impl<V: VertexInput> MeshRenderer<V> {
 
             self.device.debug(|d| d.cmd_end_label(cmd_buffer));
         }
-
-        Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?))
     }
 
     fn calc_uniforms(&self, engine: &VulkanEngine) -> ObjectUniforms {

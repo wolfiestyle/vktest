@@ -4,11 +4,11 @@ mod basis_texture;
 
 use self::basis_texture::BasisTexture;
 use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::VkBuffer;
+use crate::device::{VkBuffer, VulkanDevice};
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{
-    Camera, DrawPayload, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, SamplerOptions, Texture,
-    VkError, VulkanEngine, VulkanResult,
+    Camera, CmdBufferRing, DrawPayload, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, SamplerOptions,
+    Texture, VkError, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -70,9 +70,25 @@ impl GltfModel {
                         node.transform,
                         primitives.iter().map(MeshRenderData::pipeline_key),
                     )?;
+                    let mut opaque = Vec::new();
+                    let mut blended = Vec::new();
+                    for (draw, primitive) in primitives.into_iter().zip(&mesh.primitives) {
+                        if draw.alpha_mode == MeshAlphaMode::Blend {
+                            let bounds = &primitive.position_bounds;
+                            let min = Vec3::from_array(bounds.min);
+                            let max = Vec3::from_array(bounds.max);
+                            blended.push(BlendedPrimitive {
+                                draw,
+                                center: min * 0.5 + max * 0.5,
+                            });
+                        } else {
+                            opaque.push(draw);
+                        }
+                    }
                     loaded.meshes.push(GltfMesh {
                         renderer,
-                        primitives,
+                        opaque,
+                        blended,
                         _resources: resources.clone(),
                         name: mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0)),
                         enabled: true,
@@ -104,16 +120,80 @@ pub struct GltfScene {
 /// A mesh instance that keeps its material descriptors and textures alive.
 pub struct GltfMesh {
     pub renderer: MeshRenderer<Vertex>,
-    primitives: Vec<MeshRenderData>,
+    opaque: Vec<MeshRenderData>,
+    blended: Vec<BlendedPrimitive>,
     _resources: Arc<ModelResources>,
     pub name: String,
     /// Visibility flag for callers to check when scheduling draws.
     pub enabled: bool,
 }
 
+struct BlendedPrimitive {
+    draw: MeshRenderData,
+    center: Vec3,
+}
+
 impl GltfMesh {
+    /// Record the opaque and masked draws and prepare the instance for the blended pass.
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
-        self.renderer.render(engine, &self.primitives, irrmap, prefmap, brdf_lut)
+        if self.opaque.is_empty() && !self.blended.is_empty() {
+            self.renderer.prepare_draws(engine)?;
+        }
+        self.renderer.render(engine, &self.opaque, irrmap, prefmap, brdf_lut)
+    }
+}
+
+/// Records blended glTF draws across mesh instances in back-to-front order.
+pub struct GltfBlendRenderer {
+    device: Arc<VulkanDevice>,
+    cmd_buffers: CmdBufferRing,
+}
+
+impl GltfBlendRenderer {
+    pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
+        Ok(Self {
+            device: Arc::clone(engine.device()),
+            cmd_buffers: CmdBufferRing::new(engine.device())?,
+        })
+    }
+
+    /// Record the blended pass for visible meshes whose `GltfMesh::render` succeeded this frame.
+    pub fn render<'a>(
+        &self, engine: &VulkanEngine, meshes: impl IntoIterator<Item = &'a GltfMesh>, irrmap: &Texture, prefmap: &Texture,
+        brdf_lut: &Texture,
+    ) -> VulkanResult<Option<DrawPayload>> {
+        let view = engine.camera.get_view_transform();
+        let mut draws = Vec::new();
+        for mesh in meshes.into_iter().filter(|mesh| !mesh.blended.is_empty()) {
+            let model_view = view * mesh.renderer.model;
+            draws.extend(mesh.blended.iter().map(|primitive| {
+                let depth = -model_view.transform_point3(primitive.center).z;
+                (depth, mesh, &primitive.draw)
+            }));
+        }
+        if draws.is_empty() {
+            return Ok(None);
+        }
+        // Stable sorting preserves scene and primitive order for equal depths.
+        draws.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
+        engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
+        for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
+            run[0]
+                .1
+                .renderer
+                .record_draws(engine, cmd_buffer, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut);
+        }
+        Ok(Some(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?)))
+    }
+}
+
+impl Drop for GltfBlendRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.device_wait_idle().unwrap();
+        }
     }
 }
 
@@ -374,7 +454,8 @@ impl MeshRenderData {
         };
         let alpha_mode = match material.alpha_mode {
             AlphaMode::Mask => MeshAlphaMode::Mask,
-            AlphaMode::Opaque | AlphaMode::Blend => MeshAlphaMode::Opaque,
+            AlphaMode::Opaque => MeshAlphaMode::Opaque,
+            AlphaMode::Blend => MeshAlphaMode::Blend,
         };
         let mut material_data = MaterialData::from_gltf(material, prims.uv_sets)?;
         if prims.extra_uv_count != 0 {
@@ -449,7 +530,12 @@ impl MaterialData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gltf_import::{GltfData, Primitives, TextureInfo, VertexAttribs};
+    use gltf_import::{BoundingBox, GltfData, Primitives, TextureInfo, VertexAttribs};
+
+    const ZERO_BOUNDS: BoundingBox = BoundingBox {
+        min: [0.0; 3],
+        max: [0.0; 3],
+    };
 
     #[test]
     fn packs_five_six_bit_uv_selectors_in_shader_order() {
@@ -485,6 +571,7 @@ mod tests {
             index_count: 3,
             vertex_offset: 0,
             vertex_count: 3,
+            position_bounds: ZERO_BOUNDS,
             mode: PrimitiveMode::Triangles,
             attributes: VertexAttribs::default(),
             material: None,
@@ -496,7 +583,7 @@ mod tests {
             (MeshAlphaMode::Opaque, 0.5),
             (MeshAlphaMode::Mask, 0.5),
             (MeshAlphaMode::Mask, 0.25),
-            (MeshAlphaMode::Opaque, 0.5),
+            (MeshAlphaMode::Blend, 0.5),
         ];
         for (material, (mode, cutoff)) in document.materials.iter().zip(expected) {
             for (unlit, shading) in [(false, MeshShading::Pbr), (true, MeshShading::Unlit)] {
@@ -526,6 +613,7 @@ mod tests {
                     index_count: 2,
                     vertex_offset: 0,
                     vertex_count: 2,
+                    position_bounds: ZERO_BOUNDS,
                     mode,
                     attributes: VertexAttribs {
                         normal,
@@ -572,6 +660,7 @@ mod tests {
                 index_count: 3,
                 vertex_offset: 0,
                 vertex_count: 3,
+                position_bounds: ZERO_BOUNDS,
                 mode,
                 attributes: VertexAttribs {
                     normal: true,
@@ -603,6 +692,7 @@ mod tests {
                 index_count: 6,
                 vertex_offset: 7,
                 vertex_count: 4,
+                position_bounds: ZERO_BOUNDS,
                 mode,
                 attributes: VertexAttribs::default(),
                 material: None,

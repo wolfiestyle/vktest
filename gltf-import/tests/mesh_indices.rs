@@ -161,6 +161,8 @@ fn generates_indices_normals_and_tangents_for_an_unindexed_triangle() {
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
     let mesh = &data.meshes[0];
     let unindexed = &mesh.primitives[0];
+    assert_eq!(unindexed.position_bounds.min, [0.0, 0.0, 0.0]);
+    assert_eq!(unindexed.position_bounds.max, [1.0, 1.0, 0.0]);
     let Indices::U16(indices) = &mesh.indices else {
         panic!("small generated and u8 indices should share a u16 buffer");
     };

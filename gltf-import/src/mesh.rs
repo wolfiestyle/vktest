@@ -5,7 +5,7 @@ use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Vec3, Vec3A};
 use gltf::Semantic;
-use gltf::mesh::{Mode, util::ReadIndices};
+use gltf::mesh::{BoundingBox, Mode, util::ReadIndices};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -48,12 +48,14 @@ impl Default for Vertex {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Primitives {
     pub index_offset: u32,
     pub index_count: u32,
     pub vertex_offset: u32,
     pub vertex_count: u32,
+    /// Local-space minimum and maximum from the POSITION accessor.
+    pub position_bounds: BoundingBox,
     /// Topology of the imported index buffer. Strips, loops, and fans are expanded into lists.
     pub mode: PrimitiveMode,
     /// Attributes supplied by the asset, before the importer fills missing data.
@@ -277,6 +279,7 @@ impl MeshData {
             index_count,
             vertex_offset: vert_offset as u32,
             vertex_count,
+            position_bounds: prims.position_bounds,
             mode: prims.mode,
             attributes: prims.attributes,
             material: prims.material,
@@ -296,6 +299,7 @@ struct PrimData {
     attributes: VertexAttribs,
     material: Option<MaterialId>,
     uv_sets: TextureUvSets,
+    position_bounds: BoundingBox,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     tangents: Vec<[f32; 4]>,
@@ -317,6 +321,7 @@ impl PrimData {
             .get(&Semantic::Positions)
             .ok_or_else(|| invalid("missing POSITION accessor".into()))?
             .count();
+        let bounds = prim.bounding_box();
         let mut attribs = VertexAttribs::default();
         for (semantic, accessor) in prim.attributes() {
             if accessor.count() != vert_count {
@@ -465,6 +470,7 @@ impl PrimData {
             attributes: attribs,
             material,
             uv_sets,
+            position_bounds: bounds,
             positions,
             normals,
             tangents,

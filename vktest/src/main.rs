@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use vkengine::gltf::{GltfModel, import::GltfData};
+use vkengine::gltf::{GltfBlendRenderer, GltfModel, import::GltfData};
 use vkengine::gui::{UiRenderer, egui};
 use vkengine::{Baker, CameraController, LightType, SkyboxRenderer, Texture, VkError, VulkanEngine};
 use winit::dpi::PhysicalSize;
@@ -53,6 +53,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut model = GltfModel::from_gltf(&vk_app, &gltf)?;
     println!("mesh pipeline variants: {}", vk_app.cached_mesh_pipeline_count());
+    let blend_renderer = GltfBlendRenderer::new(&vk_app)?;
     drop(gltf);
     let mut cur_scene = model.default_scene.unwrap_or(0);
     let scene = &model.scenes[cur_scene];
@@ -169,13 +170,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                         gui.draw(&vk_app)
                     });
 
-                    let draw_cmds = draw_buffer.drain(..).chain([skybox_cmds, gui_cmds]).filter_map(|res| match res {
-                        Ok(payload) => Some(payload),
-                        Err(err) => {
-                            eprintln!("Skipping draw commands: {err}");
-                            None
-                        }
-                    });
+                    let prepared_meshes = objects
+                        .iter()
+                        .zip(&draw_buffer)
+                        .filter_map(|(mesh, result)| (mesh.enabled && result.is_ok()).then_some(mesh));
+                    let blended_cmds = blend_renderer.render(&vk_app, prepared_meshes, &irr_map, &pref_map, &brdf_lut);
+                    let draw_cmds = draw_buffer
+                        .drain(..)
+                        .chain([skybox_cmds])
+                        .chain(blended_cmds.transpose())
+                        .chain([gui_cmds])
+                        .filter_map(|res| match res {
+                            Ok(payload) => Some(payload),
+                            Err(err) => {
+                                eprintln!("Skipping draw commands: {err}");
+                                None
+                            }
+                        });
 
                     vk_app.submit_draw_commands(draw_cmds).unwrap();
 
