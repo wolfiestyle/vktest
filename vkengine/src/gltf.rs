@@ -7,8 +7,8 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkBuffer, VulkanDevice};
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{
-    Camera, CmdBufferRing, DrawPayload, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, SamplerOptions,
-    Texture, VkError, VulkanEngine, VulkanResult,
+    Camera, CmdBufferRing, DrawPayload, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, PackedUvSets,
+    SamplerOptions, Texture, VkError, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -497,23 +497,6 @@ fn primitive_topology(mode: PrimitiveMode) -> vk::PrimitiveTopology {
     }
 }
 
-// Match the six-bit texture slot selectors in mesh_vertex.inc.glsl.
-#[bitfield_struct::bitfield(u32, order = Lsb)]
-struct PackedUvSets {
-    #[bits(6)]
-    base_color: u8,
-    #[bits(6)]
-    metallic_roughness: u8,
-    #[bits(6)]
-    normal: u8,
-    #[bits(6)]
-    emissive: u8,
-    #[bits(6)]
-    occlusion: u8,
-    #[bits(2)]
-    __: u8,
-}
-
 impl MaterialData {
     /// Build draw constants from a shared glTF material and the primitive's local UV selectors.
     pub fn from_gltf(material: &gltf_import::Material, uv_sets: TextureUvSets) -> VulkanResult<Self> {
@@ -529,7 +512,7 @@ impl MaterialData {
             base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
             normal_scale: material.normal_scale,
             emissive: material.emissive.into(),
-            uv_sets: packed_uvs.into_bits(),
+            uv_sets: packed_uvs,
             alpha_cutoff: material.alpha_cutoff,
             ..Self::default()
         };
@@ -609,7 +592,7 @@ mod tests {
             occlusion: 63,
         };
         let material = MaterialData::from_gltf(&Material::DEFAULT, sets).unwrap();
-        assert_eq!(material.uv_sets, 0x3FB6_25CC);
+        assert_eq!(bytemuck::cast::<_, u32>(material.uv_sets), 0x3FB6_25CC);
         let out_of_range = TextureUvSets { normal: 64, ..sets };
         assert!(MaterialData::from_gltf(&Material::DEFAULT, out_of_range).is_err());
     }
@@ -699,9 +682,8 @@ mod tests {
                 };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
                 assert_eq!(draw.pipeline_key(), (primitive_topology(mode), shading, MeshAlphaMode::Opaque));
-                assert_eq!(draw.material_data.uv_sets, 1 << 12);
-                let shading_flags = if normal_map { 0 } else { MaterialData::DISABLE_NORMAL_MAP };
-                assert_eq!(draw.material_data.shading_flags, shading_flags);
+                assert_eq!(draw.material_data.uv_sets.normal(), 1);
+                assert_eq!(draw.material_data.shading_flags.disable_normal_map(), !normal_map);
             }
         }
     }
@@ -746,10 +728,8 @@ mod tests {
                 draw.pipeline_key(),
                 (primitive_topology(mode), MeshShading::Unlit, MeshAlphaMode::Opaque)
             );
-            assert_eq!(
-                draw.material_data.shading_flags,
-                MaterialData::DISABLE_NORMAL_MAP | MaterialData::UNLIT_BASE_COLOR_ONLY,
-            );
+            assert!(draw.material_data.shading_flags.disable_normal_map());
+            assert!(draw.material_data.shading_flags.unlit_base_color_only());
         }
     }
 
@@ -780,13 +760,12 @@ mod tests {
             let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
             assert_eq!(draw.shading, MeshShading::Unlit);
             let data = draw.material_data;
-            let selectors = PackedUvSets::from_bits(data.uv_sets);
-            assert_eq!(selectors.base_color(), 2);
-            assert_eq!(selectors.emissive(), 3);
+            assert_eq!(data.uv_sets.base_color(), 2);
+            assert_eq!(data.uv_sets.emissive(), 3);
             assert_eq!(data.extra_uv_offset, 11);
             assert_eq!(data.extra_uv_count, 2);
             assert_eq!(data.extra_uv_base_vertex, draw.vertex_offset);
-            assert_eq!(data.shading_flags & MaterialData::UNLIT_BASE_COLOR_ONLY != 0, unlit);
+            assert_eq!(data.shading_flags.unlit_base_color_only(), unlit);
         }
     }
 

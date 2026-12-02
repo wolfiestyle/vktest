@@ -1,4 +1,4 @@
-// Match MaterialData in renderer.rs.
+// Match MaterialShadingFlags in renderer.rs.
 const uint DISABLE_NORMAL_MAP = 1u << 0;
 const uint UNLIT_BASE_COLOR_ONLY = 1u << 1;
 

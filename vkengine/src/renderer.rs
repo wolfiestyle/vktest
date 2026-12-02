@@ -720,6 +720,35 @@ struct ObjectUniforms {
     _padding: [f32; 2],
 }
 
+/// Six-bit UV selectors in the texture slot order used by mesh_vertex.inc.glsl.
+#[bitfield_struct::bitfield(u32, order = Lsb)]
+#[derive(Pod, Zeroable)]
+pub struct PackedUvSets {
+    #[bits(6)]
+    pub base_color: u8,
+    #[bits(6)]
+    pub metallic_roughness: u8,
+    #[bits(6)]
+    pub normal: u8,
+    #[bits(6)]
+    pub emissive: u8,
+    #[bits(6)]
+    pub occlusion: u8,
+    #[bits(2)]
+    __: u8,
+}
+
+/// Material flags packed into the shader's `uint shading_flags` word.
+#[bitfield_struct::bitfield(u32, order = Lsb)]
+#[derive(Pod, Zeroable)]
+pub struct MaterialShadingFlags {
+    pub disable_normal_map: bool,
+    pub unlit_base_color_only: bool,
+    pub double_sided: bool,
+    #[bits(29)]
+    __: u32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct MaterialData {
@@ -728,9 +757,9 @@ pub struct MaterialData {
     pub normal_scale: f32,
     pub emissive: Vec3,
     /// One packed UV selector per texture slot.
-    pub uv_sets: u32,
+    pub uv_sets: PackedUvSets,
     /// Material flags for draw recording and mesh shaders.
-    pub shading_flags: u32,
+    pub shading_flags: MaterialShadingFlags,
     /// First extra UV pair for this draw, measured in pairs.
     pub extra_uv_offset: u32,
     /// Extra UV sets per vertex. Zero for draws that only use inline attributes.
@@ -744,37 +773,25 @@ pub struct MaterialData {
 }
 
 impl MaterialData {
-    pub(crate) const DISABLE_NORMAL_MAP: u32 = 1 << 0;
-    pub(crate) const UNLIT_BASE_COLOR_ONLY: u32 = 1 << 1;
-    const DOUBLE_SIDED: u32 = 1 << 2;
-
     pub fn set_normal_map_enabled(&mut self, enabled: bool) {
-        self.set_shading_flag(Self::DISABLE_NORMAL_MAP, !enabled);
+        self.shading_flags.set_disable_normal_map(!enabled);
     }
 
     /// Include the emissive term in the unlit shader, as used by glTF points and lines without normals.
     pub fn set_unlit_emissive_enabled(&mut self, enabled: bool) {
-        self.set_shading_flag(Self::UNLIT_BASE_COLOR_ONLY, !enabled);
+        self.shading_flags.set_unlit_base_color_only(!enabled);
     }
 
     /// Render both sides of a triangle when enabled.
     pub fn set_double_sided(&mut self, enabled: bool) {
-        self.set_shading_flag(Self::DOUBLE_SIDED, enabled);
+        self.shading_flags.set_double_sided(enabled);
     }
 
     pub(crate) fn cull_mode(&self) -> vk::CullModeFlags {
-        if self.shading_flags & Self::DOUBLE_SIDED != 0 {
+        if self.shading_flags.double_sided() {
             vk::CullModeFlags::NONE
         } else {
             vk::CullModeFlags::BACK
-        }
-    }
-
-    fn set_shading_flag(&mut self, flag: u32, set: bool) {
-        if set {
-            self.shading_flags |= flag;
-        } else {
-            self.shading_flags &= !flag;
         }
     }
 }
@@ -973,8 +990,12 @@ mod tests {
 
     #[test]
     fn material_draw_flags_have_separate_push_constant_offsets() {
-        use std::mem::offset_of;
+        use std::mem::{align_of, offset_of};
 
+        assert_eq!(size_of::<PackedUvSets>(), size_of::<u32>());
+        assert_eq!(align_of::<PackedUvSets>(), align_of::<u32>());
+        assert_eq!(size_of::<MaterialShadingFlags>(), size_of::<u32>());
+        assert_eq!(align_of::<MaterialShadingFlags>(), align_of::<u32>());
         assert_eq!(offset_of!(MaterialData, uv_sets), 44);
         assert_eq!(offset_of!(MaterialData, shading_flags), 48);
         assert_eq!(offset_of!(MaterialData, extra_uv_offset), 52);
@@ -987,20 +1008,22 @@ mod tests {
     #[test]
     fn changing_shading_flags_preserves_other_flags_and_uv_selectors() {
         let mut material = MaterialData {
-            uv_sets: u32::MAX,
+            uv_sets: PackedUvSets::from_bits(u32::MAX),
             ..MaterialData::default()
         };
         material.set_normal_map_enabled(false);
+        assert_eq!(bytemuck::cast::<_, u32>(material.shading_flags), 0b001);
         material.set_unlit_emissive_enabled(false);
-        assert_eq!(
-            material.shading_flags,
-            MaterialData::DISABLE_NORMAL_MAP | MaterialData::UNLIT_BASE_COLOR_ONLY
-        );
+        assert_eq!(material.shading_flags.into_bits(), 0b011);
+        material.set_double_sided(true);
+        assert_eq!(material.shading_flags.into_bits(), 0b111);
         material.set_normal_map_enabled(true);
-        assert_eq!(material.shading_flags, MaterialData::UNLIT_BASE_COLOR_ONLY);
+        assert_eq!(material.shading_flags.into_bits(), 0b110);
         material.set_unlit_emissive_enabled(true);
-        assert_eq!(material.shading_flags, 0);
-        assert_eq!(material.uv_sets, u32::MAX);
+        assert_eq!(material.shading_flags.into_bits(), 0b100);
+        material.set_double_sided(false);
+        assert_eq!(material.shading_flags.into_bits(), 0);
+        assert_eq!(material.uv_sets.into_bits(), u32::MAX);
     }
 
     #[cfg(feature = "gltf")]

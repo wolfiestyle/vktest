@@ -1,4 +1,4 @@
-// Match PackedUvSets in gltf.rs.
+// Match PackedUvSets in renderer.rs.
 const int UV_BITS = 6;
 const int INLINE_UVS = 2;
 
