@@ -228,18 +228,50 @@ impl MeshPipelineCache {
 }
 
 #[derive(Debug)]
-pub struct MeshRenderer<V> {
-    device: Arc<VulkanDevice>,
-    pipeline_target: MeshPipelineTarget,
-    pipelines: MeshPipelines,
+pub(crate) struct MeshGeometry<V> {
     vertex_buffer: VkBuffer,
     index_buffer: VkBuffer,
     extra_uv_buffer: Option<VkBuffer>,
     index_type: vk::IndexType,
+    _vertex_type: PhantomData<fn() -> V>,
+}
+
+impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
+    pub(crate) fn upload<I>(device: &Arc<VulkanDevice>, vertices: &[V], indices: &[I], extra_uvs: &[[f32; 2]]) -> VulkanResult<Arc<Self>>
+    where
+        I: IndexInput + bytemuck::NoUninit,
+    {
+        if size_of_val(extra_uvs) > device.dev_info.max_storage_buffer_range as usize {
+            return Err(VkError::InvalidArgument("mesh extra UVs exceed maxStorageBufferRange"));
+        }
+
+        let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        let extra_uv_buffer = if extra_uvs.is_empty() {
+            None
+        } else {
+            Some(device.create_buffer_from_data(extra_uvs, vk::BufferUsageFlags::STORAGE_BUFFER)?)
+        };
+
+        Ok(Arc::new(Self {
+            vertex_buffer,
+            index_buffer,
+            extra_uv_buffer,
+            index_type: I::VK_INDEX_TYPE,
+            _vertex_type: PhantomData,
+        }))
+    }
+}
+
+#[derive(Debug)]
+pub struct MeshRenderer<V> {
+    device: Arc<VulkanDevice>,
+    pipeline_target: MeshPipelineTarget,
+    pipelines: MeshPipelines,
+    geometry: Arc<MeshGeometry<V>>,
     cmd_buffers: CmdBufferRing,
     obj_uniforms: UploadBuffer,
     pub model: Affine3A,
-    _p: PhantomData<V>,
 }
 
 impl<V: VertexInput> MeshRenderer<V> {
@@ -278,35 +310,21 @@ impl<V: VertexInput> MeshRenderer<V> {
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
     {
-        Self::new_with_extra_uvs(engine, vertices, indices, &[], transform, pipeline_keys)
+        let geometry = MeshGeometry::upload(&engine.device, vertices, indices, &[])?;
+        Self::from_geometry(engine, geometry, transform, pipeline_keys)
     }
 
-    pub(crate) fn new_with_extra_uvs<I>(
-        engine: &VulkanEngine, vertices: &[V], indices: &[I], extra_uvs: &[[f32; 2]], transform: Affine3A,
-        pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading)>,
-    ) -> VulkanResult<Self>
-    where
-        V: bytemuck::NoUninit,
-        I: IndexInput + bytemuck::NoUninit,
-    {
+    pub(crate) fn from_geometry(
+        engine: &VulkanEngine, geometry: Arc<MeshGeometry<V>>, transform: Affine3A,
+        pipeline_keys: impl IntoIterator<Item = MeshPipelineVariant>,
+    ) -> VulkanResult<Self> {
         let device = engine.device.clone();
-        if size_of_val(extra_uvs) > device.dev_info.max_storage_buffer_range as usize {
-            return Err(VkError::InvalidArgument("mesh extra UVs exceed maxStorageBufferRange"));
-        }
         let pipeline_target = MeshPipelineTarget::from_engine(engine);
         let pipelines = engine
             .mesh_pipelines
             .lock()
             .unwrap()
             .get_pipelines::<V>(engine, pipeline_target, pipeline_keys)?;
-
-        let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-        let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
-        let extra_uv_buffer = if extra_uvs.is_empty() {
-            None
-        } else {
-            Some(device.create_buffer_from_data(extra_uvs, vk::BufferUsageFlags::STORAGE_BUFFER)?)
-        };
 
         let cmd_buffers = CmdBufferRing::new(&device)?;
 
@@ -321,14 +339,10 @@ impl<V: VertexInput> MeshRenderer<V> {
             device,
             pipeline_target,
             pipelines,
-            vertex_buffer,
-            index_buffer,
-            extra_uv_buffer,
-            index_type: I::VK_INDEX_TYPE,
+            geometry,
             cmd_buffers,
             obj_uniforms,
             model: transform,
-            _p: PhantomData,
         })
     }
 
@@ -343,7 +357,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 "mesh draw uses a topology and shading combination without a pipeline",
             ));
         }
-        if self.extra_uv_buffer.is_none() && submeshes.iter().any(|draw| draw.material_data.extra_uv_count != 0) {
+        if self.geometry.extra_uv_buffer.is_none() && submeshes.iter().any(|draw| draw.material_data.extra_uv_count != 0) {
             return Err(VkError::InvalidArgument("mesh draw uses extra UVs without a UV buffer"));
         }
         if !submeshes.is_empty() {
@@ -377,7 +391,11 @@ impl<V: VertexInput> MeshRenderer<V> {
             let light_buffer_info = engine.light_buffer.descriptor(engine);
             // The shader statically uses this binding. Reuse a valid storage descriptor
             // when the mesh has no extra UVs and its draws never read the binding.
-            let extra_uv_buffer_info = self.extra_uv_buffer.as_ref().map_or(light_buffer_info, VkBuffer::descriptor);
+            let extra_uv_buffer_info = self
+                .geometry
+                .extra_uv_buffer
+                .as_ref()
+                .map_or(light_buffer_info, VkBuffer::descriptor);
             self.device.pushdesc_fn.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -411,9 +429,9 @@ impl<V: VertexInput> MeshRenderer<V> {
                 ],
             );
             self.device
-                .cmd_bind_vertex_buffers(cmd_buffer, 0, slice::from_ref(&*self.vertex_buffer), &[0]);
+                .cmd_bind_vertex_buffers(cmd_buffer, 0, slice::from_ref(&*self.geometry.vertex_buffer), &[0]);
             self.device
-                .cmd_bind_index_buffer(cmd_buffer, self.index_buffer.handle, 0, self.index_type);
+                .cmd_bind_index_buffer(cmd_buffer, self.geometry.index_buffer.handle, 0, self.geometry.index_type);
 
             let mut current_pipeline = None;
             for submesh in submeshes {

@@ -5,7 +5,7 @@ mod basis_texture;
 use self::basis_texture::BasisTexture;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::VkBuffer;
-use crate::renderer::MaterialUvTransforms;
+use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{
     Camera, DrawPayload, LightData, MaterialData, MeshRenderData, MeshRenderer, MeshShading, SamplerOptions, Texture, VkError,
     VulkanEngine, VulkanResult,
@@ -13,6 +13,7 @@ use crate::{
 use ash::vk;
 use glam::{Affine3A, Vec3};
 use gltf_import::{GltfData, Indices, Material, MeshData, PrimitiveMode, TextureUvSets, Vertex};
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -38,6 +39,7 @@ impl GltfModel {
     /// Upload an already imported document using this engine's device and sampler cache.
     pub fn from_gltf(engine: &VulkanEngine, gltf: &GltfData) -> VulkanResult<Self> {
         let resources = Arc::new(engine.create_resources_for_model(gltf)?);
+        let mut geometry_cache = HashMap::new();
         let mut scenes = Vec::with_capacity(gltf.scenes.len());
         for scene in &gltf.scenes {
             let mut loaded = GltfScene {
@@ -58,7 +60,16 @@ impl GltfModel {
                             MeshRenderData::from_gltf(primitive, material, descriptor)
                         })
                         .collect::<VulkanResult<Vec<_>>>()?;
-                    let renderer = MeshRenderer::from_gltf(engine, mesh, node.transform, &primitives)?;
+                    let geometry = match geometry_cache.entry(id) {
+                        Entry::Occupied(entry) => Arc::clone(entry.get()),
+                        Entry::Vacant(entry) => Arc::clone(entry.insert(MeshGeometry::from_gltf(engine, mesh)?)),
+                    };
+                    let renderer = MeshRenderer::from_geometry(
+                        engine,
+                        geometry,
+                        node.transform,
+                        primitives.iter().map(MeshRenderData::pipeline_key),
+                    )?;
                     loaded.meshes.push(GltfMesh {
                         renderer,
                         primitives,
@@ -109,10 +120,17 @@ impl GltfMesh {
 impl MeshRenderer<Vertex> {
     /// Upload a glTF mesh and create the pipelines required by its resolved draws.
     pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A, draws: &[MeshRenderData]) -> VulkanResult<Self> {
-        let pipeline_keys = draws.iter().map(MeshRenderData::pipeline_key);
+        let geometry = MeshGeometry::from_gltf(engine, mesh)?;
+        Self::from_geometry(engine, geometry, transform, draws.iter().map(MeshRenderData::pipeline_key))
+    }
+}
+
+impl MeshGeometry<Vertex> {
+    fn from_gltf(engine: &VulkanEngine, mesh: &MeshData) -> VulkanResult<Arc<Self>> {
+        let device = &engine.device;
         match &mesh.indices {
-            Indices::U16(indices) => Self::new_with_extra_uvs(engine, &mesh.vertices, indices, &mesh.extra_uvs, transform, pipeline_keys),
-            Indices::U32(indices) => Self::new_with_extra_uvs(engine, &mesh.vertices, indices, &mesh.extra_uvs, transform, pipeline_keys),
+            Indices::U16(indices) => Self::upload(device, &mesh.vertices, indices, &mesh.extra_uvs),
+            Indices::U32(indices) => Self::upload(device, &mesh.vertices, indices, &mesh.extra_uvs),
         }
     }
 }
