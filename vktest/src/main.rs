@@ -358,11 +358,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             if msaa_samples != vk_app.get_msaa_samples() {
                 match vk_app.set_msaa_samples(msaa_samples) {
                     Ok(()) => {
-                        for scene in &mut model.scenes {
-                            for mesh in &mut scene.meshes {
-                                mesh.renderer.rebuild_pipeline(&vk_app).unwrap();
-                            }
-                        }
                         skybox.rebuild_pipeline(&vk_app).unwrap();
                         gui.rebuild_pipeline(&vk_app).unwrap();
                     }

@@ -2,7 +2,7 @@ use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, VkBuffer, VulkanDevice};
 use crate::instance::DeviceSelection;
-use crate::renderer::{LightData, MaterialUvTransforms};
+use crate::renderer::{LightData, MaterialUvTransforms, MeshPipelineCache};
 use crate::swapchain::Swapchain;
 use crate::texture::Texture;
 use crate::types::{ErrorDescription, VkError, VulkanResult, WindowSize};
@@ -32,6 +32,7 @@ pub struct VulkanEngine {
     pub(crate) default_texture: Texture,
     pub(crate) default_normalmap: Texture,
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
+    pub(crate) mesh_pipelines: Mutex<MeshPipelineCache>,
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     default_uv_transforms: VkBuffer,
     samplers: Mutex<HashMap<SamplerOptions, VkOwned<vk::Sampler>>>,
@@ -114,6 +115,7 @@ impl VulkanEngine {
             default_normalmap,
             samplers: Default::default(),
             pipeline_cache,
+            mesh_pipelines: Default::default(),
             pbr_desc_layout: image_desc_layout,
             default_uv_transforms,
             prev_frame_time: now,

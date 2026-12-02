@@ -40,13 +40,198 @@ impl MeshShading {
     }
 }
 
+type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading);
+type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshPipelineTarget {
+    color_format: vk::Format,
+    depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
+    reverse_depth: bool,
+}
+
+impl MeshPipelineTarget {
+    fn from_engine(engine: &VulkanEngine) -> Self {
+        Self {
+            color_format: engine.swapchain.format,
+            depth_format: engine.swapchain.depth_format,
+            samples: engine.swapchain.samples,
+            reverse_depth: engine.reverse_depth,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MeshVertexAttribute {
+    location: u32,
+    binding: u32,
+    format: vk::Format,
+    offset: u32,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MeshPipelineKey {
+    target: MeshPipelineTarget,
+    variant: MeshPipelineVariant,
+    binding: u32,
+    stride: u32,
+    input_rate: vk::VertexInputRate,
+    attributes: Vec<MeshVertexAttribute>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MeshPipelineCache {
+    // Keep pipelines alive for recorded draws, including across render target changes.
+    pipelines: HashMap<MeshPipelineKey, Arc<Pipeline>>,
+    shaders: HashMap<MeshShading, Shader>,
+    push_desc_layout: Option<VkOwned<vk::DescriptorSetLayout>>,
+}
+
+impl MeshPipelineCache {
+    fn get_pipelines<V: VertexInput>(
+        &mut self, engine: &VulkanEngine, target: MeshPipelineTarget, variants: impl IntoIterator<Item = MeshPipelineVariant>,
+    ) -> VulkanResult<MeshPipelines> {
+        let mut pipelines = HashMap::new();
+        for variant in variants {
+            if let Entry::Vacant(entry) = pipelines.entry(variant) {
+                entry.insert(self.get_pipeline::<V>(engine, target, variant)?);
+            }
+        }
+        if pipelines.is_empty() {
+            return Err(VkError::InvalidArgument("mesh needs at least one draw pipeline"));
+        }
+        Ok(pipelines)
+    }
+
+    fn get_pipeline<V: VertexInput>(
+        &mut self, engine: &VulkanEngine, target: MeshPipelineTarget, variant: MeshPipelineVariant,
+    ) -> VulkanResult<Arc<Pipeline>> {
+        let (topology, shading) = variant;
+        let binding = V::binding_desc(0);
+        let mut attributes = V::attr_desc(0);
+        if shading == MeshShading::Unlit {
+            // Match the input locations in mesh_vertex.inc.glsl.
+            const POSITION_LOCATION: u32 = 0;
+            const TEXCOORD_LOCATION: u32 = 3;
+            const INLINE_UVS: u32 = 2;
+            const COLOR_LOCATION: u32 = TEXCOORD_LOCATION + INLINE_UVS;
+            attributes.retain(|attribute| {
+                attribute.location == POSITION_LOCATION || (TEXCOORD_LOCATION..=COLOR_LOCATION).contains(&attribute.location)
+            });
+        }
+        attributes.sort_unstable_by_key(|attribute| attribute.location);
+        let key = MeshPipelineKey {
+            target,
+            variant,
+            binding: binding.binding,
+            stride: binding.stride,
+            input_rate: binding.input_rate,
+            attributes: attributes
+                .iter()
+                .map(|attribute| MeshVertexAttribute {
+                    location: attribute.location,
+                    binding: attribute.binding,
+                    format: attribute.format,
+                    offset: attribute.offset,
+                })
+                .collect(),
+        };
+        match self.pipelines.entry(key) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let push_desc_layout = match &self.push_desc_layout {
+                    Some(layout) => **layout,
+                    None => **self.push_desc_layout.insert(Self::create_push_desc_layout(engine)?),
+                };
+                let shader = match self.shaders.entry(shading) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device)?),
+                };
+                let layouts = [push_desc_layout, engine.pbr_desc_layout()];
+                let push_constants = [vk::PushConstantRange {
+                    stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    offset: 0,
+                    size: size_of::<MaterialData>() as _,
+                }];
+                let mut builder = Pipeline::builder_graphics(shader)
+                    .dynamic_front_face()
+                    .topology(topology)
+                    .descriptor_layouts(&layouts)
+                    .push_constants(&push_constants)
+                    .render_to_swapchain(&engine.swapchain);
+                builder.binding_desc.push(binding);
+                builder.attrib_desc = attributes;
+
+                let pipeline = if shading == MeshShading::Unlit {
+                    let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(target.color_format));
+                    let specialization = vk::SpecializationMapEntry {
+                        constant_id: 0,
+                        offset: 0,
+                        size: size_of::<vk::Bool32>(),
+                    };
+                    builder
+                        .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb))
+                        .build(engine)?
+                } else {
+                    builder.build(engine)?
+                };
+                Ok(entry.insert(Arc::new(pipeline)).clone())
+            }
+        }
+    }
+
+    fn create_push_desc_layout(engine: &VulkanEngine) -> VulkanResult<VkOwned<vk::DescriptorSetLayout>> {
+        let device = &engine.device;
+        let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
+        let push_desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+            .bindings(&[
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                    .immutable_samplers(slice::from_ref(&sampler)),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                    .immutable_samplers(slice::from_ref(&sampler)),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(4)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                    .immutable_samplers(slice::from_ref(&sampler)),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+            ])
+            .create_owned(device)?;
+        device.debug(|d| d.set_object_name(*push_desc_layout, "Mesh push descriptor layout"));
+        Ok(push_desc_layout)
+    }
+}
+
 #[derive(Debug)]
 pub struct MeshRenderer<V> {
     device: Arc<VulkanDevice>,
-    push_desc_layout: VkOwned<vk::DescriptorSetLayout>,
-    push_constants: vk::PushConstantRange,
-    shaders: HashMap<MeshShading, Shader>,
-    pipelines: HashMap<(vk::PrimitiveTopology, MeshShading), Pipeline>,
+    pipeline_target: MeshPipelineTarget,
+    pipelines: MeshPipelines,
     vertex_buffer: VkBuffer,
     index_buffer: VkBuffer,
     extra_uv_buffer: Option<VkBuffer>,
@@ -108,65 +293,12 @@ impl<V: VertexInput> MeshRenderer<V> {
         if size_of_val(extra_uvs) > device.dev_info.max_storage_buffer_range as usize {
             return Err(VkError::InvalidArgument("mesh extra UVs exceed maxStorageBufferRange"));
         }
-        let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
-        let push_desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(2)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(3)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(4)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(5)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX),
-            ])
-            .create_owned(&device)?;
-        device.debug(|d| d.set_object_name(*push_desc_layout, "MeshRenderer push desc layout"));
-        let push_constants = vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-            offset: 0,
-            size: size_of::<MaterialData>() as _,
-        };
-        let mut shaders = HashMap::new();
-        let mut pipelines = HashMap::new();
-        for key in pipeline_keys {
-            if let Entry::Vacant(entry) = pipelines.entry(key) {
-                let shader = match shaders.entry(key.1) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(key.1.create_shader(&device)?),
-                };
-                entry.insert(Self::build_pipeline(engine, shader, *push_desc_layout, &push_constants, key)?);
-            }
-        }
-        if pipelines.is_empty() {
-            return Err(VkError::InvalidArgument("mesh needs at least one draw pipeline"));
-        }
+        let pipeline_target = MeshPipelineTarget::from_engine(engine);
+        let pipelines = engine
+            .mesh_pipelines
+            .lock()
+            .unwrap()
+            .get_pipelines::<V>(engine, pipeline_target, pipeline_keys)?;
 
         let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
@@ -187,9 +319,7 @@ impl<V: VertexInput> MeshRenderer<V> {
 
         Ok(Self {
             device,
-            push_desc_layout,
-            push_constants,
-            shaders,
+            pipeline_target,
             pipelines,
             vertex_buffer,
             index_buffer,
@@ -216,6 +346,10 @@ impl<V: VertexInput> MeshRenderer<V> {
         if self.extra_uv_buffer.is_none() && submeshes.iter().any(|draw| draw.material_data.extra_uv_count != 0) {
             return Err(VkError::InvalidArgument("mesh draw uses extra UVs without a UV buffer"));
         }
+        if !submeshes.is_empty() {
+            self.rebuild_pipeline(engine)?;
+        }
+
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
 
@@ -285,7 +419,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             for submesh in submeshes {
                 let key = submesh.pipeline_key();
                 if current_pipeline != Some(key) {
-                    let pipeline = &self.pipelines[&key];
+                    let pipeline = self.pipelines[&key].as_ref();
                     self.device
                         .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **pipeline);
                     current_pipeline = Some(key);
@@ -338,50 +472,18 @@ impl<V: VertexInput> MeshRenderer<V> {
         }
     }
 
+    /// Refresh the mesh pipelines for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
-        self.pipelines = self
-            .pipelines
-            .keys()
-            .map(|&key| {
-                let pipeline = Self::build_pipeline(engine, &self.shaders[&key.1], *self.push_desc_layout, &self.push_constants, key)?;
-                Ok((key, pipeline))
-            })
-            .collect::<VulkanResult<_>>()?;
-        Ok(())
-    }
-
-    fn build_pipeline(
-        engine: &VulkanEngine, shader: &Shader, push_desc_layout: vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
-        (topology, shading): (vk::PrimitiveTopology, MeshShading),
-    ) -> VulkanResult<Pipeline> {
-        let layouts = [push_desc_layout, engine.pbr_desc_layout()];
-        let mut builder = Pipeline::builder_graphics(shader)
-            .vertex_input::<V>()
-            .dynamic_front_face()
-            .topology(topology)
-            .descriptor_layouts(&layouts)
-            .push_constants(slice::from_ref(push_constants))
-            .render_to_swapchain(&engine.swapchain);
-        if shading == MeshShading::Unlit {
-            // Match the input locations in mesh_vertex.inc.glsl.
-            const POSITION_LOCATION: u32 = 0;
-            const TEXCOORD_LOCATION: u32 = 3;
-            const INLINE_UVS: u32 = 2;
-            const COLOR_LOCATION: u32 = TEXCOORD_LOCATION + INLINE_UVS;
-            builder.attrib_desc.retain(|attribute| {
-                attribute.location == POSITION_LOCATION || (TEXCOORD_LOCATION..=COLOR_LOCATION).contains(&attribute.location)
-            });
-            let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(engine.swapchain.format));
-            let specialization = vk::SpecializationMapEntry {
-                constant_id: 0,
-                offset: 0,
-                size: size_of::<vk::Bool32>(),
-            };
-            return builder
-                .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb))
-                .build(engine);
+        let target = MeshPipelineTarget::from_engine(engine);
+        if self.pipeline_target != target {
+            self.pipelines = engine
+                .mesh_pipelines
+                .lock()
+                .unwrap()
+                .get_pipelines::<V>(engine, target, self.pipelines.keys().copied())?;
+            self.pipeline_target = target;
         }
-        builder.build(engine)
+        Ok(())
     }
 }
 
