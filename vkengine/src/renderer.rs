@@ -170,6 +170,7 @@ impl MeshPipelineCache {
                 }];
                 let mut builder = Pipeline::builder_graphics(shader)
                     .dynamic_front_face()
+                    .dynamic_cull_mode()
                     .topology(topology)
                     .mode(if alpha_mode == MeshAlphaMode::Blend {
                         PipelineMode::Transparent
@@ -492,6 +493,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 .cmd_bind_index_buffer(cmd_buffer, self.geometry.index_buffer.handle, 0, self.geometry.index_type);
 
             let mut current_pipeline = None;
+            let mut current_cull_mode = None;
             for submesh in submeshes {
                 let key = submesh.pipeline_key();
                 if current_pipeline != Some(key) {
@@ -499,6 +501,11 @@ impl<V: VertexInput> MeshRenderer<V> {
                     self.device
                         .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **pipeline);
                     current_pipeline = Some(key);
+                }
+                let cull_mode = submesh.material_data.cull_mode();
+                if current_cull_mode != Some(cull_mode) {
+                    self.device.cmd_set_cull_mode(cmd_buffer, cull_mode);
+                    current_cull_mode = Some(cull_mode);
                 }
                 self.device.cmd_bind_descriptor_sets(
                     cmd_buffer,
@@ -722,7 +729,7 @@ pub struct MaterialData {
     pub emissive: Vec3,
     /// One packed UV selector per texture slot.
     pub uv_sets: u32,
-    /// Bit flags shared with mesh_material.inc.glsl.
+    /// Material flags for draw recording and mesh shaders.
     pub shading_flags: u32,
     /// First extra UV pair for this draw, measured in pairs.
     pub extra_uv_offset: u32,
@@ -739,6 +746,7 @@ pub struct MaterialData {
 impl MaterialData {
     pub(crate) const DISABLE_NORMAL_MAP: u32 = 1 << 0;
     pub(crate) const UNLIT_BASE_COLOR_ONLY: u32 = 1 << 1;
+    const DOUBLE_SIDED: u32 = 1 << 2;
 
     pub fn set_normal_map_enabled(&mut self, enabled: bool) {
         self.set_shading_flag(Self::DISABLE_NORMAL_MAP, !enabled);
@@ -747,6 +755,19 @@ impl MaterialData {
     /// Include the emissive term in the unlit shader, as used by glTF points and lines without normals.
     pub fn set_unlit_emissive_enabled(&mut self, enabled: bool) {
         self.set_shading_flag(Self::UNLIT_BASE_COLOR_ONLY, !enabled);
+    }
+
+    /// Render both sides of a triangle when enabled.
+    pub fn set_double_sided(&mut self, enabled: bool) {
+        self.set_shading_flag(Self::DOUBLE_SIDED, enabled);
+    }
+
+    pub(crate) fn cull_mode(&self) -> vk::CullModeFlags {
+        if self.shading_flags & Self::DOUBLE_SIDED != 0 {
+            vk::CullModeFlags::NONE
+        } else {
+            vk::CullModeFlags::BACK
+        }
     }
 
     fn set_shading_flag(&mut self, flag: u32, set: bool) {

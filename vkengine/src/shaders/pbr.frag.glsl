@@ -117,6 +117,7 @@ void main() {
         vec3 B = cross(normal, T) * frag.Tangent.w;
         normal = normalize(mat3(T, B, normal) * normal_map);
     }
+    normal *= gl_FrontFacing ? 1.0 : -1.0;
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion) + emissive;
     vec3 color = tonemapReinhard(radiance);
     outColor = meshOutputColor(color, albedo.a);

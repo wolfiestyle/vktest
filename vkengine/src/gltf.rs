@@ -524,7 +524,7 @@ impl MaterialData {
             .and_then(|packed| packed.with_emissive_checked(uv_sets.emissive))
             .and_then(|packed| packed.with_occlusion_checked(uv_sets.occlusion))
             .map_err(|_| VkError::InvalidArgument("local UV selector exceeds 63"))?;
-        Ok(Self {
+        let mut data = Self {
             base_color: material.base_color.into(),
             base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
             normal_scale: material.normal_scale,
@@ -532,7 +532,9 @@ impl MaterialData {
             uv_sets: packed_uvs.into_bits(),
             alpha_cutoff: material.alpha_cutoff,
             ..Self::default()
-        })
+        };
+        data.set_double_sided(material.double_sided);
+        Ok(data)
     }
 }
 
@@ -613,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn gltf_alpha_mode_selects_pipeline_independently_of_shading_and_cutoff() {
+    fn gltf_culling_and_alpha_cutoff_do_not_change_pipeline_selection() {
         let document = GltfData::from_memory(
             br#"{
                 "asset": { "version": "2.0" },
@@ -621,7 +623,10 @@ mod tests {
                     {},
                     { "alphaMode": "MASK" },
                     { "alphaMode": "MASK", "alphaCutoff": 0.25 },
-                    { "alphaMode": "BLEND" }
+                    { "alphaMode": "BLEND" },
+                    { "doubleSided": true },
+                    { "alphaMode": "MASK", "doubleSided": true },
+                    { "alphaMode": "BLEND", "doubleSided": true }
                 ]
             }"#,
         )
@@ -640,17 +645,21 @@ mod tests {
             extra_uv_count: 0,
         };
         let expected = [
-            (MeshAlphaMode::Opaque, 0.5),
-            (MeshAlphaMode::Mask, 0.5),
-            (MeshAlphaMode::Mask, 0.25),
-            (MeshAlphaMode::Blend, 0.5),
+            (MeshAlphaMode::Opaque, 0.5, vk::CullModeFlags::BACK),
+            (MeshAlphaMode::Mask, 0.5, vk::CullModeFlags::BACK),
+            (MeshAlphaMode::Mask, 0.25, vk::CullModeFlags::BACK),
+            (MeshAlphaMode::Blend, 0.5, vk::CullModeFlags::BACK),
+            (MeshAlphaMode::Opaque, 0.5, vk::CullModeFlags::NONE),
+            (MeshAlphaMode::Mask, 0.5, vk::CullModeFlags::NONE),
+            (MeshAlphaMode::Blend, 0.5, vk::CullModeFlags::NONE),
         ];
-        for (material, (mode, cutoff)) in document.materials.iter().zip(expected) {
+        for (material, (mode, cutoff, cull_mode)) in document.materials.iter().zip(expected) {
             for (unlit, shading) in [(false, MeshShading::Pbr), (true, MeshShading::Unlit)] {
                 let material = Material { unlit, ..material.clone() };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
                 assert_eq!(draw.pipeline_key(), (vk::PrimitiveTopology::TRIANGLE_LIST, shading, mode));
                 assert_eq!(draw.material_data.alpha_cutoff, cutoff);
+                assert_eq!(draw.material_data.cull_mode(), cull_mode);
             }
         }
     }

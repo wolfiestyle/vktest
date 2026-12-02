@@ -62,6 +62,9 @@ impl Pipeline {
         if params.dynamic_front_face {
             dynamic_states.push(vk::DynamicState::FRONT_FACE);
         }
+        if params.dynamic_cull_mode {
+            dynamic_states.push(vk::DynamicState::CULL_MODE);
+        }
         let dynamic_state_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
         let rasterizer_ci = vk::PipelineRasterizationStateCreateInfo::default()
@@ -188,6 +191,7 @@ pub struct GraphicsPipelineBuilder<'a> {
     pub mode: PipelineMode,
     pub topology: vk::PrimitiveTopology,
     pub dynamic_front_face: bool,
+    pub dynamic_cull_mode: bool,
     pub spec_entries: &'a [vk::SpecializationMapEntry],
     pub spec_data: &'a [u8],
 }
@@ -205,6 +209,7 @@ impl<'a> GraphicsPipelineBuilder<'a> {
             mode: PipelineMode::Opaque,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             dynamic_front_face: false,
+            dynamic_cull_mode: false,
             spec_entries: &[],
             spec_data: &[],
         }
@@ -250,6 +255,12 @@ impl<'a> GraphicsPipelineBuilder<'a> {
     /// Require the caller to set the front face before drawing with this pipeline.
     pub fn dynamic_front_face(mut self) -> Self {
         self.dynamic_front_face = true;
+        self
+    }
+
+    /// Require the caller to set the cull mode before drawing with this pipeline.
+    pub fn dynamic_cull_mode(mut self) -> Self {
+        self.dynamic_cull_mode = true;
         self
     }
 
