@@ -1,5 +1,5 @@
 #version 450
-#include "mesh_material.inc.glsl"
+#include "mesh_fragment.inc.glsl"
 #include "srgb.inc.glsl"
 
 layout(constant_id = 0) const bool targetIsSrgb = true;
@@ -17,10 +17,11 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     vec4 baseColor = texture(texColor, frag.uvColor) * material.base_color * frag.Color;
+    applyAlphaMask(baseColor.a);
     vec3 color = baseColor.rgb;
     if (unlitEmissiveEnabled()) {
         color += texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     }
     // sRGB attachments encode linear RGB on write.
-    outColor = vec4(targetIsSrgb ? color : linearToSrgb(color), baseColor.a);
+    outColor = vec4(targetIsSrgb ? color : linearToSrgb(color), 1.0);
 }

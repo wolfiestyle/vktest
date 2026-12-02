@@ -196,6 +196,11 @@ impl VulkanEngine {
         &self.device
     }
 
+    /// Number of mesh pipeline variants currently cached across render targets.
+    pub fn cached_mesh_pipeline_count(&self) -> usize {
+        self.mesh_pipelines.lock().unwrap().len()
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         let new_size = UVec2::new(width, height);
         eprintln!("window size: {new_size}");

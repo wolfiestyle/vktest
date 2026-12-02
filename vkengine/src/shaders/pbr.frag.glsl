@@ -31,7 +31,7 @@ layout(set = 1, binding = 2) uniform sampler2D texNormal;
 layout(set = 1, binding = 3) uniform sampler2D texEmissive;
 layout(set = 1, binding = 4) uniform sampler2D texOcclusion;
 
-#include "mesh_material.inc.glsl"
+#include "mesh_fragment.inc.glsl"
 
 layout(location = 0) in FragIn {
     vec3 Pos;
@@ -102,6 +102,7 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao) {
 
 void main() {
     vec4 albedo = texture(texColor, frag.uvColor) * material.base_color * frag.Color;
+    applyAlphaMask(albedo.a);
     vec2 metalrough = texture(texMetalRough, frag.uvMetalRough).bg * material.base_pbr.bg;
     vec3 emissive = texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     float occlusion = (texture(texOcclusion, frag.uvOcclusion).r - 1.0) * material.base_pbr.r + 1.0;
@@ -116,5 +117,5 @@ void main() {
     }
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion) + emissive;
     vec3 color = tonemapReinhard(radiance);
-    outColor = vec4(color, albedo.a);
+    outColor = vec4(color, 1.0);
 }

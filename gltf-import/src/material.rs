@@ -1,6 +1,7 @@
 use crate::types::{ImportError, ImportResult};
 use gltf::json::{Value, deserialize::from_value, extensions::texture::TextureTransform};
-use gltf::material::{AlphaMode, NormalTexture, OcclusionTexture};
+pub use gltf::material::AlphaMode;
+use gltf::material::{NormalTexture, OcclusionTexture};
 use gltf::texture::{MagFilter, MinFilter, WrappingMode};
 
 #[derive(Debug, Clone, PartialEq)]

@@ -7,12 +7,12 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::VkBuffer;
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{
-    Camera, DrawPayload, LightData, MaterialData, MeshRenderData, MeshRenderer, MeshShading, SamplerOptions, Texture, VkError,
-    VulkanEngine, VulkanResult,
+    Camera, DrawPayload, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, SamplerOptions, Texture,
+    VkError, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
-use gltf_import::{GltfData, Indices, Material, MeshData, PrimitiveMode, TextureUvSets, Vertex};
+use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureUvSets, Vertex};
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
@@ -372,6 +372,10 @@ impl MeshRenderData {
         } else {
             MeshShading::Pbr
         };
+        let alpha_mode = match material.alpha_mode {
+            AlphaMode::Mask => MeshAlphaMode::Mask,
+            AlphaMode::Opaque | AlphaMode::Blend => MeshAlphaMode::Opaque,
+        };
         let mut material_data = MaterialData::from_gltf(material, prims.uv_sets)?;
         if prims.extra_uv_count != 0 {
             material_data.extra_uv_offset = prims.extra_uv_offset;
@@ -388,6 +392,7 @@ impl MeshRenderData {
             vertex_offset: prims.vertex_offset,
             topology: primitive_topology(prims.mode),
             shading,
+            alpha_mode,
             descriptor,
             material_data,
         })
@@ -435,6 +440,7 @@ impl MaterialData {
             normal_scale: material.normal_scale,
             emissive: material.emissive.into(),
             uv_sets: packed_uvs.into_bits(),
+            alpha_cutoff: material.alpha_cutoff,
             ..Self::default()
         })
     }
@@ -458,6 +464,48 @@ mod tests {
         assert_eq!(material.uv_sets, 0x3FB6_25CC);
         let out_of_range = TextureUvSets { normal: 64, ..sets };
         assert!(MaterialData::from_gltf(&Material::DEFAULT, out_of_range).is_err());
+    }
+
+    #[test]
+    fn gltf_alpha_mode_selects_pipeline_independently_of_shading_and_cutoff() {
+        let document = GltfData::from_memory(
+            br#"{
+                "asset": { "version": "2.0" },
+                "materials": [
+                    {},
+                    { "alphaMode": "MASK" },
+                    { "alphaMode": "MASK", "alphaCutoff": 0.25 },
+                    { "alphaMode": "BLEND" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let primitive = Primitives {
+            index_offset: 0,
+            index_count: 3,
+            vertex_offset: 0,
+            vertex_count: 3,
+            mode: PrimitiveMode::Triangles,
+            attributes: VertexAttribs::default(),
+            material: None,
+            uv_sets: TextureUvSets::default(),
+            extra_uv_offset: 0,
+            extra_uv_count: 0,
+        };
+        let expected = [
+            (MeshAlphaMode::Opaque, 0.5),
+            (MeshAlphaMode::Mask, 0.5),
+            (MeshAlphaMode::Mask, 0.25),
+            (MeshAlphaMode::Opaque, 0.5),
+        ];
+        for (material, (mode, cutoff)) in document.materials.iter().zip(expected) {
+            for (unlit, shading) in [(false, MeshShading::Pbr), (true, MeshShading::Unlit)] {
+                let material = Material { unlit, ..material.clone() };
+                let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+                assert_eq!(draw.pipeline_key(), (vk::PrimitiveTopology::TRIANGLE_LIST, shading, mode));
+                assert_eq!(draw.material_data.alpha_cutoff, cutoff);
+            }
+        }
     }
 
     #[test]
@@ -493,7 +541,7 @@ mod tests {
                     extra_uv_count: 0,
                 };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
-                assert_eq!(draw.pipeline_key(), (primitive_topology(mode), shading));
+                assert_eq!(draw.pipeline_key(), (primitive_topology(mode), shading, MeshAlphaMode::Opaque));
                 assert_eq!(draw.material_data.uv_sets, 1 << 12);
                 let shading_flags = if normal_map { 0 } else { MaterialData::DISABLE_NORMAL_MAP };
                 assert_eq!(draw.material_data.shading_flags, shading_flags);
@@ -536,7 +584,10 @@ mod tests {
                 extra_uv_count: 0,
             };
             let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null()).unwrap();
-            assert_eq!(draw.pipeline_key(), (primitive_topology(mode), MeshShading::Unlit));
+            assert_eq!(
+                draw.pipeline_key(),
+                (primitive_topology(mode), MeshShading::Unlit, MeshAlphaMode::Opaque)
+            );
             assert_eq!(
                 draw.material_data.shading_flags,
                 MaterialData::DISABLE_NORMAL_MAP | MaterialData::UNLIT_BASE_COLOR_ONLY,

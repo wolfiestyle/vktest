@@ -22,7 +22,7 @@ pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, SamplerOptions, UploadB
 pub use format::FormatInfo;
 pub use instance::{DeviceInfo, DeviceSelection, DeviceType};
 pub use pipeline::{ComputePipelineBuilder, GraphicsPipelineBuilder, Pipeline, PipelineMode, Shader};
-pub use renderer::{LightData, LightType, MaterialData, MeshRenderData, MeshRenderer, MeshShading, SkyboxRenderer};
+pub use renderer::{LightData, LightType, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, SkyboxRenderer};
 pub use texture::{Texture, TextureOptions};
 pub use types::{VkError, VulkanResult, WindowSize};
 pub use vertex::{IndexInput, VertexInput};

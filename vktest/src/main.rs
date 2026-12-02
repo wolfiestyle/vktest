@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut vk_app = VulkanEngine::new(&window, "vulkan test", Default::default())?;
 
     let mut model = GltfModel::from_gltf(&vk_app, &gltf)?;
+    println!("mesh pipeline variants: {}", vk_app.cached_mesh_pipeline_count());
     drop(gltf);
     let mut cur_scene = model.default_scene.unwrap_or(0);
     let scene = &model.scenes[cur_scene];

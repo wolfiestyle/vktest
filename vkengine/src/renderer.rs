@@ -40,7 +40,15 @@ impl MeshShading {
     }
 }
 
-type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading);
+/// How a mesh draw treats the alpha component of its base color.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MeshAlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+}
+
+type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode);
 type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +97,10 @@ pub(crate) struct MeshPipelineCache {
 }
 
 impl MeshPipelineCache {
+    pub(crate) fn len(&self) -> usize {
+        self.pipelines.len()
+    }
+
     fn get_pipelines<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: MeshPipelineTarget, variants: impl IntoIterator<Item = MeshPipelineVariant>,
     ) -> VulkanResult<MeshPipelines> {
@@ -107,7 +119,7 @@ impl MeshPipelineCache {
     fn get_pipeline<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: MeshPipelineTarget, variant: MeshPipelineVariant,
     ) -> VulkanResult<Arc<Pipeline>> {
-        let (topology, shading) = variant;
+        let (topology, shading, alpha_mode) = variant;
         let binding = V::binding_desc(0);
         let mut attributes = V::attr_desc(0);
         if shading == MeshShading::Unlit {
@@ -163,19 +175,27 @@ impl MeshPipelineCache {
                 builder.binding_desc.push(binding);
                 builder.attrib_desc = attributes;
 
-                let pipeline = if shading == MeshShading::Unlit {
-                    let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(target.color_format));
-                    let specialization = vk::SpecializationMapEntry {
-                        constant_id: 0,
+                let bool_size = size_of::<vk::Bool32>();
+                let specialization = [
+                    vk::SpecializationMapEntry {
+                        constant_id: 1, // ALPHA_MASK in both mesh fragment shaders
                         offset: 0,
-                        size: size_of::<vk::Bool32>(),
-                    };
-                    builder
-                        .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb))
-                        .build(engine)?
-                } else {
-                    builder.build(engine)?
-                };
+                        size: bool_size,
+                    },
+                    vk::SpecializationMapEntry {
+                        constant_id: 0, // targetIsSrgb in unlit.frag.glsl
+                        offset: bool_size as u32,
+                        size: bool_size,
+                    },
+                ];
+                let values = [
+                    vk::Bool32::from(alpha_mode == MeshAlphaMode::Mask),
+                    vk::Bool32::from(FormatInfo::is_srgb(target.color_format)),
+                ];
+                let count = if shading == MeshShading::Unlit { 2 } else { 1 };
+                let pipeline = builder
+                    .spec_constants(&specialization[..count], bytemuck::cast_slice(&values[..count]))
+                    .build(engine)?;
                 Ok(entry.insert(Arc::new(pipeline)).clone())
             }
         }
@@ -301,10 +321,30 @@ impl<V: VertexInput> MeshRenderer<V> {
         )
     }
 
-    /// Create only the topology and shading pairs used by this mesh's draws.
+    /// Create opaque pipelines for the topology and shading pairs used by this mesh's draws.
     pub fn new_with_pipelines<I>(
         engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
         pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading)>,
+    ) -> VulkanResult<Self>
+    where
+        V: bytemuck::NoUninit,
+        I: IndexInput + bytemuck::NoUninit,
+    {
+        Self::new_with_pipeline_variants(
+            engine,
+            vertices,
+            indices,
+            transform,
+            pipeline_keys
+                .into_iter()
+                .map(|(topology, shading)| (topology, shading, MeshAlphaMode::Opaque)),
+        )
+    }
+
+    /// Create pipelines for the topology, shading, and alpha modes used by this mesh's draws.
+    pub fn new_with_pipeline_variants<I>(
+        engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
+        pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode)>,
     ) -> VulkanResult<Self>
     where
         V: bytemuck::NoUninit,
@@ -354,7 +394,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             .any(|primitive| !self.pipelines.contains_key(&primitive.pipeline_key()))
         {
             return Err(VkError::InvalidArgument(
-                "mesh draw uses a topology and shading combination without a pipeline",
+                "mesh draw uses a topology, shading, and alpha mode combination without a pipeline",
             ));
         }
         if self.geometry.extra_uv_buffer.is_none() && submeshes.iter().any(|draw| draw.material_data.extra_uv_count != 0) {
@@ -520,13 +560,14 @@ pub struct MeshRenderData {
     pub vertex_offset: u32,
     pub topology: vk::PrimitiveTopology,
     pub shading: MeshShading,
+    pub alpha_mode: MeshAlphaMode,
     pub descriptor: vk::DescriptorSet,
     pub material_data: MaterialData,
 }
 
 impl MeshRenderData {
-    pub(crate) fn pipeline_key(&self) -> (vk::PrimitiveTopology, MeshShading) {
-        (self.topology, self.shading)
+    pub(crate) fn pipeline_key(&self) -> MeshPipelineVariant {
+        (self.topology, self.shading, self.alpha_mode)
     }
 }
 
@@ -667,6 +708,10 @@ pub struct MaterialData {
     pub extra_uv_count: u32,
     /// Base vertex of this draw, used to index the extra UV buffer.
     pub extra_uv_base_vertex: u32,
+    /// Minimum base color alpha for draws using [`MeshAlphaMode::Mask`].
+    pub alpha_cutoff: f32,
+    #[doc(hidden)]
+    pub _padding: [u32; 3],
 }
 
 impl MaterialData {
@@ -888,7 +933,8 @@ mod tests {
         assert_eq!(offset_of!(MaterialData, extra_uv_offset), 52);
         assert_eq!(offset_of!(MaterialData, extra_uv_count), 56);
         assert_eq!(offset_of!(MaterialData, extra_uv_base_vertex), 60);
-        assert_eq!(size_of::<MaterialData>(), 64);
+        assert_eq!(offset_of!(MaterialData, alpha_cutoff), 64);
+        assert_eq!(size_of::<MaterialData>(), 80);
     }
 
     #[test]
