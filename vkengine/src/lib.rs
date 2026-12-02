@@ -15,6 +15,8 @@ mod vertex;
 mod window_surface;
 
 pub use baker::Baker;
+#[cfg(feature = "winit")]
+pub use camera::CameraInput;
 pub use camera::{Camera, CameraController};
 pub use create::{CreateFromInfo, VkOwned};
 pub use device::{CubeData, ImageData, VkBuffer, VkImage, VulkanDevice};
