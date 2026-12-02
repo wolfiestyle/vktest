@@ -7,7 +7,7 @@ rust-version = "1.95"
 
 [features]
 egui = ["dep:egui", "dep:egui-winit", "winit"]
-gltf = ["dep:gltf-import", "dep:basisu", "dep:bitfield-struct", "dep:ktx2", "image"]
+gltf = ["dep:gltf-import", "dep:basisu", "dep:bitfield-struct", "dep:ktx2", "dep:yastl", "image"]
 image = ["dep:image"]
 
 [dependencies]
@@ -28,6 +28,7 @@ egui = { workspace = true, features = ["bytemuck", "default_fonts"], optional = 
 egui-winit = { workspace = true, optional = true }
 gltf-import = { path = "../gltf-import", optional = true }
 bitfield-struct = { version = "0.13.0", optional = true }
+yastl = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 ash-window = { workspace = true }

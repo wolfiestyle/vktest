@@ -218,14 +218,7 @@ impl VulkanEngine {
     /// Refreshes the swapchain before recording draw commands. Returns false when
     /// the surface has no drawable extent yet.
     pub fn prepare_frame(&mut self) -> VulkanResult<bool> {
-        if self.swapchain_needs_recreate {
-            match self.recreate_swapchain(self.swapchain.samples, self.swapchain.vsync) {
-                Ok(()) => (),
-                Err(VkError::SurfaceNotDrawable) => return Ok(false),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(true)
+        self.prepare_frame_with_settings(self.swapchain.samples, self.swapchain.vsync)
     }
 
     fn recreate_swapchain(&mut self, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<()> {
@@ -242,6 +235,14 @@ impl VulkanEngine {
 
     /// Changes the active sample count. Retry on `SurfaceNotDrawable` after the surface recovers.
     pub fn set_msaa_samples(&mut self, samples: u32) -> VulkanResult<()> {
+        let samples = self.validate_msaa_samples(samples)?;
+        if samples != self.swapchain.samples {
+            self.recreate_swapchain(samples, self.swapchain.vsync)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_msaa_samples(&self, samples: u32) -> VulkanResult<vk::SampleCountFlags> {
         if !samples.is_power_of_two() {
             return VkError::InvalidArgument("Sample count is not power of two").into();
         }
@@ -249,10 +250,18 @@ impl VulkanEngine {
         if !self.device.dev_info.msaa_support.contains(samples) {
             return VkError::InvalidArgument("Unsupported sample count").into();
         }
-        if samples != self.swapchain.samples {
-            self.recreate_swapchain(samples, self.swapchain.vsync)?;
+        Ok(samples)
+    }
+
+    pub(crate) fn prepare_frame_with_settings(&mut self, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<bool> {
+        if self.swapchain_needs_recreate || samples != self.swapchain.samples || vsync != self.swapchain.vsync {
+            match self.recreate_swapchain(samples, vsync) {
+                Ok(()) => (),
+                Err(VkError::SurfaceNotDrawable) => return Ok(false),
+                Err(err) => return Err(err),
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     #[inline]
@@ -373,6 +382,7 @@ impl VulkanEngine {
 
     fn record_primary_command_buffer(
         &self, cmd_buffer: vk::CommandBuffer, draw_cmds: &[DrawPayload], image_idx: usize, frame: &FrameState,
+        clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<()> {
         let begin_info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
@@ -406,7 +416,7 @@ impl VulkanEngine {
             );
         }
 
-        let color_attach = self.swapchain.color_attachment(image_idx);
+        let color_attach = self.swapchain.color_attachment(image_idx, clear_color);
         let depth_attach = self.swapchain.depth_attachment(self.reverse_depth);
         let render_info = vk::RenderingInfo::default()
             .flags(vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS)
@@ -476,6 +486,13 @@ impl VulkanEngine {
     }
 
     pub fn submit_draw_commands(&mut self, draw_commands: impl IntoIterator<Item = DrawPayload>) -> VulkanResult<bool> {
+        self.submit_draw_commands_with_clear(draw_commands, None)
+    }
+
+    /// Submit draws with an optional linear RGBA color attachment clear.
+    pub fn submit_draw_commands_with_clear(
+        &mut self, draw_commands: impl IntoIterator<Item = DrawPayload>, clear_color: Option<[f32; 4]>,
+    ) -> VulkanResult<bool> {
         if self.swapchain_needs_recreate {
             // Callers that skipped prepare_frame may have recorded with the old extent.
             self.prepare_frame()?;
@@ -519,7 +536,7 @@ impl VulkanEngine {
                 .describe_err("Failed to reset command buffer")?;
         }
         let draw_cmds: Vec<_> = draw_commands.into_iter().collect();
-        self.record_primary_command_buffer(command_buffer, &draw_cmds, image_idx as _, frame)?;
+        self.record_primary_command_buffer(command_buffer, &draw_cmds, image_idx as _, frame, clear_color)?;
 
         // cleanup previous frame resources
         let frame = &mut self.frame_state[frame_idx];

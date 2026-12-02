@@ -7,6 +7,4 @@ edition = "2024"
 [dependencies]
 vkengine = { path = "../vkengine", features = ["winit", "egui", "gltf"] }
 winit = { workspace = true, features = ["rwh_06"] }
-image = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-yastl = { workspace = true }

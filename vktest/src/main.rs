@@ -2,10 +2,11 @@ use clap::Parser;
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-use vkengine::gltf::{GltfBlendRenderer, GltfModel, import::GltfData};
-use vkengine::gui::{UiRenderer, egui};
-use vkengine::{Baker, CameraController, LightType, SkyboxRenderer, Texture, VkError, VulkanEngine};
+use std::time::Duration;
+use vkengine::gltf::import::GltfData;
+use vkengine::gui::egui;
+use vkengine::scene::{Background, EnvironmentOptions, Frame, SceneRenderer, SkyboxView};
+use vkengine::{CameraController, LightType, VkError};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::EventLoop;
@@ -20,6 +21,10 @@ struct Arguments {
     skybox: Option<PathBuf>,
     #[arg(long, help = "Max skybox size for IBL (default: 1024, 0 = unlimited)")]
     skybox_size: Option<u32>,
+    #[arg(long, conflicts_with_all = ["skybox", "skybox_size"], help = "Render without HDR environment lighting")]
+    no_environment: bool,
+    #[arg(long, help = "Start with a solid background")]
+    solid_background: bool,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -37,83 +42,69 @@ fn main() -> Result<(), Box<dyn Error>> {
         gltf.cameras.len(),
         gltf.lights.len(),
     );
-    let skybox_img = image::open(args.skybox.unwrap_or_else(|| "data/skybox.exr".into())).unwrap();
 
     let event_loop = EventLoop::new()?;
     #[allow(deprecated)]
-    let window = event_loop
-        .create_window(
-            Window::default_attributes()
-                .with_title("vulkan test")
-                .with_inner_size(PhysicalSize::new(1657, 1024)),
-        )
-        .unwrap();
+    let window = event_loop.create_window(
+        Window::default_attributes()
+            .with_title("vulkan test")
+            .with_visible(false)
+            .with_inner_size(PhysicalSize::new(1657, 1024)),
+    )?;
 
-    let mut vk_app = VulkanEngine::new(&window, "vulkan test", Default::default())?;
-
-    let mut model = GltfModel::from_gltf(&vk_app, &gltf)?;
-    println!("mesh pipeline variants: {}", vk_app.cached_mesh_pipeline_count());
-    let blend_renderer = GltfBlendRenderer::new(&vk_app)?;
+    let mut renderer = SceneRenderer::new(&window, "vulkan test", Default::default())?;
+    let model = renderer.upload_gltf(&gltf)?;
+    println!("mesh pipeline variants: {}", renderer.cached_mesh_pipeline_count());
     drop(gltf);
-    let mut cur_scene = model.default_scene.unwrap_or(0);
-    let scene = &model.scenes[cur_scene];
-    let camera = scene
-        .cameras
-        .first()
-        .or_else(|| model.scenes.iter().find_map(|scene| scene.cameras.first()));
-    if let Some(&camera) = camera {
-        vk_app.camera = camera;
+
+    let mut cur_scene = renderer.default_scene(model)?;
+    let mut camera = renderer.initial_camera(cur_scene)?;
+    let mut controller = CameraController::new(&camera);
+    let mut lights = renderer.scene(cur_scene)?.lights.clone();
+
+    let environment = if args.no_environment {
+        None
     } else {
-        vk_app.camera.position = [0.0, 1.0, 2.0].into();
-        vk_app.camera.look_at([0.0; 3].into());
-    }
-    let mut controller = CameraController::new(&vk_app.camera);
-    vk_app.lights.clone_from(&scene.lights);
-
-    let mut skybox = SkyboxRenderer::new(&vk_app)?;
-    let skybox_equirect = Texture::from_dynamicimage(vk_app.device(), &skybox_img, false, false, Default::default())?;
-
-    let mut gui = UiRenderer::new(&window, &vk_app)?;
+        let mut options = EnvironmentOptions::default();
+        if let Some(size) = args.skybox_size {
+            options.max_size = (size != 0).then_some(size);
+        }
+        Some(renderer.load_environment(args.skybox.unwrap_or_else(|| "data/skybox.exr".into()), options)?)
+    };
+    let mut gui = renderer.create_egui_overlay(&window)?;
     let mut show_gui = true;
 
-    let baker = Baker::new(&vk_app)?;
-    let skybox_max_size = match args.skybox_size {
-        Some(0) => None,
-        Some(size) => Some(size),
-        None => Some(1024),
-    };
-    let skybox_tex = baker.equirect_to_cubemap(&skybox_equirect, true, skybox_max_size)?;
-    let irr_map = baker.generate_irradiance_map(&skybox_tex)?;
-    let pref_map = baker.generate_prefilter_map(&skybox_tex)?;
-    let brdf_lut = baker.generate_brdf_lut()?;
-    drop(baker);
-
-    let thread_pool = yastl::Pool::new(16);
-    let mut draw_buffer = vec![];
-
-    let mut prev_time = Instant::now();
+    let mut prev_time = renderer.stats().timestamp;
     let mut prev_frame_count = 0;
     let mut fps = 0;
     let mut cpu_time = Default::default();
     let mut gpu_time = Default::default();
 
     let mut fullscreen = false;
-    let mut msaa_samples = vk_app.get_msaa_samples();
-    let mut vsync = vk_app.is_vsync_on();
-    let mut num_lights = vk_app.lights.len();
-    let mut fov = vk_app.camera.fov.to_degrees();
+    let mut settings = renderer.settings();
+    let mut num_lights = lights.len();
+    let mut fov = camera.fov.to_degrees();
     let mut debug_mode = DebugMode::None;
+    let mut solid_background = args.solid_background || environment.is_none();
+    let mut clear_rgb = [0.02; 3];
+    let mut skybox_lod = 0.0;
     let mut should_exit = false;
+    let mut render_error = None;
     let mut camera_input = CameraInput::default();
 
+    // Vulkan needs a window handle during setup. Show the window once loading
+    // is complete, before trying to present to its surface.
+    window.set_visible(true);
+    window.request_redraw();
+
     #[allow(deprecated)]
-    event_loop.run(move |event, elwt| match event {
+    event_loop.run(|event, elwt| match event {
         Event::WindowEvent { event, .. } => {
             if let WindowEvent::Resized(size) = &event {
-                vk_app.resize(size.width, size.height);
+                renderer.resize(size.width, size.height);
                 window.request_redraw();
             }
-            let consumed = gui.event_input(&window, &event).consumed;
+            let consumed = gui.event_input(&window, &event);
             camera_input.handle_window_event(&mut controller, &event, consumed);
             if consumed {
                 return;
@@ -134,7 +125,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 } => match keycode {
                     KeyCode::Escape => show_gui = !show_gui,
                     KeyCode::F1 => {
-                        eprintln!("{}", vk_app.device().get_memory_info());
+                        eprintln!("{}", renderer.memory_info());
                     }
                     KeyCode::F11 => {
                         fullscreen = !fullscreen;
@@ -144,61 +135,38 @@ fn main() -> Result<(), Box<dyn Error>> {
                 },
                 WindowEvent::Resized(_) => {}
                 WindowEvent::RedrawRequested => {
-                    if !vk_app.prepare_frame().unwrap() {
+                    let background = if solid_background {
+                        let [r, g, b] = clear_rgb;
+                        Background::Clear([r, g, b, 1.0])
+                    } else {
+                        Background::Skybox(match debug_mode {
+                            DebugMode::None => SkyboxView::Environment { lod: skybox_lod },
+                            DebugMode::ShowIrradiance => SkyboxView::Irradiance,
+                            DebugMode::ShowPrefilter => SkyboxView::Prefiltered { lod: skybox_lod },
+                        })
+                    };
+                    let frame = Frame {
+                        scene: cur_scene,
+                        camera: &camera,
+                        lights: &lights,
+                        environment,
+                        background,
+                        overlay: Some(&mut gui),
+                    };
+                    if let Err(err) = renderer.render(frame) {
+                        render_error = Some(err);
+                        elwt.exit();
                         return;
                     }
-                    vk_app.update();
 
-                    let objects = &mut model.scenes[cur_scene].meshes;
-                    draw_buffer.resize_with(objects.len(), || VkError::UnfinishedJob.into());
-                    let mut skybox_cmds = VkError::UnfinishedJob.into();
-                    let gui_cmds = thread_pool.scoped(|scope| {
-                        for (obj, draw_ret) in objects.iter_mut().zip(draw_buffer.iter_mut()) {
-                            if obj.enabled {
-                                scope.execute(|| {
-                                    *draw_ret = obj.render(&vk_app, &irr_map, &pref_map, &brdf_lut);
-                                });
-                            }
-                        }
-                        let cubemap = match debug_mode {
-                            DebugMode::ShowIrradiance => &irr_map,
-                            DebugMode::ShowPrefilter => &pref_map,
-                            _ => &skybox_tex,
-                        };
-                        scope.execute(|| skybox_cmds = skybox.render(&vk_app, cubemap));
-                        // The GUI owns an AppKit event monitor on macOS, so keep it on the event-loop thread.
-                        gui.draw(&vk_app)
-                    });
-
-                    let prepared_meshes = objects
-                        .iter()
-                        .zip(&draw_buffer)
-                        .filter_map(|(mesh, result)| (mesh.enabled && result.is_ok()).then_some(mesh));
-                    let blended_cmds = blend_renderer.render(&vk_app, prepared_meshes, &irr_map, &pref_map, &brdf_lut);
-                    let draw_cmds = draw_buffer
-                        .drain(..)
-                        .chain([skybox_cmds])
-                        .chain(blended_cmds.transpose())
-                        .chain([gui_cmds])
-                        .filter_map(|res| match res {
-                            Ok(payload) => Some(payload),
-                            Err(err) => {
-                                eprintln!("Skipping draw commands: {err}");
-                                None
-                            }
-                        });
-
-                    vk_app.submit_draw_commands(draw_cmds).unwrap();
-
-                    let cur_time = vk_app.get_frame_timestamp();
-                    let dt = cur_time - prev_time;
+                    let stats = renderer.stats();
+                    let dt = stats.timestamp - prev_time;
                     if dt >= Duration::from_millis(500) {
-                        let frame_count = vk_app.get_current_frame();
-                        fps = (frame_count - prev_frame_count) * 1000 / dt.as_millis() as u64;
-                        gpu_time = vk_app.get_gpu_time();
-                        cpu_time = vk_app.get_cpu_time();
-                        prev_time = cur_time;
-                        prev_frame_count = frame_count;
+                        fps = (stats.frame_count - prev_frame_count) * 1000 / dt.as_millis() as u64;
+                        gpu_time = stats.gpu_time;
+                        cpu_time = stats.cpu_time;
+                        prev_time = stats.timestamp;
+                        prev_frame_count = stats.frame_count;
                     }
                 }
                 _ => (),
@@ -207,17 +175,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         Event::DeviceEvent { event, .. } => controller.update_from_device_event(&event),
         Event::AboutToWait => {
             if should_exit {
-                // Wait for GPU to finish, resources will be dropped when the closure ends
-                unsafe { vk_app.device().device_wait_idle().unwrap() };
                 elwt.exit();
                 return;
             }
-            if vk_app.is_window_hidden() {
+            if renderer.is_window_hidden() {
                 return;
             }
 
-            let dt = (vk_app.get_frame_time().as_micros() as f64 / 1e6) as f32;
-            controller.update_camera(&mut vk_app.camera, dt);
+            let dt = renderer.stats().frame_time.as_secs_f32();
+            controller.update_camera(&mut camera, dt);
 
             gui.run(&window, |ui| {
                 egui::Panel::left("main")
@@ -230,51 +196,35 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ui.label(format!("gpu time: {:?}", gpu_time));
                         ui.add_space(10.0);
                         egui::ComboBox::from_label("MSAA")
-                            .selected_text(format!("{msaa_samples}x"))
+                            .selected_text(format!("{}x", settings.msaa_samples))
                             .show_ui(ui, |ui| {
-                                let supp = vk_app.device().dev_info.msaa_support.as_raw();
-                                for i in 0..=6 {
-                                    let val = 1 << i;
-                                    if val & supp != 0 {
-                                        ui.selectable_value(&mut msaa_samples, val, format!("{val}x"));
-                                    }
+                                for samples in renderer.supported_msaa_samples() {
+                                    ui.selectable_value(&mut settings.msaa_samples, samples, format!("{samples}x"));
                                 }
                             });
-                        ui.checkbox(&mut vsync, "VSync");
+                        ui.checkbox(&mut settings.vsync, "VSync");
                         ui.add_space(10.0);
                         egui::ComboBox::from_label("Scene")
-                            .selected_text(format!("Scene {cur_scene}"))
+                            .selected_text(format!("Scene {}", cur_scene.index()))
                             .show_ui(ui, |ui| {
-                                let mut s = cur_scene;
-                                for i in 0..model.scenes.len() {
+                                let mut s = cur_scene.index();
+                                for i in 0..renderer.scenes(model).unwrap().len() {
                                     ui.selectable_value(&mut s, i, format!("Scene {i}"));
                                 }
-                                if s != cur_scene {
-                                    cur_scene = s;
-                                    vk_app.lights.clone_from(&model.scenes[s].lights);
-                                    num_lights = vk_app.lights.len();
+                                if s != cur_scene.index() {
+                                    cur_scene = renderer.scene_id(model, s).unwrap();
+                                    lights.clone_from(&renderer.scene(cur_scene).unwrap().lights);
+                                    num_lights = lights.len();
                                 }
                             });
                         ui.label("Camera:");
                         ui.horizontal(|ui| {
                             ui.label("X");
-                            ui.add(
-                                egui::DragValue::new(&mut vk_app.camera.position.x)
-                                    .speed(0.1)
-                                    .range(-10000.0..=10000.0),
-                            );
+                            ui.add(egui::DragValue::new(&mut camera.position.x).speed(0.1).range(-10000.0..=10000.0));
                             ui.label("Y");
-                            ui.add(
-                                egui::DragValue::new(&mut vk_app.camera.position.y)
-                                    .speed(0.1)
-                                    .range(-10000.0..=10000.0),
-                            );
+                            ui.add(egui::DragValue::new(&mut camera.position.y).speed(0.1).range(-10000.0..=10000.0));
                             ui.label("Z");
-                            ui.add(
-                                egui::DragValue::new(&mut vk_app.camera.position.z)
-                                    .speed(0.1)
-                                    .range(-10000.0..=10000.0),
-                            );
+                            ui.add(egui::DragValue::new(&mut camera.position.z).speed(0.1).range(-10000.0..=10000.0));
                         });
                         ui.horizontal(|ui| {
                             ui.label("Roll");
@@ -284,18 +234,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ui.horizontal(|ui| {
                             ui.label("fov: ");
                             ui.add(egui::Slider::new(&mut fov, 1.0..=120.0));
-                            vk_app.camera.fov = fov.to_radians();
+                            camera.fov = fov.to_radians();
                         });
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.label("Lights:");
                             ui.add(egui::DragValue::new(&mut num_lights).range(0..=vkengine::MAX_LIGHTS - 1));
-                            if num_lights != vk_app.lights.len() {
-                                vk_app.lights.resize_with(num_lights, Default::default);
+                            if num_lights != lights.len() {
+                                lights.resize_with(num_lights, Default::default);
                             }
                         });
                         egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
-                            for (i, light) in vk_app.lights.iter_mut().enumerate() {
+                            for (i, light) in lights.iter_mut().enumerate() {
                                 let is_dir = light.is_directional();
                                 let is_point = light.is_point();
                                 let is_spot = light.is_spot();
@@ -345,50 +295,50 @@ fn main() -> Result<(), Box<dyn Error>> {
                             }
                         });
                         ui.add_space(10.0);
-                        ui.collapsing(format!("{} Meshes", model.scenes[cur_scene].meshes.len()), |ui| {
+                        let meshes = renderer.scene_meshes_mut(cur_scene).unwrap();
+                        ui.collapsing(format!("{} Meshes", meshes.len()), |ui| {
                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                                for node in &mut model.scenes[cur_scene].meshes {
-                                    ui.add(egui::Checkbox::new(&mut node.enabled, &node.name));
+                                for mesh in meshes {
+                                    ui.add(egui::Checkbox::new(mesh.visible, mesh.name));
                                 }
                             });
                         });
                         ui.add_space(10.0);
-                        ui.collapsing("Debug", |ui| {
-                            ui.radio_value(&mut debug_mode, DebugMode::None, "None");
-                            ui.radio_value(&mut debug_mode, DebugMode::ShowIrradiance, "Show irradiance map");
-                            ui.radio_value(&mut debug_mode, DebugMode::ShowPrefilter, "Show prefiltered map");
-                            ui.label("Skybox LOD:");
-                            ui.add(egui::Slider::new(&mut skybox.lod, 0.0..=10.0));
+                        ui.collapsing("Background", |ui| {
+                            if environment.is_some() {
+                                ui.checkbox(&mut solid_background, "Solid background");
+                            }
+                            if solid_background {
+                                ui.horizontal(|ui| {
+                                    ui.label("Background color");
+                                    ui.color_edit_button_rgb(&mut clear_rgb);
+                                });
+                            } else {
+                                ui.radio_value(&mut debug_mode, DebugMode::None, "Skybox");
+                                ui.radio_value(&mut debug_mode, DebugMode::ShowIrradiance, "Show irradiance map");
+                                ui.radio_value(&mut debug_mode, DebugMode::ShowPrefilter, "Show prefiltered map");
+                                ui.label("Skybox LOD:");
+                                ui.add(egui::Slider::new(&mut skybox_lod, 0.0..=10.0));
+                            }
                         });
                         if ui.button("Exit").clicked() {
                             should_exit = true;
                         }
                     });
             });
-            gui.event_output(&window);
-
-            if msaa_samples != vk_app.get_msaa_samples() {
-                match vk_app.set_msaa_samples(msaa_samples) {
-                    Ok(()) => {
-                        skybox.rebuild_pipeline(&vk_app).unwrap();
-                        gui.rebuild_pipeline(&vk_app).unwrap();
-                    }
-                    Err(VkError::SurfaceNotDrawable) => (),
-                    Err(err) => panic!("Failed to change MSAA samples: {err}"),
-                }
-            }
-
-            if vsync != vk_app.is_vsync_on() {
-                match vk_app.set_vsync(vsync) {
-                    Ok(()) | Err(VkError::SurfaceNotDrawable) => (),
-                    Err(err) => panic!("Failed to change VSync: {err}"),
-                }
+            if let Err(err) = renderer.set_settings(settings) {
+                render_error = Some(err);
+                elwt.exit();
+                return;
             }
 
             window.request_redraw();
         }
         _ => (),
     })?;
+    if let Some(err) = render_error {
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -513,6 +463,22 @@ mod tests {
         assert_eq!(args.model, None);
         assert_eq!(args.skybox, None);
         assert_eq!(args.skybox_size, None);
+        assert!(!args.no_environment);
+        assert!(!args.solid_background);
+    }
+
+    #[test]
+    fn solid_background_can_use_hdr_lighting_or_run_without_it() {
+        let lit = Arguments::try_parse_from(["vktest", "--solid-background", "--skybox", "studio.exr"]).unwrap();
+        assert!(lit.solid_background);
+        assert!(!lit.no_environment);
+
+        let unlit_environment = Arguments::try_parse_from(["vktest", "--no-environment"]).unwrap();
+        assert!(unlit_environment.no_environment);
+        let conflict = Arguments::try_parse_from(["vktest", "--no-environment", "--skybox", "studio.exr"])
+            .err()
+            .unwrap();
+        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]

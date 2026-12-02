@@ -249,12 +249,11 @@ impl Swapchain {
         matches!(self.depth_format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)
     }
 
-    pub(crate) fn color_attachment(&self, image_idx: usize) -> vk::RenderingAttachmentInfo<'_> {
-        if let Some(msaa_imgview) = self.msaa_imgview.as_deref() {
+    pub(crate) fn color_attachment(&self, image_idx: usize, clear_color: Option<[f32; 4]>) -> vk::RenderingAttachmentInfo<'_> {
+        let attachment = if let Some(msaa_imgview) = self.msaa_imgview.as_deref() {
             vk::RenderingAttachmentInfo::default()
                 .image_view(*msaa_imgview)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .resolve_mode(vk::ResolveModeFlags::AVERAGE)
                 .resolve_image_view(*self.image_views[image_idx])
@@ -263,8 +262,13 @@ impl Swapchain {
             vk::RenderingAttachmentInfo::default()
                 .image_view(*self.image_views[image_idx])
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .store_op(vk::AttachmentStoreOp::STORE)
+        };
+        match clear_color {
+            Some(float32) => attachment.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue {
+                color: vk::ClearColorValue { float32 },
+            }),
+            None => attachment.load_op(vk::AttachmentLoadOp::DONT_CARE),
         }
     }
 

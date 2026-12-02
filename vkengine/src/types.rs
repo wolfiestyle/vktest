@@ -44,6 +44,13 @@ pub enum VkError {
     #[cfg(feature = "gltf")]
     #[error("glTF import failed: {0}")]
     GltfImport(#[from] gltf_import::ImportError),
+    #[cfg(feature = "gltf")]
+    #[error("Failed to load environment {path}: {source}")]
+    EnvironmentImage {
+        path: std::path::PathBuf,
+        #[source]
+        source: image::ImageError,
+    },
 
     #[cfg(feature = "gltf")]
     #[error("glTF image {image}: {reason}")]

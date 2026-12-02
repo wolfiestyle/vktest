@@ -30,5 +30,8 @@ pub use vertex::{IndexInput, VertexInput};
 #[cfg(feature = "gltf")]
 pub mod gltf;
 
+#[cfg(feature = "gltf")]
+pub mod scene;
+
 #[cfg(feature = "egui")]
 pub mod gui;
