@@ -411,7 +411,15 @@ impl<V: VertexInput> MeshRenderer<V> {
 
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
-        self.record_draws(engine, cmd_buffer, submeshes, irrmap, prefmap, brdf_lut);
+        if !submeshes.is_empty() {
+            let name = if submeshes.iter().any(|draw| draw.alpha_mode == MeshAlphaMode::Blend) {
+                c"Mesh geometry"
+            } else {
+                c"Opaque and masked geometry"
+            };
+            let _label = self.device.command_label(cmd_buffer, name, [0.2, 0.6, 0.4, 1.0]);
+            self.record_draws(engine, cmd_buffer, submeshes, irrmap, prefmap, brdf_lut);
+        }
         Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?))
     }
 
@@ -439,9 +447,6 @@ impl<V: VertexInput> MeshRenderer<V> {
         };
 
         unsafe {
-            // object
-            self.device
-                .debug(|d| d.cmd_begin_label(cmd_buffer, "3D object", [0.2, 0.6, 0.4, 1.0]));
             let rect = engine.scene_rect();
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
@@ -531,8 +536,6 @@ impl<V: VertexInput> MeshRenderer<V> {
                     0,
                 );
             }
-
-            self.device.debug(|d| d.cmd_end_label(cmd_buffer));
         }
     }
 
@@ -924,9 +927,7 @@ impl SkyboxRenderer {
             params: Vec4::new(self.lod, 0.0, far_depth, 0.0),
         };
         unsafe {
-            // background
-            self.device
-                .debug(|d| d.cmd_begin_label(cmd_buffer, "Background", [0.2, 0.4, 0.6, 1.0]));
+            let _label = self.device.command_label(cmd_buffer, c"Skybox", [0.2, 0.4, 0.6, 1.0]);
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
@@ -949,7 +950,6 @@ impl SkyboxRenderer {
                 bytemuck::bytes_of(&params),
             );
             self.device.cmd_draw(cmd_buffer, 3, 1, 0, 0);
-            self.device.debug(|d| d.cmd_end_label(cmd_buffer));
         }
 
         Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?))

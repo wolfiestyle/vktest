@@ -249,9 +249,9 @@ impl UiRenderer {
     fn build_draw_commands(&mut self, cmd_buffer: vk::CommandBuffer, engine: &VulkanEngine) -> VulkanResult<()> {
         let device = &*self.device;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
+        let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
         let buffer = self.buffers[self.local_frame].handle;
         unsafe {
-            device.debug(|d| d.cmd_begin_label(cmd_buffer, "UI", [0.6, 0.2, 0.4, 1.0]));
             device.cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
             device.cmd_bind_vertex_buffers(cmd_buffer, 0, &[buffer], &[0]);
             device.cmd_bind_index_buffer(cmd_buffer, buffer, self.total_vert_size, vk::IndexType::UINT32);
@@ -308,7 +308,7 @@ impl UiRenderer {
                 }
             }
         }
-        device.debug(|d| d.cmd_end_label(cmd_buffer));
+        drop(label);
         engine.end_secondary_draw_commands(cmd_buffer)?;
         Ok(())
     }

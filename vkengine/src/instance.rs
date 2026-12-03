@@ -6,10 +6,12 @@ use ash::{ext, khr};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::collections::BTreeSet;
 use std::convert::identity;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString};
+#[cfg(debug_assertions)]
 use std::mem::ManuallyDrop;
 
 const VALIDATION_ENABLED: bool = cfg!(debug_assertions);
+const DEBUG_UTILS_REQUESTED: bool = cfg!(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"));
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 const DEVICE_EXTENSIONS: [(&CStr, bool); 3] = [
     (khr::swapchain::NAME, true),
@@ -22,6 +24,8 @@ pub(crate) struct VulkanInstance {
     entry: ash::Entry,
     instance: ash::Instance,
     pub surface_utils: khr::surface::Instance,
+    #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
+    pub(crate) debug_utils_enabled: bool,
     #[cfg(debug_assertions)]
     debug_utils: ManuallyDrop<DebugUtilsInstance>,
 }
@@ -34,10 +38,12 @@ impl VulkanInstance {
         }
         let app_name = CString::new(app_name).unwrap();
         let engine_name = CString::new(env!("CARGO_PKG_NAME")).unwrap();
-        let instance = Self::create_instance(&entry, window, &app_name, &engine_name)?;
+        let (instance, _debug_utils_enabled) = Self::create_instance(&entry, window, &app_name, &engine_name)?;
         let surface_utils = khr::surface::Instance::new(&entry, &instance);
 
         Ok(Self {
+            #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
+            debug_utils_enabled: _debug_utils_enabled,
             #[cfg(debug_assertions)]
             debug_utils: ManuallyDrop::new(DebugUtilsInstance::new(&entry, &instance)),
             entry,
@@ -61,25 +67,9 @@ impl VulkanInstance {
             .ok_or(VkError::EngineError("Validation layers requested but not available"))
     }
 
-    fn check_portability_support(entry: &ash::Entry) -> VulkanResult<Option<*const c_char>> {
-        let ext_list = unsafe {
-            entry
-                .enumerate_instance_extension_properties(None)
-                .describe_err("Failed to enumerate instance extension properties")?
-        };
-        //eprintln!("Supported instance extensions: {ext_list:#?}");
-        let ext_name = khr::portability_enumeration::NAME;
-        let supported = ext_list
-            .iter()
-            .map(|ext| ext.extension_name_as_c_str().unwrap_or_default())
-            .any(|name| name == ext_name)
-            .then_some(ext_name.as_ptr());
-        Ok(supported)
-    }
-
     fn create_instance<W: HasDisplayHandle>(
         entry: &ash::Entry, window: &W, app_name: &CStr, engine_name: &CStr,
-    ) -> VulkanResult<ash::Instance> {
+    ) -> VulkanResult<(ash::Instance, bool)> {
         let version = unsafe { entry.try_enumerate_instance_version()?.unwrap_or(vk::API_VERSION_1_0) };
         if version < VULKAN_VERSION {
             eprintln!(
@@ -93,13 +83,24 @@ impl VulkanInstance {
         let mut extension_names = window_surface::enumerate_required_extensions(window.display_handle()?.as_raw())
             .describe_err("Unsupported display platform")?
             .to_vec();
-        let portability = Self::check_portability_support(entry)?;
-        extension_names.extend(portability);
-        let flags = portability
-            .map(|_| vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR)
-            .unwrap_or_default();
-        if VALIDATION_ENABLED {
+        let supported_extensions = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .describe_err("Failed to enumerate instance extension properties")?;
+        let supports_extension = |name: &CStr| {
+            supported_extensions
+                .iter()
+                .any(|extension| extension.extension_name_as_c_str() == Ok(name))
+        };
+        let mut flags = vk::InstanceCreateFlags::empty();
+        if supports_extension(khr::portability_enumeration::NAME) {
+            extension_names.push(khr::portability_enumeration::NAME.as_ptr());
+            flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+        }
+        // Validation can provide the extension itself when enabled.
+        let debug_utils_enabled = VALIDATION_ENABLED || (DEBUG_UTILS_REQUESTED && supports_extension(ext::debug_utils::NAME));
+        if debug_utils_enabled {
             extension_names.push(ext::debug_utils::NAME.as_ptr());
+        } else if DEBUG_UTILS_REQUESTED {
+            eprintln!("VK_EXT_debug_utils is unavailable. Vulkan debug labels are disabled.");
         }
         for &name in &extension_names {
             eprintln!("Using instance extension: {:?}", unsafe { CStr::from_ptr(name) });
@@ -124,7 +125,8 @@ impl VulkanInstance {
             eprintln!("Using instance layer {VALIDATION_LAYER:?}");
         }
 
-        unsafe { entry.create_instance(&instance_ci, None).describe_err("Failed to create instance") }
+        let instance = unsafe { entry.create_instance(&instance_ci, None) }.describe_err("Failed to create instance")?;
+        Ok((instance, debug_utils_enabled))
     }
 
     pub fn create_surface<W>(&self, window: &W) -> VulkanResult<vk::SurfaceKHR>

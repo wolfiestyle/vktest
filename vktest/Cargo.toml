@@ -4,6 +4,9 @@ version = "0.1.0"
 authors = ["SnowDerg <slayerbeast@gmail.com>"]
 edition = "2024"
 
+[features]
+gpu-markers = ["vkengine/gpu-markers"]
+
 [dependencies]
 vkengine = { path = "../vkengine", features = ["winit", "egui", "gltf"] }
 winit = { workspace = true, features = ["rwh_06"] }

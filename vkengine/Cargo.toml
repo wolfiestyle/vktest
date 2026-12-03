@@ -8,6 +8,7 @@ rust-version = "1.95"
 [features]
 egui = ["dep:egui", "dep:egui-winit", "winit"]
 gltf = ["dep:gltf-import", "dep:basisu", "dep:ktx2", "dep:yastl", "image"]
+gpu-markers = []
 image = ["dep:image"]
 
 [dependencies]

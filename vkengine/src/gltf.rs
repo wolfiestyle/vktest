@@ -179,11 +179,16 @@ impl GltfBlendRenderer {
 
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
-        for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
-            run[0]
-                .1
-                .renderer
-                .record_draws(engine, cmd_buffer, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut);
+        {
+            let _label = self
+                .device
+                .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
+            for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
+                run[0]
+                    .1
+                    .renderer
+                    .record_draws(engine, cmd_buffer, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut);
+            }
         }
         Ok(Some(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?)))
     }

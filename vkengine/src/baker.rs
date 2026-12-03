@@ -30,6 +30,7 @@ const PREFILTERED_MIP_LEVELS: u32 = PREFILTERED_SIZE.ilog2() + 1;
 const BRDFLUT_SIZE: u32 = 256;
 const BRDFLUT_WG: u32 = BRDFLUT_SIZE / 16;
 const EQ2CUBE_WG_SIZE: u32 = 16;
+const BAKE_LABEL_COLOR: [f32; 4] = [0.55, 0.35, 0.75, 1.0];
 
 impl Baker {
     pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
@@ -185,6 +186,7 @@ impl Baker {
         let mut irrmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*irrmap.image, "Irradiance map"));
         let cmd_buffer = self.device.begin_one_time_commands()?;
+        let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
         irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
         unsafe {
             self.device
@@ -208,6 +210,7 @@ impl Baker {
             self.device.cmd_dispatch(cmd_buffer, IRRMAP_WG, IRRMAP_WG, 6);
         }
         irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        drop(label);
         self.device.end_one_time_commands(cmd_buffer)?;
         Ok(irrmap)
     }
@@ -225,6 +228,7 @@ impl Baker {
         let mut prefmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*prefmap.image, "Prefiltered map"));
         let cmd_buffer = self.device.begin_one_time_commands()?;
+        let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
         prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
         let mip_infos = (0..PREFILTERED_MIP_LEVELS)
             .map(|level| {
@@ -282,6 +286,7 @@ impl Baker {
             }
         }
         prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        drop(label);
         self.device.end_one_time_commands(cmd_buffer)?;
         for info in mip_infos {
             unsafe { self.device.destroy_image_view(info.image_view, None) };
@@ -300,6 +305,7 @@ impl Baker {
         let mut brdf_lut = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::empty(), vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*brdf_lut.image, "BRDF lut"));
         let cmd_buffer = self.device.begin_one_time_commands()?;
+        let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
         brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
         unsafe {
             self.device
@@ -317,6 +323,7 @@ impl Baker {
             self.device.cmd_dispatch(cmd_buffer, BRDFLUT_WG, BRDFLUT_WG, 1);
         }
         brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        drop(label);
         self.device.end_one_time_commands(cmd_buffer)?;
         Ok(brdf_lut)
     }
@@ -341,6 +348,9 @@ impl Baker {
         let mut cubemap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*cubemap.image, "Cubemap image"));
         let cmd_buffer = self.device.begin_one_time_commands()?;
+        let label = self
+            .device
+            .command_label(cmd_buffer, c"Convert HDR panorama to cubemap", BAKE_LABEL_COLOR);
         cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
         unsafe {
             self.device
@@ -373,6 +383,7 @@ impl Baker {
         } else {
             cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
+        drop(label);
         self.device.end_one_time_commands(cmd_buffer)?;
         Ok(cubemap)
     }

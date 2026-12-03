@@ -1,5 +1,5 @@
 use crate::create::{CreateFromInfo, CreationGuard, guard_device_handle};
-use crate::debug::DebugUtils;
+use crate::debug::{CommandLabel, DebugUtils};
 use crate::format::{FormatInfo, image_aspect_flags, is_ycbcr_format};
 use crate::instance::{DeviceInfo, DeviceSelection, VulkanInstance};
 use crate::types::*;
@@ -9,10 +9,13 @@ use glam::UVec2;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::mem::{size_of, size_of_val};
 use std::slice;
 use std::sync::{Arc, Mutex};
+
+const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
 
 pub struct VulkanDevice {
     pub(crate) instance: VulkanInstance,
@@ -26,8 +29,8 @@ pub struct VulkanDevice {
     pub swapchain_fn: khr::swapchain::Device,
     pub pushdesc_fn: khr::push_descriptor::Device,
     allocator: ManuallyDrop<Mutex<Allocator>>,
-    #[cfg(debug_assertions)]
-    debug_utils: DebugUtils,
+    #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
+    debug_utils: Option<DebugUtils>,
 }
 
 impl VulkanDevice {
@@ -72,8 +75,8 @@ impl VulkanDevice {
         let device = device.take();
         let surface = surface.take();
         let this = Self {
-            #[cfg(debug_assertions)]
-            debug_utils: DebugUtils::new(&instance, &device),
+            #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
+            debug_utils: instance.debug_utils_enabled.then(|| DebugUtils::new(&instance, &device)),
             instance,
             surface: Mutex::new(surface),
             dev_info,
@@ -224,6 +227,7 @@ impl VulkanDevice {
             return VkError::InvalidArgument("Buffer write out of bounds").into();
         }
         let cmd_buffer = self.begin_one_time_commands()?;
+        let label = self.command_label(cmd_buffer, c"Copy buffer", TRANSFER_LABEL_COLOR);
         let copy_region = vk::BufferCopy {
             src_offset: 0,
             dst_offset,
@@ -252,6 +256,7 @@ impl VulkanDevice {
                 );
             }
         }
+        drop(label);
         self.end_one_time_commands(cmd_buffer)
     }
 
@@ -439,6 +444,7 @@ impl VulkanDevice {
     }
 
     pub(crate) unsafe fn generate_mipmaps(&self, cmd_buffer: vk::CommandBuffer, image: vk::Image, params: ImageParams) {
+        let _label = (params.mip_levels > 1).then(|| self.command_label(cmd_buffer, c"Generate mipmaps", TRANSFER_LABEL_COLOR));
         unsafe {
             let aspect_mask = params.aspect_flags();
             let mut barrier = vk::ImageMemoryBarrier::default()
@@ -574,6 +580,7 @@ impl VulkanDevice {
         }
 
         let cmd = self.begin_one_time_commands()?;
+        let label = self.command_label(cmd, c"Upload texture mip levels", TRANSFER_LABEL_COLOR);
         self.transition_image_layout(
             cmd,
             *image,
@@ -603,6 +610,7 @@ impl VulkanDevice {
                 slice::from_ref(&barrier),
             );
         }
+        drop(label);
         self.end_one_time_commands(cmd)?;
         Ok(image)
     }
@@ -666,6 +674,7 @@ impl VulkanDevice {
         data.write_to_buffer(&mut src_buffer.map()?);
         // setup all layers and mip levels for transfer
         let cmd_buffer = self.begin_one_time_commands()?;
+        let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
         self.transition_image_layout(
             cmd_buffer,
             *tex_image,
@@ -694,6 +703,7 @@ impl VulkanDevice {
             // generate mipmaps and set image to the final layout
             self.generate_mipmaps(cmd_buffer, *tex_image, params);
         }
+        drop(label);
         self.end_one_time_commands(cmd_buffer)?;
 
         self.debug(|d| {
@@ -725,6 +735,7 @@ impl VulkanDevice {
         data.write_to_buffer(&mut src_buffer.map()?);
 
         let cmd_buffer = self.begin_one_time_commands()?;
+        let label = self.command_label(cmd_buffer, c"Update texture", TRANSFER_LABEL_COLOR);
         // transition everything because we're gonna recreate mipmaps after
         self.transition_image_layout(
             cmd_buffer,
@@ -762,6 +773,7 @@ impl VulkanDevice {
             // re-generate mips and put image back in shader read layout
             self.generate_mipmaps(cmd_buffer, image.handle, image.props);
         }
+        drop(label);
         self.end_one_time_commands(cmd_buffer)?;
 
         Ok(())
@@ -804,15 +816,26 @@ impl VulkanDevice {
         self.find_supported_format(formats, vk::ImageTiling::OPTIMAL, vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
     }
 
-    #[cfg(debug_assertions)]
     #[inline]
     pub fn debug<F: FnOnce(&DebugUtils)>(&self, debug_f: F) {
-        debug_f(&self.debug_utils)
+        if let Some(debug) = self.debug_utils() {
+            debug_f(debug);
+        }
     }
 
-    #[cfg(not(debug_assertions))]
     #[inline]
-    pub fn debug<F: FnOnce(&DebugUtils)>(&self, _debug_f: F) {}
+    fn debug_utils(&self) -> Option<&DebugUtils> {
+        #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
+        return self.debug_utils.as_ref();
+        #[cfg(not(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers")))]
+        return None;
+    }
+
+    /// Ends the label on drop. The guard must drop before the command buffer stops recording.
+    #[inline]
+    pub(crate) fn command_label(&self, cmd_buffer: vk::CommandBuffer, name: &CStr, color: [f32; 4]) -> CommandLabel<'_> {
+        CommandLabel::new(self.debug_utils(), cmd_buffer, name, color)
+    }
 
     pub fn get_memory_info(&self) -> String {
         format!("{:#?}", self.allocator.lock().unwrap())
@@ -975,6 +998,9 @@ impl MemoryObject<vk::Buffer, BufferParams> {
         let new_buffer = self.device.allocate_buffer(new_size, self.props)?;
         if preserve_contents {
             let cmd_buffer = self.device.begin_one_time_commands()?;
+            let label = self
+                .device
+                .command_label(cmd_buffer, c"Copy existing buffer contents", TRANSFER_LABEL_COLOR);
             let copy_region = vk::BufferCopy {
                 src_offset: 0,
                 dst_offset: 0,
@@ -984,6 +1010,7 @@ impl MemoryObject<vk::Buffer, BufferParams> {
                 self.device
                     .cmd_copy_buffer(cmd_buffer, self.handle, *new_buffer, slice::from_ref(&copy_region));
             }
+            drop(label);
             self.device.end_one_time_commands(cmd_buffer)?;
         }
         *self = new_buffer;

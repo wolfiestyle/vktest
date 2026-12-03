@@ -389,6 +389,9 @@ impl VulkanEngine {
             self.device
                 .begin_command_buffer(cmd_buffer, &begin_info)
                 .describe_err("Failed to begin recording command buffer")?;
+        }
+        let frame_label = self.device.command_label(cmd_buffer, c"Frame", [0.20, 0.35, 0.60, 1.0]);
+        unsafe {
             self.device.cmd_reset_query_pool(cmd_buffer, *frame.time_query, 0, 2);
         }
 
@@ -429,11 +432,14 @@ impl VulkanEngine {
         unsafe {
             self.device
                 .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *frame.time_query, 0);
-            self.device.cmd_begin_rendering(cmd_buffer, &render_info);
-            for cmdbuf in draw_cmds {
-                self.device.cmd_execute_commands(cmd_buffer, slice::from_ref(&cmdbuf.cmd_buffer));
+            {
+                let _rendering = self.device.command_label(cmd_buffer, c"Scene rendering", [0.25, 0.50, 0.65, 1.0]);
+                self.device.cmd_begin_rendering(cmd_buffer, &render_info);
+                for cmdbuf in draw_cmds {
+                    self.device.cmd_execute_commands(cmd_buffer, slice::from_ref(&cmdbuf.cmd_buffer));
+                }
+                self.device.cmd_end_rendering(cmd_buffer);
             }
-            self.device.cmd_end_rendering(cmd_buffer);
             self.device
                 .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *frame.time_query, 1);
             self.device.transition_image_layout(
@@ -443,6 +449,7 @@ impl VulkanEngine {
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::ImageLayout::PRESENT_SRC_KHR,
             );
+            drop(frame_label);
             self.device
                 .end_command_buffer(cmd_buffer)
                 .describe_err("Failed to end recording command buffer")?;

@@ -1,6 +1,15 @@
 use ash::ext;
 use ash::vk::{self, Handle};
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_void};
+
+fn sanitize_nul(name: &str) -> Cow<'_, str> {
+    if name.contains('\0') {
+        Cow::Owned(name.replace('\0', " "))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
 
 pub struct DebugUtils {
     debug_dfn: ext::debug_utils::Device,
@@ -13,7 +22,8 @@ impl DebugUtils {
     }
 
     pub fn set_object_name<O: Handle + Copy>(&self, object: O, name: &str) {
-        let name = CString::new(name).unwrap();
+        // Asset names can contain NULs, which would otherwise break a profiling build on import.
+        let name = CString::new(sanitize_nul(name).as_bytes()).unwrap();
         let name_info = vk::DebugUtilsObjectNameInfoEXT::default().object_handle(object).object_name(&name);
         unsafe {
             self.debug_dfn
@@ -36,7 +46,11 @@ impl DebugUtils {
 
     pub fn cmd_begin_label(&self, cmd_buffer: vk::CommandBuffer, name: &str, color: [f32; 4]) {
         let name = CString::new(name).unwrap();
-        let label_info = vk::DebugUtilsLabelEXT::default().label_name(&name).color(color);
+        self.begin_label(cmd_buffer, &name, color);
+    }
+
+    fn begin_label(&self, cmd_buffer: vk::CommandBuffer, name: &CStr, color: [f32; 4]) {
+        let label_info = vk::DebugUtilsLabelEXT::default().label_name(name).color(color);
         unsafe {
             self.debug_dfn.cmd_begin_debug_utils_label(cmd_buffer, &label_info);
         }
@@ -77,12 +91,38 @@ impl DebugUtils {
     }
 }
 
+#[must_use = "the command label ends when the guard is dropped"]
+pub(crate) struct CommandLabel<'a> {
+    debug: Option<&'a DebugUtils>,
+    cmd_buffer: vk::CommandBuffer,
+}
+
+impl<'a> CommandLabel<'a> {
+    #[inline]
+    pub(crate) fn new(debug: Option<&'a DebugUtils>, cmd_buffer: vk::CommandBuffer, name: &CStr, color: [f32; 4]) -> Self {
+        if let Some(debug) = debug {
+            debug.begin_label(cmd_buffer, name, color);
+        }
+        Self { debug, cmd_buffer }
+    }
+}
+
+impl Drop for CommandLabel<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(debug) = self.debug {
+            debug.cmd_end_label(self.cmd_buffer);
+        }
+    }
+}
+
 pub struct DebugUtilsInstance {
     debug_ifn: ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
 }
 
 impl DebugUtilsInstance {
+    #[cfg(debug_assertions)]
     pub fn new(entry: &ash::Entry, instance: &ash::Instance) -> Self {
         let debug_ifn = ext::debug_utils::Instance::new(entry, instance);
         let dbg_messenger_ci = Self::create_debug_messenger_ci();
@@ -126,4 +166,16 @@ extern "system" fn vulkan_debug_utils_callback(
     let message = unsafe { CStr::from_ptr((*cb_data).p_message) }.to_string_lossy();
     eprintln!("{msg_severity:?} [{msg_type:?}]: {message}");
     vk::FALSE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_nuls_and_borrows_unchanged_names() {
+        let name = "Glass tint";
+        assert!(matches!(sanitize_nul(name), Cow::Borrowed(value) if std::ptr::eq(value, name)));
+        assert_eq!(sanitize_nul("\0Glass\0\0Teñido\0"), " Glass  Teñido ");
+    }
 }
