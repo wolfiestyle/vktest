@@ -93,7 +93,7 @@ fn expands_mixed_primitive_modes_and_preserves_offsets() {
         (PrimitiveMode::Lines, &[0, 1, 1, 2, 2, 0]),
         (PrimitiveMode::Lines, &[0, 1, 1, 2]),
         (PrimitiveMode::Triangles, &[0, 1, 2, 1, 0, 2]),
-        (PrimitiveMode::Triangles, &[1, 2, 0]),
+        (PrimitiveMode::Triangles, &[0, 1, 2]),
     ];
     assert_eq!(mesh.primitives.len(), expected.len());
     let mut index_offset = 0;
@@ -138,13 +138,13 @@ fn widens_u8_and_keeps_authored_u16_and_u32_indices() {
     ] {
         let model = triangle_model_with_accessors(
             &[(bytes, 3, component_type)],
-            r#"{"attributes": {"POSITION": 0, "TEXCOORD_0": 2}, "indices": 3}"#,
+            r#"{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3}"#,
             [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
         );
         let data = GltfData::from_memory(model.as_bytes()).unwrap();
         assert_eq!(data.meshes[0].indices, expected);
         assert_eq!(data.meshes[0].vertices.len(), 3);
-        assert!(data.meshes[0].vertices.iter().all(|v| v.normal == [0, 0, -i16::MAX, 0]));
+        assert!(data.meshes[0].vertices.iter().all(|v| v.normal == [0, 0, i16::MAX, 0]));
         assert!(data.meshes[0].vertices.iter().all(|v| v.tangent[0] == i16::MAX));
     }
 }
@@ -252,16 +252,134 @@ fn keeps_indices_local_to_each_primitive_in_a_shared_mesh() {
     };
 
     assert_eq!(first.vertex_range(), 0..3);
-    assert_eq!(second.vertex_range(), 3..6);
+    assert_eq!(second.vertex_range(), 3..9);
     assert_eq!(first.index_range(), 0..3);
     assert_eq!(second.index_range(), 3..9);
-    assert_eq!(mesh.vertices.len(), 6);
+    assert_eq!(mesh.vertices.len(), 9);
     assert_eq!(mesh.indices.len(), 9);
     let Indices::U16(packed) = &mesh.indices else {
         panic!("small generated and u8 indices should share a u16 buffer");
     };
     assert_eq!(packed[first.index_range()], [0, 1, 2]);
-    assert_eq!(packed[second.index_range()], indices.map(u16::from));
+    assert_eq!(packed[second.index_range()], [0, 1, 2, 3, 4, 5]);
+    for (vertex, source) in mesh.vertices[second.vertex_range()].iter().zip(indices) {
+        assert_eq!(vertex.position, mesh.vertices[usize::from(source)].position);
+    }
+}
+
+#[test]
+fn splits_corners_for_flat_normals_and_regenerates_tangents() {
+    let positions: [[f32; 3]; 4] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let authored_tangents = [[-1.0_f32, 0., 0., -1.]; 4];
+    let uv0 = [[0., 0.], [1., 0.], [0., 1.], [0., 1.]];
+    let uv1 = uv0.map(|[u, v]| [u + 2., v + 3.]);
+    let uv2 = uv0.map(|[u, v]| [u + 4., v + 5.]);
+    let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let mut bytes: Vec<_> = positions
+        .into_iter()
+        .flatten()
+        .chain(authored_tangents.into_iter().flatten())
+        .chain([uv0, uv1, uv2].into_iter().flatten().flatten())
+        .flat_map(f32::to_le_bytes)
+        .chain(colors.into_iter().flatten())
+        .collect();
+    let index_offset = bytes.len();
+    let up = [0, i16::MAX, 0, 0];
+    let forward = [0, 0, i16::MAX, 0];
+    for (mode, indices, corners, face_normals) in [
+        (4, &[0, 1, 2, 0, 3, 1][..], [0, 1, 2, 0, 3, 1], [forward, up]),
+        (5, &[2, 0, 1, 3][..], [2, 0, 1, 0, 3, 1], [forward, up]),
+        (6, &[0, 3, 1, 2][..], [3, 1, 0, 1, 2, 0], [up, forward]),
+    ] {
+        bytes.truncate(index_offset);
+        bytes.extend_from_slice(indices);
+        let encoded = STANDARD.encode(&bytes);
+        let length = bytes.len();
+        let count = indices.len();
+        let model = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"uri": "data:application/octet-stream;base64,{encoded}", "byteLength": {length}}}],
+                "bufferViews": [
+                    {{"buffer":0,"byteLength":48}},
+                    {{"buffer":0,"byteOffset":48,"byteLength":64}},
+                    {{"buffer":0,"byteOffset":112,"byteLength":32}},
+                    {{"buffer":0,"byteOffset":144,"byteLength":32}},
+                    {{"buffer":0,"byteOffset":176,"byteLength":32}},
+                    {{"buffer":0,"byteOffset":208,"byteLength":16}},
+                    {{"buffer":0,"byteOffset":{index_offset},"byteLength":{count}}}
+                ],
+                "accessors": [
+                    {{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}},
+                    {{"bufferView":1,"componentType":5126,"count":4,"type":"VEC4"}},
+                    {{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},
+                    {{"bufferView":3,"componentType":5126,"count":4,"type":"VEC2"}},
+                    {{"bufferView":4,"componentType":5126,"count":4,"type":"VEC2"}},
+                    {{"bufferView":5,"componentType":5121,"count":4,"type":"VEC4","normalized":true}},
+                    {{"bufferView":6,"componentType":5121,"count":{count},"type":"SCALAR"}}
+                ],
+                "images": [{{"uri":"data:image/png;base64,"}}],
+                "textures": [{{"source":0}}],
+                "materials": [{{
+                    "pbrMetallicRoughness": {{
+                        "baseColorTexture": {{"index":0}},
+                        "metallicRoughnessTexture": {{"index":0,"texCoord":1}}
+                    }},
+                    "normalTexture": {{"index":0,"texCoord":2}}
+                }}],
+                "meshes": [{{"primitives":[{{
+                    "attributes": {{"POSITION":0,"TANGENT":1,"TEXCOORD_0":2,"TEXCOORD_1":3,"TEXCOORD_2":4,"COLOR_0":5}},
+                    "indices":6,"mode":{mode},"material":0
+                }}]}}]
+            }}"#
+        );
+        let data = GltfData::from_memory(model.as_bytes()).unwrap();
+        let mesh = &data.meshes[0];
+        let primitive = &mesh.primitives[0];
+        assert_eq!(primitive.vertex_range(), 0..6);
+        assert!(!primitive.attributes.tangent);
+        assert_eq!(primitive.uv_sets.normal, 2);
+        assert_eq!(primitive.extra_uv_count, 1);
+        assert_eq!(mesh.indices, Indices::U16((0..6).collect()));
+        assert_eq!(mesh.extra_uvs, corners.map(|source| uv2[source]));
+        for (corner, (&source, vertex)) in corners.iter().zip(&mesh.vertices).enumerate() {
+            assert_eq!(vertex.position, positions[source]);
+            assert_eq!(vertex.texcoord0, uv0[source]);
+            assert_eq!(vertex.texcoord1, uv1[source]);
+            assert_eq!(vertex.color, colors[source]);
+            assert_eq!(vertex.normal, face_normals[corner / 3]);
+            assert_eq!(&vertex.tangent[..3], &[i16::MAX, 0, 0]);
+            assert_eq!(vertex.tangent[3].abs(), i16::MAX);
+        }
+
+        // UV0 still feeds tangent generation when material textures only use UV1 and UV2.
+        let displaced_uv0 = model
+            .replace(
+                r#""baseColorTexture": {"index":0}"#,
+                r#""baseColorTexture": {"index":0,"texCoord":2}"#,
+            )
+            .replace(
+                r#""normalTexture": {"index":0,"texCoord":2}"#,
+                r#""occlusionTexture": {"index":0,"texCoord":2}"#,
+            );
+        let other = GltfData::from_memory(displaced_uv0.as_bytes()).unwrap();
+        for (vertex, original) in other.meshes[0].vertices.iter().zip(&mesh.vertices) {
+            assert_eq!(vertex.tangent, original.tangent);
+        }
+    }
+}
+
+#[test]
+fn widens_indices_when_flat_corners_exceed_the_u16_range() {
+    let indices = [0, 1, 2].repeat(usize::from(u16::MAX) / 3 + 1);
+    let model = triangle_model(&indices, indices.len(), r#"{"attributes":{"POSITION":0},"indices":3}"#);
+    let data = GltfData::from_memory(model.as_bytes()).unwrap();
+    let mesh = &data.meshes[0];
+    assert_eq!(mesh.vertices.len(), indices.len());
+    let Indices::U32(indices) = &mesh.indices else {
+        panic!("generated corner indices should require a u32 buffer");
+    };
+    assert_eq!(indices.last(), Some(&((mesh.vertices.len() - 1) as u32)));
 }
 
 #[test]

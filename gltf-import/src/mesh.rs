@@ -339,6 +339,8 @@ impl PrimData {
                 _ => (),
             }
         }
+        // glTF tangents depend on the authored normals.
+        attribs.tangent &= attribs.normal;
         let mode = prim.mode();
         let material = prim.material().index().map(MaterialId);
         let material_data = material.map(|id| &materials[id.0]).unwrap_or(&Material::DEFAULT);
@@ -420,14 +422,14 @@ impl PrimData {
         if positions.len() != vert_count {
             return Err(invalid(format!("decoded {} positions, expected {vert_count}", positions.len())));
         }
-        let normals = if let Some(iter) = reader.read_normals() {
-            iter.collect()
-        } else if mode == PrimitiveMode::Triangles {
-            eprintln!("Generating normals for {vert_count} vertices");
-            match &indices {
-                Indices::U16(indices) => generate_normals(&positions, indices),
-                Indices::U32(indices) => generate_normals(&positions, indices),
-            }
+        let flat_normals = mode == PrimitiveMode::Triangles && !attribs.normal;
+        let normals: Vec<_> = if attribs.normal {
+            reader
+                .read_normals()
+                .ok_or_else(|| invalid("unreadable NORMAL accessor".into()))?
+                .collect()
+        } else if flat_normals {
+            Vec::new()
         } else {
             vec![[0.0; 3]; vert_count]
         };
@@ -454,8 +456,13 @@ impl PrimData {
             .skip(Vertex::INLINE_UVS as usize)
             .map(|&source| read_texcoords(source))
             .collect::<ImportResult<_>>()?;
-        let tangents = if let Some(iter) = reader.read_tangents() {
-            iter.collect()
+        let tangents = if attribs.tangent {
+            reader
+                .read_tangents()
+                .ok_or_else(|| invalid("unreadable TANGENT accessor".into()))?
+                .collect()
+        } else if flat_normals {
+            Vec::new()
         } else {
             vec![[0.0; 4]; vert_count]
         };
@@ -481,14 +488,23 @@ impl PrimData {
             indices,
         };
 
-        if [primdata.normals.len(), primdata.tangents.len(), primdata.colors.len()]
-            .into_iter()
-            .any(|count| count != vert_count)
+        if primdata.colors.len() != vert_count
+            || (!flat_normals && (primdata.normals.len() != vert_count || primdata.tangents.len() != vert_count))
         {
             return Err(invalid("decoded vertex attributes have inconsistent lengths".into()));
         }
 
+        let source_indices = if flat_normals {
+            let corner_count = u32::try_from(primdata.indices.len())
+                .map_err(|_| invalid("triangle corner count exceeds the 32-bit index range".into()))?;
+            eprintln!("Generating flat normals for {corner_count} triangle corners");
+            Some(primdata.split_triangle_corners(corner_count))
+        } else {
+            None
+        };
+
         if mode == PrimitiveMode::Triangles && !attribs.tangent {
+            let vert_count = primdata.positions.len();
             if prim.get(&Semantic::TexCoords(tangent_uv_set)).is_none() {
                 eprintln!("Generating improvised tangents for {vert_count} vertices");
                 primdata.generate_tangents_fallback();
@@ -501,7 +517,11 @@ impl PrimData {
                     _ if material_data.normal_tex.is_some() => &primdata.extra_uvs[usize::from(uv_sets.normal) - inline_uvs.len()],
                     _ => {
                         // Preserve the authored UV0 tangent fallback when remapping displaced it.
-                        source_coords = read_texcoords(tangent_uv_set)?;
+                        let coords = read_texcoords(tangent_uv_set)?;
+                        source_coords = match &source_indices {
+                            Some(indices) => copy_corners(&coords, indices),
+                            None => coords,
+                        };
                         &source_coords
                     }
                 };
@@ -517,6 +537,30 @@ impl PrimData {
             }
         }
         Ok(primdata)
+    }
+
+    fn split_triangle_corners(&mut self, corner_count: u32) -> Indices {
+        let source_indices = std::mem::replace(&mut self.indices, Indices::sequential(corner_count));
+        self.positions = copy_corners(&self.positions, &source_indices);
+        self.texcoords0 = copy_corners(&self.texcoords0, &source_indices);
+        self.texcoords1 = copy_corners(&self.texcoords1, &source_indices);
+        for coords in &mut self.extra_uvs {
+            *coords = copy_corners(coords, &source_indices);
+        }
+        self.colors = copy_corners(&self.colors, &source_indices);
+        self.normals = self
+            .positions
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|triangle| {
+                let [a, b, c] = triangle.map(Vec3A::from_array);
+                let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
+                [normal; 3]
+            })
+            .collect();
+        self.tangents.resize(self.positions.len(), [0.0; 4]);
+        source_indices
     }
 
     fn generate_tangents_fallback(&mut self) {
@@ -629,19 +673,8 @@ impl Geometry for TangentGeometry<'_> {
     }
 }
 
-fn generate_normals<I: Copy + Into<u32>>(positions: &[[f32; 3]], indices: &[I]) -> Vec<[f32; 3]> {
-    let mut normals = vec![Vec3A::ZERO; positions.len()];
-    for &[ia, ib, ic] in indices.as_chunks::<3>().0 {
-        let [ia, ib, ic] = [ia, ib, ic].map(|index| index.into() as usize);
-        let posa = Vec3A::from_array(positions[ia]);
-        let posb = Vec3A::from_array(positions[ib]);
-        let posc = Vec3A::from_array(positions[ic]);
-        let normal = (posb - posa).cross(posc - posa);
-        normals[ia] += normal;
-        normals[ib] += normal;
-        normals[ic] += normal;
-    }
-    normals.into_iter().map(|vec| vec.normalize_or_zero().to_array()).collect()
+fn copy_corners<T: Copy>(values: &[T], indices: &Indices) -> Vec<T> {
+    indices.iter().map(|index| values[index as usize]).collect()
 }
 
 const I16_MAX_F: f32 = i16::MAX as f32;
