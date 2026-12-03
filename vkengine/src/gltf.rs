@@ -1,16 +1,15 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
 mod basis_texture;
-mod frustum;
 
 use self::basis_texture::BasisTexture;
-use self::frustum::{Frustum, PrimitiveBounds};
-use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::{VkBuffer, VulkanDevice};
+use crate::create::CreateFromInfo;
+use crate::model::{Aabb, Vertex as ModelVertex};
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
+use crate::scene::{ModelId, Scene, SceneMesh, SceneModel, SceneRenderer};
 use crate::{
-    Camera, CmdBufferRing, DrawPayload, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, PackedUvSets,
-    SamplerOptions, Texture, VkError, VulkanEngine, VulkanResult,
+    Camera, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, PackedUvSets, SamplerOptions, Texture,
+    VertexInput, VkError, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -19,15 +18,27 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
 
+pub use crate::scene::{
+    BlendRenderer as GltfBlendRenderer, ModelResources, Scene as GltfScene, SceneMesh as GltfMesh, SceneModel as GltfModel,
+};
 pub use gltf_import as import;
 
-/// Renderable scenes and the document's optional default scene index.
-pub struct GltfModel {
-    pub scenes: Vec<GltfScene>,
-    pub default_scene: Option<usize>,
+impl SceneRenderer {
+    pub fn load_gltf(&mut self, path: impl AsRef<Path>) -> VulkanResult<ModelId> {
+        self.upload_gltf(&GltfData::from_file(path)?)
+    }
+
+    /// Upload a document that was imported separately, for example on a loading thread.
+    pub fn upload_gltf(&mut self, data: &GltfData) -> VulkanResult<ModelId> {
+        if data.scenes.is_empty() {
+            return Err(VkError::InvalidArgument("glTF model has no scenes"));
+        }
+        let model = SceneModel::from_gltf(self.engine(), data)?;
+        Ok(self.register_model(model))
+    }
 }
 
-impl GltfModel {
+impl SceneModel {
     /// Load a `.gltf` or `.glb` file, resolving external assets relative to it.
     pub fn from_file(engine: &VulkanEngine, path: impl AsRef<Path>) -> VulkanResult<Self> {
         Self::from_gltf(engine, &GltfData::from_file(path)?)
@@ -44,7 +55,7 @@ impl GltfModel {
         let mut geometry_cache = HashMap::new();
         let mut scenes = Vec::with_capacity(gltf.scenes.len());
         for scene in &gltf.scenes {
-            let mut loaded = GltfScene {
+            let mut loaded = Scene {
                 name: scene.name.clone(),
                 meshes: Vec::new(),
                 cameras: Vec::new(),
@@ -59,44 +70,33 @@ impl GltfModel {
                         .map(|primitive| {
                             let material = primitive.material.map(|id| &gltf[id]).unwrap_or(&Material::DEFAULT);
                             let descriptor = resources.material_desc[primitive.material.map_or(0, |id| id.0 + 1)];
-                            MeshRenderData::from_gltf(primitive, material, descriptor)
+                            let draw = MeshRenderData::from_gltf(primitive, material, descriptor)?;
+                            let bounds = &primitive.position_bounds;
+                            Ok((
+                                draw,
+                                Some(Aabb {
+                                    min: bounds.min.into(),
+                                    max: bounds.max.into(),
+                                }),
+                            ))
                         })
                         .collect::<VulkanResult<Vec<_>>>()?;
                     let geometry = match geometry_cache.entry(id) {
                         Entry::Occupied(entry) => Arc::clone(entry.get()),
-                        Entry::Vacant(entry) => Arc::clone(entry.insert(MeshGeometry::from_gltf(engine, mesh)?)),
+                        Entry::Vacant(entry) => {
+                            // Both packed vertex layouts match, including the field offsets.
+                            let vertices = bytemuck::cast_slice::<Vertex, ModelVertex>(&mesh.vertices);
+                            Arc::clone(entry.insert(upload_gltf_geometry(engine, mesh, vertices)?))
+                        }
                     };
-                    let renderer = MeshRenderer::from_geometry(
+                    loaded.meshes.push(SceneMesh::new(
                         engine,
                         geometry,
                         node.transform,
-                        primitives.iter().map(MeshRenderData::pipeline_key),
-                    )?;
-                    let mut opaque = Vec::new();
-                    let mut blended = Vec::new();
-                    for (draw, primitive) in primitives.into_iter().zip(&mesh.primitives) {
-                        let is_blended = draw.alpha_mode == MeshAlphaMode::Blend;
-                        let bounds = &primitive.position_bounds;
-                        let primitive = BoundedPrimitive {
-                            draw,
-                            bounds: PrimitiveBounds::new(Vec3::from_array(bounds.min), Vec3::from_array(bounds.max)),
-                        };
-                        if is_blended {
-                            blended.push(primitive);
-                        } else {
-                            opaque.push(primitive);
-                        }
-                    }
-                    loaded.meshes.push(GltfMesh {
-                        renderer,
-                        visible_opaque: Vec::with_capacity(opaque.len()),
-                        visible_blended: Vec::with_capacity(blended.len()),
-                        opaque,
-                        blended,
-                        _resources: resources.clone(),
-                        name: mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0)),
-                        enabled: true,
-                    });
+                        mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0)),
+                        primitives,
+                        Arc::clone(&resources),
+                    )?);
                 }
                 if let Some(id) = node.camera {
                     loaded.cameras.push(Camera::from_gltf(&gltf[id], node));
@@ -114,151 +114,21 @@ impl GltfModel {
     }
 }
 
-pub struct GltfScene {
-    pub name: Option<String>,
-    pub meshes: Vec<GltfMesh>,
-    pub cameras: Vec<Camera>,
-    pub lights: Vec<LightData>,
-}
-
-/// A mesh instance that keeps its material descriptors and textures alive.
-pub struct GltfMesh {
-    pub renderer: MeshRenderer<Vertex>,
-    opaque: Vec<BoundedPrimitive>,
-    blended: Vec<BoundedPrimitive>,
-    visible_opaque: Vec<usize>,
-    visible_blended: Vec<usize>,
-    _resources: Arc<ModelResources>,
-    pub name: String,
-    /// Visibility flag for callers to check when scheduling draws.
-    pub enabled: bool,
-}
-
-struct BoundedPrimitive {
-    draw: MeshRenderData,
-    bounds: Option<PrimitiveBounds>,
-}
-
-impl GltfMesh {
-    pub(crate) fn primitive_count(&self) -> usize {
-        self.opaque.len() + self.blended.len()
-    }
-
-    pub(crate) fn visible_primitive_count(&self) -> usize {
-        self.visible_opaque.len() + self.visible_blended.len()
-    }
-
-    /// Cull against the current camera, record visible opaque and masked draws, and prepare visible blended draws.
-    pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
-        match self.render_visible(engine, irrmap, prefmap, brdf_lut)? {
-            Some(draw) => Ok(draw),
-            None => self.renderer.render(engine, &[], irrmap, prefmap, brdf_lut),
-        }
-    }
-
-    pub(crate) fn render_visible(
-        &mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
-    ) -> VulkanResult<Option<DrawPayload>> {
-        let frustum = Frustum::new(engine.view_proj * self.renderer.model);
-        for (primitives, visible) in [(&self.opaque, &mut self.visible_opaque), (&self.blended, &mut self.visible_blended)] {
-            visible.clear();
-            visible.extend(primitives.iter().enumerate().filter_map(|(index, primitive)| {
-                primitive
-                    .bounds
-                    .as_ref()
-                    .is_none_or(|bounds| frustum.intersects(bounds))
-                    .then_some(index)
-            }));
-        }
-
-        if self.visible_opaque.is_empty() {
-            if !self.visible_blended.is_empty() {
-                // The blended pass shares this instance's pipeline and object uniforms.
-                self.renderer.prepare_draws(engine)?;
-            }
-            return Ok(None);
-        }
-        let draws = self.visible_opaque.iter().map(|&index| &self.opaque[index].draw);
-        self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut).map(Some)
-    }
-}
-
-/// Records blended glTF draws across mesh instances in back-to-front order.
-pub struct GltfBlendRenderer {
-    device: Arc<VulkanDevice>,
-    cmd_buffers: CmdBufferRing,
-}
-
-impl GltfBlendRenderer {
-    pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
-        Ok(Self {
-            device: Arc::clone(engine.device()),
-            cmd_buffers: CmdBufferRing::new(engine.device())?,
-        })
-    }
-
-    /// Record the blended pass for visible meshes whose `GltfMesh::render` succeeded this frame.
-    pub fn render<'a>(
-        &self, engine: &VulkanEngine, meshes: impl IntoIterator<Item = &'a GltfMesh>, irrmap: &Texture, prefmap: &Texture,
-        brdf_lut: &Texture,
-    ) -> VulkanResult<Option<DrawPayload>> {
-        let view = engine.camera.get_view_transform();
-        let mut draws = Vec::new();
-        for mesh in meshes.into_iter().filter(|mesh| !mesh.visible_blended.is_empty()) {
-            let model_view = view * mesh.renderer.model;
-            draws.extend(mesh.visible_blended.iter().map(|&index| {
-                let primitive = &mesh.blended[index];
-                let center = primitive.bounds.as_ref().map_or(Vec3::ZERO, PrimitiveBounds::center);
-                let depth = -model_view.transform_point3(center).z;
-                (depth, mesh, &primitive.draw)
-            }));
-        }
-        if draws.is_empty() {
-            return Ok(None);
-        }
-        // Stable sorting preserves scene and primitive order for equal depths.
-        draws.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-        let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
-        engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
-        {
-            let _label = self
-                .device
-                .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
-            for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
-                run[0]
-                    .1
-                    .renderer
-                    .record_draws(engine, cmd_buffer, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut);
-            }
-        }
-        Ok(Some(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?)))
-    }
-}
-
-impl Drop for GltfBlendRenderer {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.device_wait_idle().unwrap();
-        }
-    }
-}
-
 impl MeshRenderer<Vertex> {
     /// Upload a glTF mesh and create the pipelines required by its resolved draws.
     pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A, draws: &[MeshRenderData]) -> VulkanResult<Self> {
-        let geometry = MeshGeometry::from_gltf(engine, mesh)?;
+        let geometry = upload_gltf_geometry(engine, mesh, &mesh.vertices)?;
         Self::from_geometry(engine, geometry, transform, draws.iter().map(MeshRenderData::pipeline_key))
     }
 }
 
-impl MeshGeometry<Vertex> {
-    fn from_gltf(engine: &VulkanEngine, mesh: &MeshData) -> VulkanResult<Arc<Self>> {
-        let device = &engine.device;
-        match &mesh.indices {
-            Indices::U16(indices) => Self::upload(device, &mesh.vertices, indices, &mesh.extra_uvs),
-            Indices::U32(indices) => Self::upload(device, &mesh.vertices, indices, &mesh.extra_uvs),
-        }
+fn upload_gltf_geometry<V: VertexInput + bytemuck::NoUninit>(
+    engine: &VulkanEngine, mesh: &MeshData, vertices: &[V],
+) -> VulkanResult<Arc<MeshGeometry<V>>> {
+    let device = engine.device();
+    match &mesh.indices {
+        Indices::U16(indices) => MeshGeometry::upload(device, vertices, indices, &mesh.extra_uvs),
+        Indices::U32(indices) => MeshGeometry::upload(device, vertices, indices, &mesh.extra_uvs),
     }
 }
 
@@ -447,20 +317,6 @@ impl SamplerOptions {
             },
             anisotropy: Some(Self::DEFAULT_ANISO),
         }
-    }
-}
-
-pub struct ModelResources {
-    desc_pool: VkOwned<vk::DescriptorPool>,
-    _uv_transforms: VkBuffer,
-    _linear_textures: HashMap<usize, Texture>,
-    pub textures: Vec<Texture>,
-    pub material_desc: Vec<vk::DescriptorSet>,
-}
-
-impl ModelResources {
-    pub fn desc_pool(&self) -> vk::DescriptorPool {
-        *self.desc_pool
     }
 }
 

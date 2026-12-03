@@ -143,10 +143,7 @@ impl MeshData {
             }
         }
 
-        if draw
-            .bounds
-            .is_some_and(|bounds| !bounds.min.is_finite() || !bounds.max.is_finite() || !bounds.min.cmple(bounds.max).all())
-        {
+        if draw.bounds.is_some_and(|bounds| !bounds.is_valid()) {
             return Err("bounds must be finite with minimum coordinates at or below maximum coordinates");
         }
         for index in indices {

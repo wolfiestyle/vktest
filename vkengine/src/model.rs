@@ -120,6 +120,12 @@ pub struct Aabb {
     pub max: Vec3,
 }
 
+impl Aabb {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.min.is_finite() && self.max.is_finite() && self.min.cmple(self.max).all()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MeshPrimitive {
     /// Range in the mesh index buffer. Each index is relative to `vertices.start`.

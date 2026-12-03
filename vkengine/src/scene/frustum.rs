@@ -1,19 +1,5 @@
-use glam::{Mat4, Vec3, Vec4};
-
-pub(super) struct PrimitiveBounds {
-    min: Vec3,
-    max: Vec3,
-}
-
-impl PrimitiveBounds {
-    pub(super) fn new(min: Vec3, max: Vec3) -> Option<Self> {
-        (min.is_finite() && max.is_finite() && min.cmple(max).all()).then_some(Self { min, max })
-    }
-
-    pub(super) fn center(&self) -> Vec3 {
-        self.min * 0.5 + self.max * 0.5
-    }
-}
+use crate::model::Aabb;
+use glam::{Mat4, Vec4};
 
 pub(super) struct Frustum {
     planes: [Vec4; 6],
@@ -36,7 +22,7 @@ impl Frustum {
         }
     }
 
-    pub(super) fn intersects(&self, bounds: &PrimitiveBounds) -> bool {
+    pub(super) fn intersects(&self, bounds: &Aabb) -> bool {
         let min = bounds.min.extend(1.0);
         let max = bounds.max.extend(1.0);
         let tolerance = self.roundoff.dot(min.abs().max(max.abs()));
@@ -52,7 +38,7 @@ impl Frustum {
 mod tests {
     use super::*;
     use crate::{Camera, CameraProjection};
-    use glam::{Affine3A, Quat};
+    use glam::{Affine3A, Quat, Vec3};
 
     #[test]
     fn tests_all_six_planes_and_keeps_touching_boxes() {
@@ -65,10 +51,16 @@ mod tests {
             Vec3::new(0.0, 0.0, -0.5),
             Vec3::new(0.0, 0.0, 1.5),
         ] {
-            assert!(!frustum.intersects(&PrimitiveBounds::new(point, point).unwrap()));
+            assert!(!frustum.intersects(&Aabb { min: point, max: point }));
         }
-        let touching = PrimitiveBounds::new(Vec3::new(1.0, -0.5, 0.0), Vec3::new(2.0, 0.5, 1.0)).unwrap();
-        let surrounding = PrimitiveBounds::new(Vec3::splat(-2.0), Vec3::splat(2.0)).unwrap();
+        let touching = Aabb {
+            min: Vec3::new(1.0, -0.5, 0.0),
+            max: Vec3::new(2.0, 0.5, 1.0),
+        };
+        let surrounding = Aabb {
+            min: Vec3::splat(-2.0),
+            max: Vec3::splat(2.0),
+        };
         assert!(frustum.intersects(&touching));
         assert!(frustum.intersects(&surrounding));
     }
@@ -99,7 +91,7 @@ mod tests {
                 let frustum = Frustum::new(camera.get_projection(2.0, reverse));
                 let visible = |z| {
                     let point = Vec3::new(0.0, 0.0, z);
-                    frustum.intersects(&PrimitiveBounds::new(point, point).unwrap())
+                    frustum.intersects(&Aabb { min: point, max: point })
                 };
                 assert!(!visible(1.0));
                 assert!(!visible(-0.01));
@@ -111,7 +103,10 @@ mod tests {
 
     #[test]
     fn tests_local_bounds_with_the_model_transform() {
-        let bounds = PrimitiveBounds::new(Vec3::new(1.0, -0.25, -0.25), Vec3::new(2.0, 0.25, 0.25)).unwrap();
+        let bounds = Aabb {
+            min: Vec3::new(1.0, -0.25, -0.25),
+            max: Vec3::new(2.0, 0.25, 0.25),
+        };
         let model = Affine3A::from_scale_rotation_translation(
             Vec3::new(-2.0, 0.5, 1.0),
             Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),

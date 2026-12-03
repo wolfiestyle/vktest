@@ -1,5 +1,9 @@
-//! Scene rendering for uploaded glTF models. The caller owns the window and event loop.
+//! Scene rendering for uploaded models. The caller owns the window and event loop.
 
+mod frustum;
+mod mesh;
+
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -9,11 +13,12 @@ use glam::Affine3A;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
-use crate::gltf::{GltfBlendRenderer, GltfModel, GltfScene, import::GltfData};
 use crate::{
-    Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanEngine,
-    VulkanResult, WindowSize,
+    Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkBuffer, VkError, VkOwned,
+    VulkanEngine, VulkanResult, WindowSize,
 };
+
+pub use mesh::{BlendRenderer, Scene, SceneMesh, SceneModel};
 
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -128,6 +133,21 @@ pub struct SceneMeshMut<'a> {
     pub transform: &'a mut Affine3A,
 }
 
+/// GPU resources backing an uploaded model's material bindings.
+pub struct ModelResources {
+    pub(crate) desc_pool: VkOwned<vk::DescriptorPool>,
+    pub(crate) _uv_transforms: VkBuffer,
+    pub(crate) _linear_textures: HashMap<usize, Texture>,
+    pub textures: Vec<Texture>,
+    pub material_desc: Vec<vk::DescriptorSet>,
+}
+
+impl ModelResources {
+    pub fn desc_pool(&self) -> vk::DescriptorPool {
+        *self.desc_pool
+    }
+}
+
 struct Environment {
     skybox: Texture,
     irradiance: Texture,
@@ -138,13 +158,13 @@ struct Environment {
 /// window alive until after the renderer and any overlays have been dropped.
 pub struct SceneRenderer {
     id: u64,
-    models: Vec<GltfModel>,
+    models: Vec<SceneModel>,
     environments: Vec<Environment>,
     brdf_lut: Option<Texture>,
     black_cubemap: Texture,
     neutral_brdf: Texture,
     skybox: Option<(SkyboxRenderer, RenderTarget)>,
-    blend_renderer: GltfBlendRenderer,
+    blend_renderer: BlendRenderer,
     pool: yastl::Pool,
     mesh_draws: Vec<Option<VulkanResult<Option<DrawPayload>>>>,
     last_primitive_visibility: Option<(SceneId, PrimitiveVisibility)>,
@@ -171,7 +191,7 @@ impl SceneRenderer {
     {
         let engine = VulkanEngine::new_with_settings(window, app_name, device_selection, settings.msaa_samples, settings.vsync)?;
         let black_cubemap = engine.create_cubemap(1, 1, CubeData::from_array([&[0, 0, 0, 255]; 6]))?;
-        let blend_renderer = GltfBlendRenderer::new(&engine)?;
+        let blend_renderer = BlendRenderer::new(&engine)?;
         // A BRDF value of (0, 1) keeps the shader's IBL math finite even for a
         // perfect conductor. The black cubemap makes the resulting IBL zero.
         let neutral_brdf = Texture::new(
@@ -200,25 +220,20 @@ impl SceneRenderer {
         })
     }
 
-    pub fn load_gltf(&mut self, path: impl AsRef<Path>) -> VulkanResult<ModelId> {
-        self.upload_gltf(&GltfData::from_file(path)?)
-    }
-
-    /// Upload a document that was imported separately, for example on a loading thread.
-    pub fn upload_gltf(&mut self, data: &GltfData) -> VulkanResult<ModelId> {
-        if data.scenes.is_empty() {
-            return Err(VkError::InvalidArgument("glTF model has no scenes"));
-        }
-        let model = GltfModel::from_gltf(&self.engine, data)?;
+    pub(crate) fn register_model(&mut self, model: SceneModel) -> ModelId {
         let id = ModelId {
             renderer: self.id,
             index: self.models.len(),
         };
         self.models.push(model);
-        Ok(id)
+        id
     }
 
-    pub fn scenes(&self, model: ModelId) -> VulkanResult<&[GltfScene]> {
+    pub(crate) fn engine(&self) -> &VulkanEngine {
+        &self.engine
+    }
+
+    pub fn scenes(&self, model: ModelId) -> VulkanResult<&[Scene]> {
         Ok(&self.model(model)?.scenes)
     }
 
@@ -233,12 +248,11 @@ impl SceneRenderer {
         Ok(SceneId { model, index })
     }
 
-    pub fn scene(&self, scene: SceneId) -> VulkanResult<&GltfScene> {
+    pub fn scene(&self, scene: SceneId) -> VulkanResult<&Scene> {
         Ok(&self.scenes(scene.model)?[scene.index])
     }
 
-    /// Choose a starting view for this scene. glTF leaves camera selection to
-    /// the application, so use the first camera in this scene when available.
+    /// Use the first camera in the scene when available, with a default view otherwise.
     pub fn initial_camera(&self, scene: SceneId) -> VulkanResult<Camera> {
         let scene = self.scene(scene)?;
         Ok(scene.cameras.first().copied().unwrap_or_else(|| {
@@ -263,7 +277,7 @@ impl SceneRenderer {
             }))
     }
 
-    fn model(&self, model: ModelId) -> VulkanResult<&GltfModel> {
+    fn model(&self, model: ModelId) -> VulkanResult<&SceneModel> {
         if model.renderer != self.id {
             return Err(VkError::InvalidArgument("model belongs to another renderer"));
         }
