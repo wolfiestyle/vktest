@@ -11,3 +11,4 @@ gpu-markers = ["vkengine/gpu-markers"]
 vkengine = { path = "../vkengine", features = ["winit", "egui", "gltf"] }
 winit = { workspace = true, features = ["rwh_06"] }
 clap = { workspace = true, features = ["derive"] }
+glam = { workspace = true }

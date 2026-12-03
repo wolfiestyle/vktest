@@ -64,7 +64,7 @@ impl Swapchain {
         let extent = surface_info.calc_extent(width, height).ok_or(VkError::SurfaceNotDrawable)?;
         let surface_format = surface_info.find_surface_format();
         let present_mode = surface_info.find_present_mode(vsync);
-        eprintln!("present mode: {present_mode:?}");
+        eprintln!("present mode: {present_mode:?}, framebuffer: {}x{}", extent.width, extent.height);
         let img_count = surface_info.calc_image_count(image_count);
         let img_sharing_mode = if device.dev_info.unique_families.len() > 1 {
             vk::SharingMode::CONCURRENT

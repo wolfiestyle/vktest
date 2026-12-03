@@ -8,6 +8,7 @@ use ash::vk;
 use glam::Affine3A;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::gltf::{GltfBlendRenderer, GltfModel, GltfScene, import::GltfData};
 use crate::{
     Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanEngine,
@@ -79,6 +80,15 @@ pub struct RenderSettings {
     pub vsync: bool,
 }
 
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            msaa_samples: DEFAULT_MSAA_SAMPLES,
+            vsync: DEFAULT_VSYNC,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FrameStats {
     pub frame_count: u64,
@@ -140,7 +150,17 @@ impl SceneRenderer {
     where
         W: HasDisplayHandle + HasWindowHandle + WindowSize,
     {
-        let engine = VulkanEngine::new(window, app_name, device_selection)?;
+        Self::new_with_settings(window, app_name, device_selection, RenderSettings::default())
+    }
+
+    /// Apply render settings before creating the swapchain or any rendering pipelines.
+    pub fn new_with_settings<W>(
+        window: &W, app_name: &str, device_selection: DeviceSelection, settings: RenderSettings,
+    ) -> VulkanResult<Self>
+    where
+        W: HasDisplayHandle + HasWindowHandle + WindowSize,
+    {
+        let engine = VulkanEngine::new_with_settings(window, app_name, device_selection, settings.msaa_samples, settings.vsync)?;
         let black_cubemap = engine.create_cubemap(1, 1, CubeData::from_array([&[0, 0, 0, 255]; 6]))?;
         let blend_renderer = GltfBlendRenderer::new(&engine)?;
         // A BRDF value of (0, 1) keeps the shader's IBL math finite even for a
@@ -153,10 +173,6 @@ impl SceneRenderer {
             engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?,
             Default::default(),
         )?;
-        let settings = RenderSettings {
-            msaa_samples: engine.get_msaa_samples(),
-            vsync: engine.is_vsync_on(),
-        };
         let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
         Ok(Self {
             id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),

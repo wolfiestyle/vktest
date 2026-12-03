@@ -3419,6 +3419,7 @@ name = "vktest"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "glam",
  "vkengine",
  "winit",
 ]

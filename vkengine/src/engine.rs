@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SWAPCHAIN_IMAGE_COUNT: u32 = 3;
+pub(crate) const DEFAULT_MSAA_SAMPLES: u32 = 4;
+pub(crate) const DEFAULT_VSYNC: bool = true;
 pub const QUEUE_DEPTH: usize = 3;
 pub const MAX_LIGHTS: usize = 16;
 
@@ -54,11 +56,20 @@ impl VulkanEngine {
     where
         W: HasDisplayHandle + HasWindowHandle + WindowSize,
     {
+        Self::new_with_settings(window, app_name, device_selection, DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC)
+    }
+
+    pub(crate) fn new_with_settings<W>(
+        window: &W, app_name: &str, device_selection: DeviceSelection, msaa_samples: u32, vsync: bool,
+    ) -> VulkanResult<Self>
+    where
+        W: HasDisplayHandle + HasWindowHandle + WindowSize,
+    {
         let device = Arc::new(VulkanDevice::new(window, app_name, device_selection)?);
         let depth_format = device.find_depth_format(false)?;
-        let msaa_samples = vk::SampleCountFlags::TYPE_4;
+        let msaa_samples = Self::checked_msaa_samples(msaa_samples, device.dev_info.msaa_support)?;
         let window_size = window.window_size().into();
-        let swapchain = Swapchain::new(&device, window_size, SWAPCHAIN_IMAGE_COUNT, depth_format, msaa_samples, true)?;
+        let swapchain = Swapchain::new(&device, window_size, SWAPCHAIN_IMAGE_COUNT, depth_format, msaa_samples, vsync)?;
         let reverse_depth = swapchain.has_float_depth();
         eprintln!(
             "color_format: {:?}, depth_format: {depth_format:?}, reverse_depth: {reverse_depth}",
@@ -243,11 +254,15 @@ impl VulkanEngine {
     }
 
     pub(crate) fn validate_msaa_samples(&self, samples: u32) -> VulkanResult<vk::SampleCountFlags> {
+        Self::checked_msaa_samples(samples, self.device.dev_info.msaa_support)
+    }
+
+    fn checked_msaa_samples(samples: u32, supported: vk::SampleCountFlags) -> VulkanResult<vk::SampleCountFlags> {
         if !samples.is_power_of_two() {
             return VkError::InvalidArgument("Sample count is not power of two").into();
         }
         let samples = vk::SampleCountFlags::from_raw(samples);
-        if !self.device.dev_info.msaa_support.contains(samples) {
+        if !supported.contains(samples) {
             return VkError::InvalidArgument("Unsupported sample count").into();
         }
         Ok(samples)

@@ -6,6 +6,28 @@ This might become a full blown 3D engine someday, maybe.
 
 Requires Vulkan 1.3 and a device with `VK_KHR_push_descriptor`.
 
+## Repeatable profiling runs
+
+Start from a fixed view down the main hall of Sponza. Use the model from a
+checkout of [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Sponza).
+
+```sh
+cargo run -p vktest --profile release-prof -- \
+  -m /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf \
+  --camera-position=-8,1.6,0 --camera-target=8,1.6,0 --lock-camera \
+  --window-size 1920x1080 --msaa 1 --vsync off --no-gui
+```
+
+`--camera-direction X,Y,Z` can set a world-space direction in place of a target.
+`--scene` uses zero-based indices and `--camera` uses the one-based numbers
+shown in the GUI. Pose overrides also work with the fallback camera in models
+that have no authored cameras. The app prints the actual framebuffer size and
+present mode after swapchain creation.
+
+Use `--skybox` to pin the HDR file and `--skybox-size` to fix its maximum IBL
+resolution. `--no-environment` disables HDR lighting. Add `--frame-limit 600`
+to exit after 600 successful presentations. See `vktest --help` for all options.
+
 ## Using vkengine
 
 Enable the `gltf` feature to load `.gltf` and `.glb` assets directly into the renderer.

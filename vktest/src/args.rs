@@ -1,0 +1,237 @@
+use clap::{Parser, ValueEnum, value_parser};
+use glam::Vec3;
+use std::path::PathBuf;
+use vkengine::scene::RenderSettings;
+use vkengine::{Camera, CameraProjection, VkError, VulkanResult};
+use winit::dpi::PhysicalSize;
+
+#[derive(Parser)]
+pub(crate) struct Arguments {
+    #[arg(short, long, help = "glTF model file")]
+    pub model: Option<PathBuf>,
+    #[arg(short, long, help = "File with the HDR panorama skybox")]
+    pub skybox: Option<PathBuf>,
+    #[arg(long, help = "Max skybox size for IBL (default: 1024, 0 = unlimited)")]
+    pub skybox_size: Option<u32>,
+    #[arg(long, conflicts_with_all = ["skybox", "skybox_size"], help = "Render without HDR environment lighting")]
+    pub no_environment: bool,
+    #[arg(long, help = "Start with a solid background")]
+    pub solid_background: bool,
+    #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_window_size, help = "Initial window size in physical pixels")]
+    pub window_size: Option<PhysicalSize<u32>>,
+    #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa, help = "MSAA samples (1 disables multisampling)")]
+    msaa: Option<u32>,
+    #[arg(long, value_enum, help = "Set VSync at startup")]
+    vsync: Option<Toggle>,
+    #[arg(long, help = "Disable the egui overlay for the run")]
+    pub no_gui: bool,
+    #[arg(long, help = "Initial glTF scene index (zero-based)")]
+    pub scene: Option<usize>,
+    #[arg(long, value_parser = value_parser!(u32).range(1..), help = "Initial camera number in the selected scene (one-based)")]
+    pub camera: Option<u32>,
+    #[arg(long, value_name = "X,Y,Z", value_parser = parse_vec3, allow_hyphen_values = true, help = "Initial camera position in world coordinates")]
+    camera_position: Option<Vec3>,
+    #[arg(long, value_name = "X,Y,Z", value_parser = parse_vec3, allow_hyphen_values = true, help = "World-space point the camera looks at")]
+    camera_target: Option<Vec3>,
+    #[arg(long, value_name = "X,Y,Z", value_parser = parse_vec3, allow_hyphen_values = true, conflicts_with = "camera_target", help = "World-space direction the camera looks along")]
+    camera_direction: Option<Vec3>,
+    #[arg(long, value_name = "DEGREES", value_parser = parse_fov, help = "Override the perspective camera's vertical field of view")]
+    camera_fov: Option<f32>,
+    #[arg(long, help = "Ignore keyboard camera movement and mouse look")]
+    pub lock_camera: bool,
+    #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Exit after this many successfully presented frames")]
+    pub frame_limit: Option<u64>,
+}
+
+impl Arguments {
+    pub fn render_settings(&self) -> RenderSettings {
+        let mut settings = RenderSettings::default();
+        if let Some(msaa) = self.msaa {
+            settings.msaa_samples = msaa;
+        }
+        if let Some(vsync) = self.vsync {
+            settings.vsync = matches!(vsync, Toggle::On);
+        }
+        settings
+    }
+
+    pub fn configure_camera(&self, mut camera: Camera) -> VulkanResult<Camera> {
+        if let Some(position) = self.camera_position {
+            camera.position = position;
+        }
+        if let Some(direction) = self
+            .camera_direction
+            .or_else(|| self.camera_target.map(|target| target - camera.position))
+        {
+            let direction = direction.try_normalize().ok_or(VkError::InvalidArgument(
+                "Camera direction must be nonzero and finite, and target must differ from position",
+            ))?;
+            let pitch = direction.y.clamp(-1.0, 1.0).asin();
+            let yaw = (-direction.x).atan2(-direction.z);
+            camera.set_rotation(pitch, yaw, 0.0);
+        }
+        if let Some(degrees) = self.camera_fov {
+            let CameraProjection::Perspective { fov, .. } = &mut camera.projection else {
+                return Err(VkError::InvalidArgument("--camera-fov requires a perspective camera"));
+            };
+            *fov = degrees.to_radians();
+        }
+        Ok(camera)
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Toggle {
+    On,
+    Off,
+}
+
+fn parse_window_size(value: &str) -> Result<PhysicalSize<u32>, &'static str> {
+    const ERROR: &str = "expected WIDTHxHEIGHT with positive integer dimensions";
+    let (width, height) = value.split_once(['x', 'X']).ok_or(ERROR)?;
+    let width = width.parse::<u32>().map_err(|_| ERROR)?;
+    let height = height.parse::<u32>().map_err(|_| ERROR)?;
+    if width == 0 || height == 0 {
+        return Err(ERROR);
+    }
+    Ok(PhysicalSize::new(width, height))
+}
+
+fn parse_msaa(value: &str) -> Result<u32, &'static str> {
+    const ERROR: &str = "expected one of 1, 2, 4, 8, 16, 32, or 64";
+    let samples = value.parse::<u32>().map_err(|_| ERROR)?;
+    if !samples.is_power_of_two() || samples > 64 {
+        return Err(ERROR);
+    }
+    Ok(samples)
+}
+
+fn parse_vec3(value: &str) -> Result<Vec3, &'static str> {
+    const ERROR: &str = "expected three finite numbers separated by commas";
+    let mut components = value.split(',');
+    let mut next = || {
+        components
+            .next()
+            .and_then(|component| component.trim().parse::<f32>().ok())
+            .filter(|component| component.is_finite())
+            .ok_or(ERROR)
+    };
+    let vector = Vec3::new(next()?, next()?, next()?);
+    if components.next().is_some() {
+        return Err(ERROR);
+    }
+    Ok(vector)
+}
+
+fn parse_fov(value: &str) -> Result<f32, &'static str> {
+    const ERROR: &str = "expected a vertical field of view from 1 to 179.9 degrees";
+    let degrees = value.parse::<f32>().map_err(|_| ERROR)?;
+    if !(1.0..=179.9).contains(&degrees) {
+        return Err(ERROR);
+    }
+    Ok(degrees)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn applies_benchmark_settings_and_aims_from_the_overridden_position() {
+        let args = Arguments::try_parse_from([
+            "vktest",
+            "--window-size",
+            "1920x1080",
+            "--msaa",
+            "1",
+            "--vsync",
+            "off",
+            "--no-gui",
+            "--scene",
+            "2",
+            "--camera",
+            "3",
+            "--camera-position",
+            "-8, 1.6, 0",
+            "--camera-target",
+            "8,1.6,0",
+            "--camera-fov",
+            "65",
+            "--lock-camera",
+            "--frame-limit",
+            "600",
+        ])
+        .unwrap();
+
+        assert_eq!(args.window_size, Some(PhysicalSize::new(1920, 1080)));
+        assert_eq!(
+            args.render_settings(),
+            RenderSettings {
+                msaa_samples: 1,
+                vsync: false
+            }
+        );
+        assert!(args.no_gui && args.lock_camera);
+        assert_eq!((args.scene, args.camera, args.frame_limit), (Some(2), Some(3), Some(600)));
+        let camera = args.configure_camera(Camera::default()).unwrap();
+        assert_eq!(camera.position, Vec3::new(-8.0, 1.6, 0.0));
+        assert!((camera.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::X, 1e-6));
+        let CameraProjection::Perspective { fov, .. } = camera.projection else {
+            panic!("expected a perspective camera");
+        };
+        assert_eq!(fov, 65.0_f32.to_radians());
+    }
+
+    #[test]
+    fn direct_camera_direction_preserves_the_base_position() {
+        let mut base = Camera::default();
+        base.position = Vec3::splat(f32::MAX);
+        let args = Arguments::try_parse_from(["vktest", "--camera-direction=0,0,-2"]).unwrap();
+        let camera = args.configure_camera(base).unwrap();
+        assert_eq!(camera.position, base.position);
+        assert!((camera.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Z, 1e-6));
+    }
+
+    #[test]
+    fn rejects_invalid_benchmark_arguments() {
+        for option in [
+            "--window-size=0x720",
+            "--window-size=1920,1080",
+            "--msaa=3",
+            "--msaa=128",
+            "--camera=0",
+            "--camera-position=1,2",
+            "--camera-position=1,2,3,4",
+            "--camera-position=NaN,2,3",
+            "--camera-fov=180",
+            "--frame-limit=0",
+        ] {
+            let err = Arguments::try_parse_from(["vktest", option]).err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::ValueValidation, "{option}");
+        }
+        let err = Arguments::try_parse_from(["vktest", "--camera-target=1,0,0", "--camera-direction=1,0,0"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn rejects_degenerate_aim_and_perspective_fov_on_an_orthographic_camera() {
+        let args = Arguments::try_parse_from(["vktest", "--camera-position=1,2,3", "--camera-target=1,2,3"]).unwrap();
+        assert!(args.configure_camera(Camera::default()).is_err());
+
+        let args = Arguments::try_parse_from(["vktest", "--camera-direction=0,0,0"]).unwrap();
+        assert!(args.configure_camera(Camera::default()).is_err());
+
+        let args = Arguments::try_parse_from(["vktest", "--camera-fov=60"]).unwrap();
+        let mut camera = Camera::default();
+        camera.projection = CameraProjection::Orthographic {
+            half_width: 1.0,
+            half_height: 1.0,
+            near: 0.1,
+            far: 10.0,
+        };
+        assert!(args.configure_camera(camera).is_err());
+    }
+}

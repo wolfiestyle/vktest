@@ -1,10 +1,13 @@
+mod args;
+
+use args::Arguments;
 use clap::Parser;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 use vkengine::gltf::import::GltfData;
 use vkengine::gui::egui;
-use vkengine::scene::{Background, EnvironmentOptions, Frame, SceneRenderer, SkyboxView};
+use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, SceneRenderer, SkyboxView};
 use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightType, VkError};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
@@ -12,24 +15,10 @@ use winit::event_loop::EventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window};
 
-#[derive(Parser)]
-struct Arguments {
-    #[arg(short, long, help = "glTF model file")]
-    model: Option<PathBuf>,
-    #[arg(short, long, help = "File with the HDR panorama skybox")]
-    skybox: Option<PathBuf>,
-    #[arg(long, help = "Max skybox size for IBL (default: 1024, 0 = unlimited)")]
-    skybox_size: Option<u32>,
-    #[arg(long, conflicts_with_all = ["skybox", "skybox_size"], help = "Render without HDR environment lighting")]
-    no_environment: bool,
-    #[arg(long, help = "Start with a solid background")]
-    solid_background: bool,
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Arguments::parse();
 
-    let gltf = GltfData::from_file(args.model.unwrap_or_else(|| "data/model.glb".into()))?;
+    let gltf = GltfData::from_file(args.model.as_deref().unwrap_or(Path::new("data/model.glb")))?;
     if gltf.scenes.is_empty() {
         return Err(VkError::EngineError("glTF model has no scenes").into());
     }
@@ -48,20 +37,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         Window::default_attributes()
             .with_title("vulkan test")
             .with_visible(false)
-            .with_inner_size(PhysicalSize::new(1657, 1024)),
+            .with_inner_size(args.window_size.unwrap_or(PhysicalSize::new(1657, 1024))),
     )?;
 
-    let mut renderer = SceneRenderer::new(&window, "vulkan test", Default::default())?;
+    let mut settings = args.render_settings();
+    let mut renderer = SceneRenderer::new_with_settings(&window, "vulkan test", Default::default(), settings)?;
     let model = renderer.upload_gltf(&gltf)?;
     println!("mesh pipeline variants: {}", renderer.cached_mesh_pipeline_count());
     drop(gltf);
 
-    let mut cur_scene = renderer.default_scene(model)?;
-    let mut camera_index = 0;
-    let mut camera = renderer.initial_camera(cur_scene)?;
+    let mut cur_scene = match args.scene {
+        Some(index) => renderer.scene_id(model, index)?,
+        None => renderer.default_scene(model)?,
+    };
+    let scene = renderer.scene(cur_scene)?;
+    let mut camera_index = args.camera.map_or(0, |number| (number - 1) as usize);
+    let initial_camera = if args.camera.is_some() {
+        scene.cameras.get(camera_index).copied().ok_or(VkError::InvalidArgument(
+            "--camera does not identify a camera in the selected scene",
+        ))?
+    } else {
+        renderer.initial_camera(cur_scene)?
+    };
+    let mut camera = args.configure_camera(initial_camera)?;
     let mut clip_planes = ClipPlaneInputs::new(camera.projection);
     let mut controller = CameraController::new(&camera);
-    let mut lights = renderer.scene(cur_scene)?.lights.clone();
+    let mut lights = scene.lights.clone();
 
     let environment = if args.no_environment {
         None
@@ -70,9 +71,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some(size) = args.skybox_size {
             options.max_size = (size != 0).then_some(size);
         }
-        Some(renderer.load_environment(args.skybox.unwrap_or_else(|| "data/skybox.exr".into()), options)?)
+        Some(renderer.load_environment(args.skybox.as_deref().unwrap_or(Path::new("data/skybox.exr")), options)?)
     };
-    let mut gui = renderer.create_egui_overlay(&window)?;
+    let mut gui = (!args.no_gui).then(|| renderer.create_egui_overlay(&window)).transpose()?;
     let mut show_gui = true;
 
     let mut prev_time = renderer.stats().timestamp;
@@ -82,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut gpu_time = Default::default();
 
     let mut fullscreen = false;
-    let mut settings = renderer.settings();
+    let mut remaining_frames = args.frame_limit;
     let mut num_lights = lights.len();
     let mut debug_mode = DebugMode::None;
     let mut solid_background = args.solid_background || environment.is_none();
@@ -104,8 +105,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 renderer.resize(size.width, size.height);
                 window.request_redraw();
             }
-            let consumed = gui.event_input(&window, &event);
-            camera_input.handle_window_event(&mut controller, &event, consumed);
+            let consumed = gui.as_mut().is_some_and(|gui| gui.event_input(&window, &event));
+            if !args.lock_camera {
+                camera_input.handle_window_event(&mut controller, &event, consumed);
+            }
             if consumed {
                 return;
             }
@@ -151,12 +154,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                         lights: &lights,
                         environment,
                         background,
-                        overlay: Some(&mut gui),
+                        overlay: gui.as_mut(),
                     };
-                    if let Err(err) = renderer.render(frame) {
-                        render_error = Some(err);
-                        elwt.exit();
-                        return;
+                    match renderer.render(frame) {
+                        Ok(FrameOutcome::Presented) => {
+                            if let Some(remaining) = &mut remaining_frames {
+                                *remaining -= 1;
+                                if *remaining == 0 {
+                                    elwt.exit();
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(FrameOutcome::Skipped) => (),
+                        Err(err) => {
+                            render_error = Some(err);
+                            elwt.exit();
+                            return;
+                        }
                     }
 
                     let stats = renderer.stats();
@@ -172,7 +187,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 _ => (),
             }
         }
-        Event::DeviceEvent { event, .. } => controller.update_from_device_event(&event),
+        Event::DeviceEvent { event, .. } if !args.lock_camera => controller.update_from_device_event(&event),
         Event::AboutToWait => {
             if should_exit {
                 elwt.exit();
@@ -182,8 +197,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return;
             }
 
-            let dt = renderer.stats().frame_time.as_secs_f32();
-            controller.update_camera(&mut camera, dt);
+            if !args.lock_camera {
+                let dt = renderer.stats().frame_time.as_secs_f32();
+                controller.update_camera(&mut camera, dt);
+            }
+
+            let Some(gui) = gui.as_mut() else {
+                window.request_redraw();
+                return;
+            };
 
             gui.run(&window, |ui| {
                 egui::Panel::left("main")
