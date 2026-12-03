@@ -6,7 +6,6 @@ pub trait TypeFormat: Copy {
     const VK_WIDTH: u32;
 }
 
-#[cfg(any(feature = "gltf", feature = "egui"))]
 pub trait TypeFormatNorm: Copy {
     const VK_FORMAT: vk::Format;
     const VK_WIDTH: u32;
@@ -20,7 +19,6 @@ macro_rules! impl_format {
         }
     };
     (norm $type:ty, $width:expr, $val:expr) => {
-        #[cfg(any(feature = "gltf", feature = "egui"))]
         impl TypeFormatNorm for $type {
             const VK_FORMAT: vk::Format = $val;
             const VK_WIDTH: u32 = $width;
@@ -189,6 +187,15 @@ impl_vertex!(tuple: A 0, B 1, C 2, D 3, E 4, F 5);
 #[cfg(feature = "egui")]
 impl_vertex!(struct egui::epaint::Vertex: pos, uv, color norm);
 
+impl_vertex!(struct crate::model::Vertex:
+    position,
+    normal norm,
+    tangent norm,
+    texcoord0,
+    texcoord1,
+    color norm
+);
+
 #[cfg(feature = "gltf")]
 impl_vertex!(struct gltf_import::Vertex:
     position,
@@ -199,7 +206,6 @@ impl_vertex!(struct gltf_import::Vertex:
     color norm
 );
 
-#[cfg(any(feature = "gltf", feature = "egui"))]
 trait LensFormat {
     #[inline(always)]
     fn lens_format<T: TypeFormat, F: for<'a> FnOnce(&'a Self) -> &'a T>(_: F) -> (vk::Format, u32) {
@@ -212,10 +218,9 @@ trait LensFormat {
     }
 }
 
-#[cfg(any(feature = "gltf", feature = "egui"))]
 impl<T> LensFormat for T {}
 
-#[cfg(all(test, any(feature = "gltf", feature = "egui")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use vk::Format;
@@ -236,19 +241,21 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gltf")]
     #[test]
     fn describes_pbr_vertex_attributes_in_shader_location_order() {
-        use gltf_import::Vertex;
+        use crate::model::Vertex;
 
-        assert_vertex_layout::<Vertex>(&[
+        let expected = [
             (Format::R32G32B32_SFLOAT, offset_of!(Vertex, position)),
             (Format::R16G16B16A16_SNORM, offset_of!(Vertex, normal)),
             (Format::R16G16B16A16_SNORM, offset_of!(Vertex, tangent)),
             (Format::R32G32_SFLOAT, offset_of!(Vertex, texcoord0)),
             (Format::R32G32_SFLOAT, offset_of!(Vertex, texcoord1)),
             (Format::R8G8B8A8_UNORM, offset_of!(Vertex, color)),
-        ]);
+        ];
+        assert_vertex_layout::<Vertex>(&expected);
+        #[cfg(feature = "gltf")]
+        assert_vertex_layout::<gltf_import::Vertex>(&expected);
     }
 
     #[cfg(feature = "egui")]
