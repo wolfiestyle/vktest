@@ -12,7 +12,7 @@ use crate::{
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
-use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureUvSets, Vertex};
+use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets, Vertex};
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
@@ -217,9 +217,15 @@ impl MeshGeometry<Vertex> {
 
 impl VulkanEngine {
     pub fn create_gltf_texture(&self, tex_data: &gltf_import::Texture, gltf: &gltf_import::GltfData) -> VulkanResult<Texture> {
+        self.create_gltf_texture_with_color_space(tex_data, gltf, tex_data.srgb)
+    }
+
+    fn create_gltf_texture_with_color_space(
+        &self, tex_data: &gltf_import::Texture, gltf: &GltfData, expected_srgb: Option<bool>,
+    ) -> VulkanResult<Texture> {
         let sampler = self.get_sampler(SamplerOptions::from_gltf(tex_data))?;
         if let Some(id) = tex_data.basis_image {
-            let basis = BasisTexture::read(&gltf[id].data, tex_data.srgb).and_then(|texture| {
+            let basis = BasisTexture::read(&gltf[id].data, expected_srgb).and_then(|texture| {
                 let (target, format) = texture.target(&self.device)?;
                 let levels = texture.transcode(target)?;
                 Ok((texture.size, format, levels, texture.swizzle(target)))
@@ -242,15 +248,33 @@ impl VulkanEngine {
         }
 
         let (image, srgb) = decoded_gltf_texture(tex_data, gltf)?;
-        Texture::from_dynamicimage(&self.device, image, srgb, true, sampler)
+        Texture::from_dynamicimage(&self.device, image, expected_srgb.unwrap_or(srgb), true, sampler)
     }
 
     pub fn create_resources_for_model(&self, gltf: &gltf_import::GltfData) -> VulkanResult<ModelResources> {
-        let textures = gltf
-            .textures
-            .iter()
-            .map(|tex| self.create_gltf_texture(tex, gltf))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut texture_usage = vec![TextureUsage::default(); gltf.textures.len()];
+        for material in &gltf.materials {
+            for (binding, srgb) in material_texture_bindings(material) {
+                if let Some(binding) = binding {
+                    let usage = &mut texture_usage[binding.id];
+                    if srgb {
+                        usage.srgb = true;
+                    } else {
+                        usage.linear = true;
+                    }
+                }
+            }
+        }
+        let mut textures = Vec::with_capacity(gltf.textures.len());
+        let mut linear_textures = HashMap::new();
+        for (id, (texture, usage)) in gltf.textures.iter().zip(texture_usage).enumerate() {
+            let srgb = (usage.srgb || usage.linear).then_some(usage.srgb).or(texture.srgb);
+            textures.push(self.create_gltf_texture_with_color_space(texture, gltf, srgb)?);
+            if usage.srgb && usage.linear {
+                // The two formats also need independently filtered mip chains.
+                linear_textures.insert(id, self.create_gltf_texture_with_color_space(texture, gltf, Some(false))?);
+            }
+        }
 
         let count = gltf.materials.len() as u32 + 1;
         let pool_sizes = [
@@ -290,14 +314,16 @@ impl VulkanEngine {
             .zip(&material_desc)
             .enumerate()
         {
-            let images = [
-                material.color_tex,
-                material.metallic_roughness_tex,
-                material.normal_tex,
-                material.emissive_tex,
-                material.occlusion_tex,
-            ]
-            .map(|texture| texture.map(|tex| &textures[tex.id].info));
+            let images = material_texture_bindings(material).map(|(binding, srgb)| {
+                binding.map(|tex| {
+                    let texture = if srgb {
+                        &textures[tex.id]
+                    } else {
+                        linear_textures.get(&tex.id).unwrap_or(&textures[tex.id])
+                    };
+                    &texture.info
+                })
+            });
             let transform_info = vk::DescriptorBufferInfo {
                 buffer: uv_transforms.handle,
                 offset: index as u64 * stride,
@@ -316,11 +342,29 @@ impl VulkanEngine {
         }
         Ok(ModelResources {
             textures,
+            _linear_textures: linear_textures,
             desc_pool,
             _uv_transforms: uv_transforms,
             material_desc,
         })
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TextureUsage {
+    srgb: bool,
+    linear: bool,
+}
+
+fn material_texture_bindings(material: &Material) -> [(Option<TextureInfo>, bool); 5] {
+    // Keep this in descriptor binding order, with each slot's expected transfer function.
+    [
+        (material.color_tex, true),
+        (material.metallic_roughness_tex, false),
+        (material.normal_tex, false),
+        (material.emissive_tex, true),
+        (material.occlusion_tex, false),
+    ]
 }
 
 impl SamplerOptions {
@@ -362,6 +406,7 @@ impl SamplerOptions {
 pub struct ModelResources {
     desc_pool: VkOwned<vk::DescriptorPool>,
     _uv_transforms: VkBuffer,
+    _linear_textures: HashMap<usize, Texture>,
     pub textures: Vec<Texture>,
     pub material_desc: Vec<vk::DescriptorSet>,
 }

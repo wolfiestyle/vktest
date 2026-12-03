@@ -194,7 +194,7 @@ pub struct Texture {
     pub basis_image: Option<ImageId>,
     /// Alternate image declared by `EXT_texture_webp`.
     pub webp_image: Option<ImageId>,
-    /// Transfer function expected by the material slots that use this texture.
+    /// Default transfer function for standalone uploads. Color slots take precedence for mixed-use textures.
     pub srgb: Option<bool>,
     pub mag_filter: MagFilter,
     pub min_filter: MinFilter,
