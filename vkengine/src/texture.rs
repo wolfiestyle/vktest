@@ -107,76 +107,62 @@ impl Texture {
     }
 
     #[cfg(feature = "image")]
-    #[allow(unused_assignments)]
     pub fn from_dynamicimage(
         device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: vk::Sampler,
     ) -> VulkanResult<Texture> {
         use image::DynamicImage::*;
 
-        let mut temp8 = vec![];
-        let mut temp16 = vec![];
-        let mut temp32 = vec![];
+        let rgba8_format = if is_srgb {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
+        let luma_swizzle = vk::ComponentMapping {
+            r: vk::ComponentSwizzle::R,
+            g: vk::ComponentSwizzle::R,
+            b: vk::ComponentSwizzle::R,
+            a: vk::ComponentSwizzle::ONE,
+        };
+        let luma_alpha_swizzle = vk::ComponentMapping {
+            a: vk::ComponentSwizzle::G,
+            ..luma_swizzle
+        };
+        let temp8;
+        let temp16;
+        let temp32;
 
-        let bytes = match image {
-            ImageLuma8(img) => img.as_raw(),
-            ImageLumaA8(img) => img.as_raw(),
-            ImageRgb8(_) => {
-                temp8 = image.to_rgba8().into_raw();
-                &temp8
+        let (bytes, format, swizzle): (&[u8], _, _) = match image {
+            ImageLuma8(img) => {
+                let format = if is_srgb { vk::Format::R8_SRGB } else { vk::Format::R8_UNORM };
+                (img.as_raw(), format, Some(luma_swizzle))
             }
-            ImageRgba8(img) => img.as_raw(),
-            ImageLuma16(img) => bytemuck::cast_slice(img.as_raw()),
-            ImageLumaA16(img) => bytemuck::cast_slice(img.as_raw()),
+            ImageLumaA8(_) if is_srgb => {
+                // Store alpha in RGBA's linear alpha channel.
+                temp8 = image.to_rgba8().into_raw();
+                (&temp8, rgba8_format, None)
+            }
+            ImageLumaA8(img) => (img.as_raw(), vk::Format::R8G8_UNORM, Some(luma_alpha_swizzle)),
+            ImageRgba8(img) => (img.as_raw(), rgba8_format, None),
+            ImageLuma16(img) => (bytemuck::cast_slice(img.as_raw()), vk::Format::R16_UNORM, Some(luma_swizzle)),
+            ImageLumaA16(img) => (
+                bytemuck::cast_slice(img.as_raw()),
+                vk::Format::R16G16_UNORM,
+                Some(luma_alpha_swizzle),
+            ),
             ImageRgb16(_) => {
                 temp16 = image.to_rgba16().into_raw();
-                bytemuck::cast_slice(&temp16)
+                (bytemuck::cast_slice(&temp16), vk::Format::R16G16B16A16_UNORM, None)
             }
-            ImageRgba16(img) => bytemuck::cast_slice(img.as_raw()),
+            ImageRgba16(img) => (bytemuck::cast_slice(img.as_raw()), vk::Format::R16G16B16A16_UNORM, None),
             ImageRgb32F(_) => {
                 temp32 = image.to_rgba32f().into_raw();
-                bytemuck::cast_slice(&temp32)
+                (bytemuck::cast_slice(&temp32), vk::Format::R32G32B32A32_SFLOAT, None)
             }
-            ImageRgba32F(img) => bytemuck::cast_slice(img.as_raw()),
+            ImageRgba32F(img) => (bytemuck::cast_slice(img.as_raw()), vk::Format::R32G32B32A32_SFLOAT, None),
             _ => {
                 temp8 = image.to_rgba8().into_raw();
-                &temp8
+                (&temp8, rgba8_format, None)
             }
-        };
-
-        let format = match image {
-            ImageLuma8(_) if is_srgb => vk::Format::R8_SRGB,
-            ImageLuma8(_) if !is_srgb => vk::Format::R8_UNORM,
-            ImageLumaA8(_) if is_srgb => vk::Format::R8G8_SRGB,
-            ImageLumaA8(_) if !is_srgb => vk::Format::R8G8_UNORM,
-            ImageRgb8(_) | ImageRgba8(_) if is_srgb => vk::Format::R8G8B8A8_SRGB,
-            ImageRgb8(_) | ImageRgba8(_) if !is_srgb => vk::Format::R8G8B8A8_UNORM,
-            ImageLuma16(_) => vk::Format::R16_UNORM,
-            ImageLumaA16(_) => vk::Format::R16G16_UNORM,
-            ImageRgb16(_) | ImageRgba16(_) => vk::Format::R16G16B16A16_UNORM,
-            ImageRgb32F(_) | ImageRgba32F(_) => vk::Format::R32G32B32A32_SFLOAT,
-            _ => {
-                if is_srgb {
-                    vk::Format::R8G8B8A8_SRGB
-                } else {
-                    vk::Format::R8G8B8A8_UNORM
-                }
-            }
-        };
-
-        let swizzle = match image {
-            ImageLuma8(_) | ImageLuma16(_) => Some(vk::ComponentMapping {
-                r: vk::ComponentSwizzle::R,
-                g: vk::ComponentSwizzle::R,
-                b: vk::ComponentSwizzle::R,
-                a: vk::ComponentSwizzle::ONE,
-            }),
-            ImageLumaA8(_) | ImageLumaA16(_) => Some(vk::ComponentMapping {
-                r: vk::ComponentSwizzle::R,
-                g: vk::ComponentSwizzle::R,
-                b: vk::ComponentSwizzle::R,
-                a: vk::ComponentSwizzle::G,
-            }),
-            _ => None,
         };
 
         Texture::new(
