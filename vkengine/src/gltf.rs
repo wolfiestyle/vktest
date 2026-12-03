@@ -1,8 +1,10 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
 mod basis_texture;
+mod frustum;
 
 use self::basis_texture::BasisTexture;
+use self::frustum::{Frustum, PrimitiveBounds};
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkBuffer, VulkanDevice};
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
@@ -73,20 +75,22 @@ impl GltfModel {
                     let mut opaque = Vec::new();
                     let mut blended = Vec::new();
                     for (draw, primitive) in primitives.into_iter().zip(&mesh.primitives) {
-                        if draw.alpha_mode == MeshAlphaMode::Blend {
-                            let bounds = &primitive.position_bounds;
-                            let min = Vec3::from_array(bounds.min);
-                            let max = Vec3::from_array(bounds.max);
-                            blended.push(BlendedPrimitive {
-                                draw,
-                                center: min * 0.5 + max * 0.5,
-                            });
+                        let is_blended = draw.alpha_mode == MeshAlphaMode::Blend;
+                        let bounds = &primitive.position_bounds;
+                        let primitive = BoundedPrimitive {
+                            draw,
+                            bounds: PrimitiveBounds::new(Vec3::from_array(bounds.min), Vec3::from_array(bounds.max)),
+                        };
+                        if is_blended {
+                            blended.push(primitive);
                         } else {
-                            opaque.push(draw);
+                            opaque.push(primitive);
                         }
                     }
                     loaded.meshes.push(GltfMesh {
                         renderer,
+                        visible_opaque: Vec::with_capacity(opaque.len()),
+                        visible_blended: Vec::with_capacity(blended.len()),
                         opaque,
                         blended,
                         _resources: resources.clone(),
@@ -120,26 +124,62 @@ pub struct GltfScene {
 /// A mesh instance that keeps its material descriptors and textures alive.
 pub struct GltfMesh {
     pub renderer: MeshRenderer<Vertex>,
-    opaque: Vec<MeshRenderData>,
-    blended: Vec<BlendedPrimitive>,
+    opaque: Vec<BoundedPrimitive>,
+    blended: Vec<BoundedPrimitive>,
+    visible_opaque: Vec<usize>,
+    visible_blended: Vec<usize>,
     _resources: Arc<ModelResources>,
     pub name: String,
     /// Visibility flag for callers to check when scheduling draws.
     pub enabled: bool,
 }
 
-struct BlendedPrimitive {
+struct BoundedPrimitive {
     draw: MeshRenderData,
-    center: Vec3,
+    bounds: Option<PrimitiveBounds>,
 }
 
 impl GltfMesh {
-    /// Record the opaque and masked draws and prepare the instance for the blended pass.
+    pub(crate) fn primitive_count(&self) -> usize {
+        self.opaque.len() + self.blended.len()
+    }
+
+    pub(crate) fn visible_primitive_count(&self) -> usize {
+        self.visible_opaque.len() + self.visible_blended.len()
+    }
+
+    /// Cull against the current camera, record visible opaque and masked draws, and prepare visible blended draws.
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
-        if self.opaque.is_empty() && !self.blended.is_empty() {
-            self.renderer.prepare_draws(engine)?;
+        match self.render_visible(engine, irrmap, prefmap, brdf_lut)? {
+            Some(draw) => Ok(draw),
+            None => self.renderer.render(engine, &[], irrmap, prefmap, brdf_lut),
         }
-        self.renderer.render(engine, &self.opaque, irrmap, prefmap, brdf_lut)
+    }
+
+    pub(crate) fn render_visible(
+        &mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+    ) -> VulkanResult<Option<DrawPayload>> {
+        let frustum = Frustum::new(engine.view_proj * self.renderer.model);
+        for (primitives, visible) in [(&self.opaque, &mut self.visible_opaque), (&self.blended, &mut self.visible_blended)] {
+            visible.clear();
+            visible.extend(primitives.iter().enumerate().filter_map(|(index, primitive)| {
+                primitive
+                    .bounds
+                    .as_ref()
+                    .is_none_or(|bounds| frustum.intersects(bounds))
+                    .then_some(index)
+            }));
+        }
+
+        if self.visible_opaque.is_empty() {
+            if !self.visible_blended.is_empty() {
+                // The blended pass shares this instance's pipeline and object uniforms.
+                self.renderer.prepare_draws(engine)?;
+            }
+            return Ok(None);
+        }
+        let draws = self.visible_opaque.iter().map(|&index| &self.opaque[index].draw);
+        self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut).map(Some)
     }
 }
 
@@ -164,10 +204,12 @@ impl GltfBlendRenderer {
     ) -> VulkanResult<Option<DrawPayload>> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
-        for mesh in meshes.into_iter().filter(|mesh| !mesh.blended.is_empty()) {
+        for mesh in meshes.into_iter().filter(|mesh| !mesh.visible_blended.is_empty()) {
             let model_view = view * mesh.renderer.model;
-            draws.extend(mesh.blended.iter().map(|primitive| {
-                let depth = -model_view.transform_point3(primitive.center).z;
+            draws.extend(mesh.visible_blended.iter().map(|&index| {
+                let primitive = &mesh.blended[index];
+                let center = primitive.bounds.as_ref().map_or(Vec3::ZERO, PrimitiveBounds::center);
+                let depth = -model_view.transform_point3(center).z;
                 (depth, mesh, &primitive.draw)
             }));
         }

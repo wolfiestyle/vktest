@@ -216,6 +216,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ui.label(format!("{fps} fps"));
                         ui.label(format!("cpu time: {:?}", cpu_time));
                         ui.label(format!("gpu time: {:?}", gpu_time));
+                        if let Some(visibility) = renderer.primitive_visibility(cur_scene) {
+                            ui.label(format!("Visible primitives {} / {}", visibility.visible, visibility.total));
+                        }
                         ui.add_space(10.0);
                         egui::ComboBox::from_label("MSAA")
                             .selected_text(format!("{}x", settings.msaa_samples))

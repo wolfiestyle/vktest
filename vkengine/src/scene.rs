@@ -98,6 +98,14 @@ pub struct FrameStats {
     pub gpu_time: Duration,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrimitiveVisibility {
+    /// Primitives in enabled mesh instances that passed CPU frustum culling.
+    pub visible: usize,
+    /// All primitives in the scene, including those in disabled mesh instances.
+    pub total: usize,
+}
+
 pub struct Frame<'a> {
     pub scene: SceneId,
     pub camera: &'a Camera,
@@ -138,7 +146,8 @@ pub struct SceneRenderer {
     skybox: Option<(SkyboxRenderer, RenderTarget)>,
     blend_renderer: GltfBlendRenderer,
     pool: yastl::Pool,
-    mesh_draws: Vec<Option<VulkanResult<DrawPayload>>>,
+    mesh_draws: Vec<Option<VulkanResult<Option<DrawPayload>>>>,
+    last_primitive_visibility: Option<(SceneId, PrimitiveVisibility)>,
     settings: RenderSettings,
     engine: VulkanEngine,
 }
@@ -185,6 +194,7 @@ impl SceneRenderer {
             blend_renderer,
             pool: yastl::Pool::new(workers),
             mesh_draws: Vec::new(),
+            last_primitive_visibility: None,
             settings,
             engine,
         })
@@ -324,6 +334,13 @@ impl SceneRenderer {
         self.engine.cached_mesh_pipeline_count()
     }
 
+    /// Return the culling counts if the last presented frame used this scene.
+    pub fn primitive_visibility(&self, scene: SceneId) -> Option<PrimitiveVisibility> {
+        self.last_primitive_visibility
+            .filter(|&(last_scene, _)| last_scene == scene)
+            .map(|(_, visibility)| visibility)
+    }
+
     pub fn memory_info(&self) -> String {
         self.engine.device().get_memory_info()
     }
@@ -398,7 +415,7 @@ impl SceneRenderer {
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {
             for (mesh, result) in meshes.iter_mut().zip(&mut self.mesh_draws).filter(|(mesh, _)| mesh.enabled) {
-                scope.execute(|| *result = Some(mesh.render(engine, irradiance, prefiltered, brdf)));
+                scope.execute(|| *result = Some(mesh.render_visible(engine, irradiance, prefiltered, brdf)));
             }
             if let Some((skybox, cubemap)) = skybox {
                 let result = &mut skybox_draw;
@@ -413,6 +430,14 @@ impl SceneRenderer {
             None
         });
 
+        let mut visibility = PrimitiveVisibility::default();
+        for (mesh, draw) in meshes.iter().zip(&self.mesh_draws) {
+            visibility.total += mesh.primitive_count();
+            // Only scheduled meshes ran culling and refreshed their visible indices.
+            if draw.is_some() {
+                visibility.visible += mesh.visible_primitive_count();
+            }
+        }
         let prepared = meshes
             .iter()
             .zip(&self.mesh_draws)
@@ -422,6 +447,7 @@ impl SceneRenderer {
             .mesh_draws
             .drain(..)
             .flatten()
+            .filter_map(Result::transpose)
             .chain(skybox_draw)
             .chain(blended.transpose())
             .chain(overlay_draw)
@@ -433,7 +459,10 @@ impl SceneRenderer {
                 }
             });
         match self.engine.submit_draw_commands_with_clear(draws, clear_color)? {
-            true => Ok(FrameOutcome::Presented),
+            true => {
+                self.last_primitive_visibility = Some((frame.scene, visibility));
+                Ok(FrameOutcome::Presented)
+            }
             false => Ok(FrameOutcome::Skipped),
         }
     }

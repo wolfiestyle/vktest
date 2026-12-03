@@ -394,25 +394,33 @@ impl<V: VertexInput> MeshRenderer<V> {
     pub fn render(
         &mut self, engine: &VulkanEngine, submeshes: &[MeshRenderData], irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<DrawPayload> {
+        self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut)
+    }
+
+    pub(crate) fn render_draws<'a>(
+        &mut self, engine: &VulkanEngine, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone, irrmap: &Texture, prefmap: &Texture,
+        brdf_lut: &Texture,
+    ) -> VulkanResult<DrawPayload> {
         if submeshes
-            .iter()
+            .clone()
             .any(|primitive| !self.pipelines.contains_key(&primitive.pipeline_key()))
         {
             return Err(VkError::InvalidArgument(
                 "mesh draw uses a topology, shading, and alpha mode combination without a pipeline",
             ));
         }
-        if self.geometry.extra_uv_buffer.is_none() && submeshes.iter().any(|draw| draw.material_data.extra_uv_count != 0) {
+        if self.geometry.extra_uv_buffer.is_none() && submeshes.clone().any(|draw| draw.material_data.extra_uv_count != 0) {
             return Err(VkError::InvalidArgument("mesh draw uses extra UVs without a UV buffer"));
         }
-        if !submeshes.is_empty() {
+        let has_draws = submeshes.clone().next().is_some();
+        if has_draws {
             self.prepare_draws(engine)?;
         }
 
         let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
-        if !submeshes.is_empty() {
-            let name = if submeshes.iter().any(|draw| draw.alpha_mode == MeshAlphaMode::Blend) {
+        if has_draws {
+            let name = if submeshes.clone().any(|draw| draw.alpha_mode == MeshAlphaMode::Blend) {
                 c"Mesh geometry"
             } else {
                 c"Opaque and masked geometry"
