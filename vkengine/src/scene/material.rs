@@ -1,3 +1,4 @@
+use crate::model::TextureId;
 use crate::renderer::MaterialUvTransforms;
 use crate::{CreateFromInfo, Texture, VkBuffer, VkError, VkOwned, VulkanEngine, VulkanResult};
 use ash::vk;
@@ -15,7 +16,7 @@ pub struct ModelResources {
 pub(crate) struct MaterialBindings<'a> {
     pub name: &'a str,
     pub uv_transforms: MaterialUvTransforms,
-    pub images: [Option<vk::DescriptorImageInfo>; 5],
+    pub textures: [Option<TextureId>; 5],
 }
 
 impl ModelResources {
@@ -68,7 +69,12 @@ impl ModelResources {
                 offset: index as u64 * stride,
                 range: transform_size,
             };
-            engine.write_pbr_descriptors(descriptor, binding.images.each_ref().map(Option::as_ref), &transform_info);
+            let images = binding.textures.map(|id| id.map(|id| &textures[id.0].info));
+            // SAFETY: This set was allocated above with the engine's PBR layout and has
+            // never been bound. Model upload creates these sampled textures and their
+            // samplers on this device. This owner retains the pool, textures, defaults,
+            // and uniform buffer. Its aligned stride keeps each uniform range in bounds.
+            unsafe { engine.write_pbr_descriptors(descriptor, images, &transform_info) };
             device.debug(|d| unsafe { d.set_object_name(descriptor, &format!("Descriptor material {}", binding.name)) });
         }
         Ok(Self {

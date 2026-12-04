@@ -168,7 +168,7 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
                 uv_transforms: MaterialUvTransforms::from_affines(
                     slots.map(|binding| binding.map_or(Affine2::IDENTITY, |binding| binding.transform)),
                 ),
-                images: slots.map(|binding| binding.map(|binding| textures[binding.texture.0].info)),
+                textures: slots.map(|binding| binding.map(|binding| binding.texture)),
             }
         })
         .collect();

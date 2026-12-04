@@ -2,7 +2,7 @@ use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, VkBuffer, VulkanDevice};
 use crate::instance::DeviceSelection;
-use crate::renderer::{LightData, MaterialUvTransforms, MeshPipelineCache};
+use crate::renderer::{LightData, MeshPipelineCache};
 use crate::swapchain::Swapchain;
 use crate::texture::Texture;
 use crate::types::{ErrorDescription, VkError, VulkanResult};
@@ -44,7 +44,6 @@ pub struct VulkanEngine {
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
     pub(crate) mesh_pipelines: Mutex<MeshPipelineCache>,
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
-    pub(crate) default_uv_transforms: Arc<VkBuffer>,
     prev_frame_time: Instant,
     last_frame_time: Instant,
     cpu_time_start: Instant,
@@ -118,9 +117,6 @@ impl VulkanEngine {
         // SAFETY: An empty cache has no initial-data pointer or external handles.
         let pipeline_cache = unsafe { info.create_owned(&device) }?;
         let image_desc_layout = Self::pbr_descriptor_layout(&device)?;
-        let mut default_uv_transforms =
-            device.allocate_cpu_buffer(size_of::<MaterialUvTransforms>() as _, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        default_uv_transforms.map()?.write_object(&MaterialUvTransforms::IDENTITY, 0);
 
         let camera = Camera::default();
         let now = Instant::now();
@@ -147,7 +143,6 @@ impl VulkanEngine {
             pipeline_cache,
             mesh_pipelines: Default::default(),
             pbr_desc_layout: image_desc_layout,
-            default_uv_transforms: Arc::new(default_uv_transforms),
             prev_frame_time: now,
             last_frame_time: now,
             cpu_time_start: now,
@@ -353,19 +348,20 @@ impl VulkanEngine {
         )
     }
 
-    pub fn write_pbr_descriptor_set(
-        &self, descriptor: vk::DescriptorSet, color: Option<&vk::DescriptorImageInfo>, metal_rough: Option<&vk::DescriptorImageInfo>,
-        normal: Option<&vk::DescriptorImageInfo>, emissive: Option<&vk::DescriptorImageInfo>, occlusion: Option<&vk::DescriptorImageInfo>,
-    ) {
-        let transform_info = vk::DescriptorBufferInfo {
-            buffer: self.default_uv_transforms.handle(),
-            offset: 0,
-            range: size_of::<MaterialUvTransforms>() as _,
-        };
-        self.write_pbr_descriptors(descriptor, [color, metal_rough, normal, emissive, occlusion], &transform_info);
-    }
-
-    pub(crate) fn write_pbr_descriptors(
+    /// Writes the PBR material bindings, using engine defaults for omitted textures.
+    ///
+    /// # Safety
+    /// `descriptor` must be a live set allocated on this device with the layout returned by
+    /// `pbr_desc_layout`. The caller must synchronize host access to the set, ensure no pending
+    /// GPU work uses it, and account for any recorded command buffers invalidated by the update.
+    ///
+    /// Each supplied image descriptor must contain a valid sampled view and compatible sampler
+    /// from this device. The image subresources must be in the specified layout when accessed.
+    /// `transforms` must describe a live uniform buffer from this device with a valid,
+    /// aligned offset and range for the UV transforms. Keep the set, its pool, and all referenced
+    /// resources, including any engine defaults, valid through GPU completion.
+    #[cfg(feature = "scene")]
+    pub(crate) unsafe fn write_pbr_descriptors(
         &self, descriptor: vk::DescriptorSet, images: [Option<&vk::DescriptorImageInfo>; 5], transforms: &vk::DescriptorBufferInfo,
     ) {
         let [color, metal_rough, normal, emissive, occlusion] = images;
@@ -401,6 +397,8 @@ impl VulkanEngine {
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(slice::from_ref(transforms)),
         ];
+        // SAFETY: The caller supplies valid handles and exclusive access to the set.
+        // The writes borrow the descriptor info for the duration of the update.
         unsafe {
             self.device.update_descriptor_sets(&desc_writes, &[]);
         }

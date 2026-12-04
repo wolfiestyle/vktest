@@ -441,10 +441,6 @@ impl<V: VertexInput> MeshRenderer<V> {
     {
         let mut payload = self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut)?;
         payload.retain(material_owner);
-        // write_pbr_descriptor_set fills omitted bindings from the engine defaults.
-        payload.retain(engine.default_texture.storage.clone());
-        payload.retain(engine.default_normalmap.storage.clone());
-        payload.retain(engine.default_uv_transforms.clone());
         Ok(payload)
     }
 
@@ -907,6 +903,7 @@ impl MaterialData {
 }
 
 // Match the std140 UvTransform and MaterialUvTransforms in pbr.vert.glsl.
+#[cfg(feature = "scene")]
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct UvTransform {
@@ -914,13 +911,8 @@ struct UvTransform {
     v: Vec4,
 }
 
+#[cfg(feature = "scene")]
 impl UvTransform {
-    const IDENTITY: Self = Self {
-        u: Vec4::new(1.0, 0.0, 0.0, 0.0),
-        v: Vec4::new(0.0, 1.0, 0.0, 0.0),
-    };
-
-    #[cfg(feature = "scene")]
     fn from_affine(transform: glam::Affine2) -> Self {
         let [ux, vx] = transform.matrix2.x_axis.to_array();
         let [uy, vy] = transform.matrix2.y_axis.to_array();
@@ -932,6 +924,7 @@ impl UvTransform {
     }
 }
 
+#[cfg(feature = "scene")]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub(crate) struct MaterialUvTransforms {
@@ -942,16 +935,8 @@ pub(crate) struct MaterialUvTransforms {
     occlusion: UvTransform,
 }
 
+#[cfg(feature = "scene")]
 impl MaterialUvTransforms {
-    pub(crate) const IDENTITY: Self = Self {
-        base_color: UvTransform::IDENTITY,
-        metallic_roughness: UvTransform::IDENTITY,
-        normal: UvTransform::IDENTITY,
-        emissive: UvTransform::IDENTITY,
-        occlusion: UvTransform::IDENTITY,
-    };
-
-    #[cfg(feature = "scene")]
     pub(crate) fn from_affines([base_color, metallic_roughness, normal, emissive, occlusion]: [glam::Affine2; 5]) -> Self {
         Self {
             base_color: UvTransform::from_affine(base_color),
