@@ -8,12 +8,20 @@ use crate::model::{
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{FormatInfo, ImageData, MaterialData, MeshRenderData, MeshShading, PackedUvSets, Texture, VkError, VulkanEngine, VulkanResult};
 use ash::vk;
-use glam::{Affine2, Vec3};
+use glam::Affine2;
 use std::sync::Arc;
 
 pub(super) struct ModelAssets {
     _meshes: Vec<Arc<UploadedMesh>>,
     _resources: Arc<ModelResources>,
+}
+
+impl SceneModel {
+    /// Upload native scenes using an existing engine.
+    pub fn from_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Self> {
+        let (scenes, _) = upload_model(engine, data)?;
+        Ok(scenes)
+    }
 }
 
 pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<(SceneModel, ModelAssets)> {
@@ -93,7 +101,9 @@ fn upload_mesh(
     Ok(Arc::new(UploadedMesh::new(geometry, primitives, Arc::clone(resources))))
 }
 
-fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc, descriptor: vk::DescriptorSet) -> VulkanResult<MeshRenderData> {
+pub(crate) fn resolve_draw(
+    primitive: &MeshPrimitive, material: &MaterialDesc, descriptor: vk::DescriptorSet,
+) -> VulkanResult<MeshRenderData> {
     let topology = match primitive.topology {
         PrimitiveTopology::Points => vk::PrimitiveTopology::POINT_LIST,
         PrimitiveTopology::Lines => vk::PrimitiveTopology::LINE_LIST,
@@ -105,21 +115,13 @@ fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc, descriptor: 
         MeshShading::Unlit
     };
     let uvs = primitive.uvs;
-    let mut material_data = MaterialData {
-        base_color: material.base_color,
-        base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
-        normal_scale: material.normal_scale,
-        emissive: material.emissive,
-        alpha_cutoff: material.alpha_cutoff,
-        uv_sets: PackedUvSets::from_selectors([uvs.base_color, uvs.metallic_roughness, uvs.normal, uvs.emissive, uvs.occlusion])?,
-        ..MaterialData::default()
-    };
+    let uv_sets = PackedUvSets::from_selectors([uvs.base_color, uvs.metallic_roughness, uvs.normal, uvs.emissive, uvs.occlusion])?;
+    let mut material_data = MaterialData::from_desc(material, uv_sets);
     if uvs.extra_count != 0 {
         material_data.extra_uv_offset = uvs.extra_offset;
         material_data.extra_uv_count = uvs.extra_count;
         material_data.extra_uv_base_vertex = primitive.vertices.start;
     }
-    material_data.set_double_sided(material.double_sided);
     material_data.set_normal_map_enabled(shading == MeshShading::Pbr && material.normal_texture.is_some() && primitive.has_tangents);
     material_data.set_unlit_emissive_enabled(material.shading != MeshShading::Unlit);
     Ok(MeshRenderData {
@@ -134,7 +136,7 @@ fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc, descriptor: 
     })
 }
 
-fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<ModelResources> {
+pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<ModelResources> {
     let mut usage = vec![[false; 2]; data.textures.len()];
     for material in &data.materials {
         for (texture, srgb) in material.texture_bindings().into_iter().zip([true, false, false, true, false]) {
@@ -165,24 +167,36 @@ fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Mod
             }
         })
         .collect();
-    ModelResources::new(engine, textures, Vec::new(), &bindings)
+    ModelResources::new(engine, textures, &bindings)
 }
 
-fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2]) -> VulkanResult<Texture> {
+pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2]) -> VulkanResult<Texture> {
     let sampler = engine.get_sampler(data.sampler)?;
     let device = engine.device();
     let pixels = match &data.source {
         TextureSource::Pixels(pixels) => pixels,
-        TextureSource::BasisKtx2 { bytes, fallback } => {
+        TextureSource::BasisKtx2 {
+            bytes,
+            fallback,
+            expected_srgb,
+        } => {
             if linear && srgb {
                 return Err(VkError::ModelTexture {
                     texture: id,
                     reason: "use separate textures for linear and sRGB bindings".into(),
                 });
             }
-            match BasisUpload::prepare(device, bytes, (linear || srgb).then_some(srgb)) {
+            match BasisUpload::prepare(device, bytes, (linear || srgb).then_some(srgb).or(*expected_srgb)) {
                 Ok(upload) => return upload.upload(device, sampler),
-                Err(reason) => fallback.as_ref().ok_or(VkError::ModelTexture { texture: id, reason })?,
+                Err(reason) => {
+                    let error = VkError::ModelTexture { texture: id, reason };
+                    if let Some(pixels) = fallback.as_ref() {
+                        eprintln!("{error}. Using the decoded texture fallback.");
+                        pixels
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
         }
     };
@@ -192,15 +206,15 @@ fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, [lin
         bytes,
         options,
     } = pixels;
-    if !options.gen_mipmaps || *size == [1, 1] {
-        return Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], sampler, options.swizzle);
-    }
     let block = FormatInfo::try_from(*format)?.block_extent;
     if block.width != 1 || block.height != 1 {
-        return Err(VkError::ModelTexture {
-            texture: id,
-            reason: "cannot generate mipmaps from compressed pixels".into(),
-        });
+        if options.gen_mipmaps && *size != [1, 1] {
+            return Err(VkError::ModelTexture {
+                texture: id,
+                reason: "cannot generate mipmaps from compressed pixels".into(),
+            });
+        }
+        return Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], sampler, options.swizzle);
     }
     Texture::new(device, (*size).into(), *format, ImageData::Single(bytes), sampler, *options)
 }

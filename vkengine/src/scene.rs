@@ -4,7 +4,7 @@ pub(crate) mod basis_texture;
 mod frustum;
 pub(crate) mod material;
 mod mesh;
-mod upload;
+pub(crate) mod upload;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,7 +141,7 @@ pub struct SceneMeshMut<'a> {
 
 struct RegisteredModel {
     rendered: SceneModel,
-    _assets: Option<ModelAssets>,
+    _assets: ModelAssets,
 }
 
 struct Environment {
@@ -219,15 +219,7 @@ impl SceneRenderer {
     /// Validate and upload a native asset package and its scenes.
     pub fn upload_model(&mut self, data: &ModelData) -> VulkanResult<ModelId> {
         let (rendered, assets) = upload::upload_model(&self.engine, data)?;
-        Ok(self.register_model(RegisteredModel {
-            rendered,
-            _assets: Some(assets),
-        }))
-    }
-
-    #[cfg(feature = "gltf")]
-    pub(crate) fn register_gltf_model(&mut self, rendered: SceneModel) -> ModelId {
-        self.register_model(RegisteredModel { rendered, _assets: None })
+        Ok(self.register_model(RegisteredModel { rendered, _assets: assets }))
     }
 
     fn register_model(&mut self, model: RegisteredModel) -> ModelId {
@@ -237,11 +229,6 @@ impl SceneRenderer {
         };
         self.models.push(model);
         id
-    }
-
-    #[cfg(feature = "gltf")]
-    pub(crate) fn engine(&self) -> &VulkanEngine {
-        &self.engine
     }
 
     pub fn scenes(&self, model: ModelId) -> VulkanResult<&[Scene]> {

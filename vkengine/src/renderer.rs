@@ -797,6 +797,21 @@ pub struct MaterialData {
 }
 
 impl MaterialData {
+    #[cfg(feature = "scene")]
+    pub(crate) fn from_desc(material: &crate::model::MaterialDesc, uv_sets: PackedUvSets) -> Self {
+        let mut data = Self {
+            base_color: material.base_color,
+            base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
+            normal_scale: material.normal_scale,
+            emissive: material.emissive,
+            uv_sets,
+            alpha_cutoff: material.alpha_cutoff,
+            ..Self::default()
+        };
+        data.set_double_sided(material.double_sided);
+        data
+    }
+
     pub fn set_normal_map_enabled(&mut self, enabled: bool) {
         self.shading_flags.set_disable_normal_map(!enabled);
     }
@@ -874,20 +889,6 @@ impl MaterialUvTransforms {
             emissive: UvTransform::from_affine(emissive),
             occlusion: UvTransform::from_affine(occlusion),
         }
-    }
-
-    #[cfg(feature = "gltf")]
-    pub(crate) fn from_gltf(material: &gltf_import::Material) -> Self {
-        Self::from_affines(
-            [
-                material.color_tex,
-                material.metallic_roughness_tex,
-                material.normal_tex,
-                material.emissive_tex,
-                material.occlusion_tex,
-            ]
-            .map(|binding| binding.map_or(glam::Affine2::IDENTITY, |texture| texture.transform.affine())),
-        )
     }
 }
 
@@ -1016,8 +1017,6 @@ struct SkyboxParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "gltf")]
-    use gltf_import::{Material, TextureInfo};
 
     #[test]
     fn material_draw_flags_have_separate_push_constant_offsets() {
@@ -1057,21 +1056,12 @@ mod tests {
         assert_eq!(material.uv_sets.into_bits(), u32::MAX);
     }
 
-    #[cfg(feature = "gltf")]
+    #[cfg(feature = "scene")]
     #[test]
     fn packs_mirrored_rotated_uvs_into_their_material_slot() {
-        let material = Material {
-            occlusion_tex: Some(TextureInfo {
-                transform: gltf_import::UvTransform {
-                    offset: [0.1, 0.2],
-                    rotation: std::f32::consts::FRAC_PI_2,
-                    scale: [-2.0, 3.0],
-                },
-                ..TextureInfo::new(9, 1)
-            }),
-            ..Material::DEFAULT
-        };
-        let transforms = MaterialUvTransforms::from_gltf(&material);
+        let mut slots = [glam::Affine2::IDENTITY; 5];
+        slots[4] = glam::Affine2::from_scale_angle_translation([-2.0, 3.0].into(), -std::f32::consts::FRAC_PI_2, [0.1, 0.2].into());
+        let transforms = MaterialUvTransforms::from_affines(slots);
         assert_eq!(size_of::<MaterialUvTransforms>(), 5 * 32);
 
         let uv = Vec4::new(0.25, 0.5, 1.0, 0.0);

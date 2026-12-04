@@ -22,7 +22,7 @@ image = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, features = ["std"] }
 inline-spirv = { workspace = true }
 glam = { workspace = true, features = ["bytemuck"] }
-bytemuck = { workspace = true }
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 bytemuck_derive = { workspace = true }
 gpu-allocator = { workspace = true, features = ["vulkan"] }
 thiserror = { workspace = true }

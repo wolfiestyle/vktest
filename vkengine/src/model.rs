@@ -237,6 +237,8 @@ pub enum TextureSource {
     BasisKtx2 {
         bytes: Vec<u8>,
         fallback: Option<TexturePixels>,
+        /// Expected transfer function when there is no material binding to infer it from.
+        expected_srgb: Option<bool>,
     },
 }
 

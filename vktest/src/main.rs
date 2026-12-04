@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 use vkengine::gltf::import::GltfData;
 use vkengine::gui::egui;
+use vkengine::model::ModelData;
 use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, SceneRenderer, SkyboxView};
 use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightType, VkError};
 use winit::dpi::PhysicalSize;
@@ -30,6 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         gltf.cameras.len(),
         gltf.lights.len(),
     );
+    let data = ModelData::try_from(gltf)?;
 
     let event_loop = EventLoop::new()?;
     #[allow(deprecated)]
@@ -42,9 +44,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut settings = args.render_settings();
     let mut renderer = SceneRenderer::new_with_settings(&window, "vulkan test", Default::default(), settings)?;
-    let model = renderer.upload_gltf(&gltf)?;
+    let model = renderer.upload_model(&data)?;
     println!("mesh pipeline variants: {}", renderer.cached_mesh_pipeline_count());
-    drop(gltf);
+    drop(data);
 
     let mut cur_scene = match args.scene {
         Some(index) => renderer.scene_id(model, index)?,

@@ -110,68 +110,17 @@ impl Texture {
     pub fn from_dynamicimage(
         device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: vk::Sampler,
     ) -> VulkanResult<Texture> {
-        use image::DynamicImage::*;
-
-        let rgba8_format = if is_srgb {
-            vk::Format::R8G8B8A8_SRGB
-        } else {
-            vk::Format::R8G8B8A8_UNORM
-        };
-        let luma_swizzle = vk::ComponentMapping {
-            r: vk::ComponentSwizzle::R,
-            g: vk::ComponentSwizzle::R,
-            b: vk::ComponentSwizzle::R,
-            a: vk::ComponentSwizzle::ONE,
-        };
-        let luma_alpha_swizzle = vk::ComponentMapping {
-            a: vk::ComponentSwizzle::G,
-            ..luma_swizzle
-        };
-        let temp8;
-        let temp16;
-        let temp32;
-
-        let (bytes, format, swizzle): (&[u8], _, _) = match image {
-            ImageLuma8(img) => {
-                let format = if is_srgb { vk::Format::R8_SRGB } else { vk::Format::R8_UNORM };
-                (img.as_raw(), format, Some(luma_swizzle))
-            }
-            ImageLumaA8(_) if is_srgb => {
-                // Store alpha in RGBA's linear alpha channel.
-                temp8 = image.to_rgba8().into_raw();
-                (&temp8, rgba8_format, None)
-            }
-            ImageLumaA8(img) => (img.as_raw(), vk::Format::R8G8_UNORM, Some(luma_alpha_swizzle)),
-            ImageRgba8(img) => (img.as_raw(), rgba8_format, None),
-            ImageLuma16(img) => (bytemuck::cast_slice(img.as_raw()), vk::Format::R16_UNORM, Some(luma_swizzle)),
-            ImageLumaA16(img) => (
-                bytemuck::cast_slice(img.as_raw()),
-                vk::Format::R16G16_UNORM,
-                Some(luma_alpha_swizzle),
-            ),
-            ImageRgb16(_) => {
-                temp16 = image.to_rgba16().into_raw();
-                (bytemuck::cast_slice(&temp16), vk::Format::R16G16B16A16_UNORM, None)
-            }
-            ImageRgba16(img) => (bytemuck::cast_slice(img.as_raw()), vk::Format::R16G16B16A16_UNORM, None),
-            ImageRgb32F(_) => {
-                temp32 = image.to_rgba32f().into_raw();
-                (bytemuck::cast_slice(&temp32), vk::Format::R32G32B32A32_SFLOAT, None)
-            }
-            ImageRgba32F(img) => (bytemuck::cast_slice(img.as_raw()), vk::Format::R32G32B32A32_SFLOAT, None),
-            _ => {
-                temp8 = image.to_rgba8().into_raw();
-                (&temp8, rgba8_format, None)
-            }
-        };
-
-        Texture::new(
+        let pixels = decoded_pixels(image, is_srgb);
+        Self::new(
             device,
-            [image.width(), image.height()].into(),
-            format,
-            ImageData::Single(bytes),
+            pixels.size.into(),
+            pixels.format,
+            ImageData::Single(&pixels.bytes),
             sampler,
-            TextureOptions { gen_mipmaps, swizzle },
+            TextureOptions {
+                gen_mipmaps,
+                swizzle: pixels.swizzle,
+            },
         )
     }
 
@@ -201,5 +150,92 @@ impl std::fmt::Debug for Texture {
             .field("image", &self.image)
             .field("info", &self.info)
             .finish()
+    }
+}
+
+#[cfg(feature = "image")]
+pub(crate) struct DecodedPixels<'a> {
+    pub size: [u32; 2],
+    pub format: vk::Format,
+    pub bytes: std::borrow::Cow<'a, [u8]>,
+    pub swizzle: Option<vk::ComponentMapping>,
+}
+
+#[cfg(feature = "image")]
+pub(crate) fn decoded_pixels(image: &image::DynamicImage, is_srgb: bool) -> DecodedPixels<'_> {
+    use image::DynamicImage::*;
+    use std::borrow::Cow;
+
+    let rgba8_format = if is_srgb {
+        vk::Format::R8G8B8A8_SRGB
+    } else {
+        vk::Format::R8G8B8A8_UNORM
+    };
+    let luma_swizzle = vk::ComponentMapping {
+        r: vk::ComponentSwizzle::R,
+        g: vk::ComponentSwizzle::R,
+        b: vk::ComponentSwizzle::R,
+        a: vk::ComponentSwizzle::ONE,
+    };
+    let luma_alpha_swizzle = vk::ComponentMapping {
+        a: vk::ComponentSwizzle::G,
+        ..luma_swizzle
+    };
+
+    let (bytes, format, swizzle): (Cow<'_, [u8]>, _, _) = match image {
+        ImageLuma8(img) => {
+            let format = if is_srgb { vk::Format::R8_SRGB } else { vk::Format::R8_UNORM };
+            (Cow::Borrowed(img.as_raw()), format, Some(luma_swizzle))
+        }
+        ImageLumaA8(_) if is_srgb => {
+            // Store alpha in RGBA's linear alpha channel.
+            (Cow::Owned(image.to_rgba8().into_raw()), rgba8_format, None)
+        }
+        ImageLumaA8(img) => (Cow::Borrowed(img.as_raw()), vk::Format::R8G8_UNORM, Some(luma_alpha_swizzle)),
+        ImageRgba8(img) => (Cow::Borrowed(img.as_raw()), rgba8_format, None),
+        ImageLuma16(img) => (
+            Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
+            vk::Format::R16_UNORM,
+            Some(luma_swizzle),
+        ),
+        ImageLumaA16(img) => (
+            Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
+            vk::Format::R16G16_UNORM,
+            Some(luma_alpha_swizzle),
+        ),
+        ImageRgb16(_) => {
+            let pixels = image.to_rgba16().into_raw();
+            (
+                Cow::Owned(bytemuck::cast_slice(&pixels).to_vec()),
+                vk::Format::R16G16B16A16_UNORM,
+                None,
+            )
+        }
+        ImageRgba16(img) => (
+            Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
+            vk::Format::R16G16B16A16_UNORM,
+            None,
+        ),
+        ImageRgb32F(_) => {
+            let pixels = image.to_rgba32f().into_raw();
+            (
+                Cow::Owned(bytemuck::cast_slice(&pixels).to_vec()),
+                vk::Format::R32G32B32A32_SFLOAT,
+                None,
+            )
+        }
+        ImageRgba32F(img) => (
+            Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
+            vk::Format::R32G32B32A32_SFLOAT,
+            None,
+        ),
+        _ => (Cow::Owned(image.to_rgba8().into_raw()), rgba8_format, None),
+    };
+
+    DecodedPixels {
+        size: [image.width(), image.height()],
+        format,
+        bytes,
+        swizzle,
     }
 }

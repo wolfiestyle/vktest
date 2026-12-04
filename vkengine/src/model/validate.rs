@@ -175,7 +175,7 @@ impl TextureSource {
     fn validate(&self) -> Result<(), &'static str> {
         match self {
             Self::Pixels(pixels) => pixels.validate(),
-            Self::BasisKtx2 { bytes, fallback } => {
+            Self::BasisKtx2 { bytes, fallback, .. } => {
                 if bytes.is_empty() {
                     return Err("Basis KTX2 data is empty");
                 }

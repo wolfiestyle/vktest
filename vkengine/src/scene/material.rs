@@ -18,9 +18,7 @@ pub(crate) struct MaterialBindings<'a> {
 }
 
 impl ModelResources {
-    pub(crate) fn new(
-        engine: &VulkanEngine, textures: Vec<Texture>, additional_textures: Vec<Texture>, bindings: &[MaterialBindings<'_>],
-    ) -> VulkanResult<Self> {
+    pub(crate) fn new(engine: &VulkanEngine, textures: Vec<Texture>, bindings: &[MaterialBindings<'_>]) -> VulkanResult<Self> {
         let device = engine.device();
         let count = u32::try_from(bindings.len()).map_err(|_| VkError::InvalidArgument("too many model materials"))?;
         let image_count = count
@@ -74,10 +72,15 @@ impl ModelResources {
         Ok(Self {
             desc_pool,
             _uv_transforms: uv_transforms,
-            _additional_textures: additional_textures,
+            _additional_textures: Vec::new(),
             textures,
             material_desc,
         })
+    }
+
+    #[cfg(feature = "gltf")]
+    pub(crate) fn hide_additional_textures(&mut self, count: usize) {
+        self._additional_textures = self.textures.split_off(count);
     }
 
     pub fn desc_pool(&self) -> vk::DescriptorPool {
