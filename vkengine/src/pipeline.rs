@@ -270,11 +270,15 @@ impl<'a> GraphicsPipelineBuilder<'a> {
         self
     }
 
-    pub fn build(self, engine: &VulkanEngine) -> VulkanResult<Pipeline> {
-        let layout = vk::PipelineLayoutCreateInfo::default()
+    /// # Safety
+    /// Shader modules and descriptor layouts must be live on the engine device. All layout,
+    /// specialization and pipeline state must satisfy Vulkan valid usage for that device and shaders.
+    pub unsafe fn build(self, engine: &VulkanEngine) -> VulkanResult<Pipeline> {
+        let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(self.desc_layouts)
-            .push_constant_ranges(self.push_constants)
-            .create_owned(&engine.device)?;
+            .push_constant_ranges(self.push_constants);
+        // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
+        let layout = unsafe { info.create_owned(&engine.device) }?;
         let handle = Pipeline::create_graphics_pipeline(engine, *layout, self)?;
         Ok(Pipeline { handle, layout })
     }
@@ -320,11 +324,15 @@ impl<'a> ComputePipelineBuilder<'a> {
         self
     }
 
-    pub fn build(self, engine: &VulkanEngine) -> VulkanResult<Pipeline> {
-        let layout = vk::PipelineLayoutCreateInfo::default()
+    /// # Safety
+    /// Shader modules and descriptor layouts must be live on the engine device. All layout,
+    /// specialization and pipeline state must satisfy Vulkan valid usage for that device and shaders.
+    pub unsafe fn build(self, engine: &VulkanEngine) -> VulkanResult<Pipeline> {
+        let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(self.desc_layouts)
-            .push_constant_ranges(self.push_constants)
-            .create_owned(&engine.device)?;
+            .push_constant_ranges(self.push_constants);
+        // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
+        let layout = unsafe { info.create_owned(&engine.device) }?;
         let handle = Pipeline::create_compute_pipeline(engine, *layout, self)?;
         Ok(Pipeline { handle, layout })
     }
@@ -375,9 +383,15 @@ pub struct Shader {
 }
 
 impl Shader {
-    pub fn new(device: &Arc<VulkanDevice>, vert_spv: &[u32], frag_spv: &[u32]) -> VulkanResult<Self> {
-        let vert = vk::ShaderModuleCreateInfo::default().code(vert_spv).create_owned(device)?;
-        let frag = vk::ShaderModuleCreateInfo::default().code(frag_spv).create_owned(device)?;
+    /// # Safety
+    /// Both slices must contain valid SPIR-V modules using capabilities enabled on this device.
+    pub unsafe fn new(device: &Arc<VulkanDevice>, vert_spv: &[u32], frag_spv: &[u32]) -> VulkanResult<Self> {
+        let info = vk::ShaderModuleCreateInfo::default().code(vert_spv);
+        // SAFETY: The slice supplies the pointer and size; the caller guarantees shader validity.
+        let vert = unsafe { info.create_owned(device) }?;
+        let info = vk::ShaderModuleCreateInfo::default().code(frag_spv);
+        // SAFETY: The slice supplies the pointer and size; the caller guarantees shader validity.
+        let frag = unsafe { info.create_owned(device) }?;
         Ok(Self { vert, frag })
     }
 

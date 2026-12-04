@@ -9,7 +9,6 @@ use crate::types::{ErrorDescription, VkError, VulkanResult, WindowSize};
 use ash::vk;
 use glam::{Mat4, UVec2};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::slice;
 use std::sync::{Arc, Mutex};
@@ -37,7 +36,6 @@ pub struct VulkanEngine {
     pub(crate) mesh_pipelines: Mutex<MeshPipelineCache>,
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     default_uv_transforms: VkBuffer,
-    samplers: Mutex<HashMap<SamplerOptions, VkOwned<vk::Sampler>>>,
     prev_frame_time: Instant,
     last_frame_time: Instant,
     cpu_time_start: Instant,
@@ -97,7 +95,9 @@ impl VulkanEngine {
         )?;
 
         // TODO: save/load cache data
-        let pipeline_cache = vk::PipelineCacheCreateInfo::default().create_owned(&device)?;
+        let info = vk::PipelineCacheCreateInfo::default();
+        // SAFETY: An empty cache has no initial-data pointer or external handles.
+        let pipeline_cache = unsafe { info.create_owned(&device) }?;
         let image_desc_layout = Self::pbr_descriptor_layout(&device)?;
         let mut default_uv_transforms =
             device.allocate_cpu_buffer(size_of::<MaterialUvTransforms>() as _, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
@@ -124,7 +124,6 @@ impl VulkanEngine {
             current_frame: 0,
             default_texture,
             default_normalmap,
-            samplers: Default::default(),
             pipeline_cache,
             mesh_pipelines: Default::default(),
             pbr_desc_layout: image_desc_layout,
@@ -150,45 +149,46 @@ impl VulkanEngine {
     }
 
     fn pbr_descriptor_layout(device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<vk::DescriptorSetLayout>> {
-        let desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
-            .bindings(&[
-                // color
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                // metallic roughness
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                // normal
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(2)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                // emissive
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(3)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                // occlusion
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(4)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(5)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX),
-            ])
-            .create_owned(device)?;
+        let bindings = [
+            // color
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // metallic roughness
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // normal
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // emissive
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // occlusion
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+        ];
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: The binding slice contains distinct binding numbers and no immutable sampler pointers.
+        let desc_layout = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*desc_layout, "PBR desc layout"));
         Ok(desc_layout)
     }
@@ -316,18 +316,8 @@ impl VulkanEngine {
         Duration::from_nanos((self.gpu_time as f64 * self.device.dev_info.timestamp_period as f64) as u64)
     }
 
-    pub fn get_sampler(&self, mut params: SamplerOptions) -> VulkanResult<vk::Sampler> {
-        use std::collections::hash_map::Entry;
-        if let Some(aniso) = &mut params.anisotropy {
-            *aniso = (*aniso).min(self.device.dev_info.max_aniso as u8);
-        }
-        match self.samplers.lock().unwrap().entry(params) {
-            Entry::Occupied(entry) => Ok(**entry.get()),
-            Entry::Vacant(entry) => {
-                let sampler = params.create_sampler(&self.device)?;
-                Ok(**entry.insert(sampler))
-            }
-        }
+    pub fn get_sampler(&self, params: SamplerOptions) -> VulkanResult<vk::Sampler> {
+        self.device.get_sampler(params)
     }
 
     pub fn create_cubemap(&self, width: u32, height: u32, cube_data: CubeData) -> VulkanResult<Texture> {
@@ -699,17 +689,19 @@ impl CmdBufferRing {
     }
 
     fn new_with_level(device: &Arc<VulkanDevice>, level: vk::CommandBufferLevel) -> VulkanResult<Self> {
-        let pool = vk::CommandPoolCreateInfo::default()
+        let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-            .queue_family_index(device.dev_info.graphics_idx)
-            .create_owned(device)?;
+            .queue_family_index(device.dev_info.graphics_idx);
+        // SAFETY: The pool uses the graphics family selected at device creation.
+        let pool = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*pool, "CmdBufferRing pool"));
         // we use N + 1 command buffers so we can write on them right away without waiting for the previous frame
-        let buffers = vk::CommandBufferAllocateInfo::default()
+        let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(*pool)
             .level(level)
-            .command_buffer_count(QUEUE_DEPTH as u32 + 1)
-            .create(device)?;
+            .command_buffer_count(QUEUE_DEPTH as u32 + 1);
+        // SAFETY: The freshly created pool belongs to this device and is exclusively accessed.
+        let buffers = unsafe { info.create(device) }?;
         let buffers = buffers.try_into().unwrap();
         Ok(Self { pool, buffers })
     }
@@ -842,15 +834,18 @@ struct FrameState {
 
 impl FrameState {
     fn new(device: &Arc<VulkanDevice>) -> VulkanResult<Self> {
-        let image_avail_sem = vk::SemaphoreCreateInfo::default().create_owned(device)?;
+        let info = vk::SemaphoreCreateInfo::default();
+        // SAFETY: The default info creates a binary semaphore with no dependencies.
+        let image_avail_sem = unsafe { info.create_owned(device) }?;
         let mut timeline_info = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-        let in_flight_sem = vk::SemaphoreCreateInfo::default()
-            .push_next(&mut timeline_info)
-            .create_owned(device)?;
-        let time_query = vk::QueryPoolCreateInfo::default()
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_info);
+        // SAFETY: Timeline semaphores are enabled and the chained type info is live.
+        let in_flight_sem = unsafe { info.create_owned(device) }?;
+        let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(2)
-            .create_owned(device)?;
+            .query_count(2);
+        // SAFETY: The timestamp pool requests two slots and has no external dependencies.
+        let time_query = unsafe { info.create_owned(device) }?;
         unsafe {
             device.reset_query_pool(*time_query, 0, 2);
         }
@@ -912,8 +907,24 @@ pub struct SamplerOptions {
 }
 
 impl SamplerOptions {
-    fn create_sampler(&self, device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<vk::Sampler>> {
-        vk::SamplerCreateInfo::default()
+    pub(crate) fn create_sampler(&self, device: &VulkanDevice) -> VulkanResult<vk::Sampler> {
+        if ![self.mag_filter, self.min_filter]
+            .into_iter()
+            .all(|f| matches!(f, vk::Filter::NEAREST | vk::Filter::LINEAR))
+            || (self.mipmapping && !matches!(self.mipmap_mode, vk::SamplerMipmapMode::NEAREST | vk::SamplerMipmapMode::LINEAR))
+            || ![self.wrap_u, self.wrap_v].into_iter().all(|mode| {
+                matches!(
+                    mode,
+                    vk::SamplerAddressMode::REPEAT
+                        | vk::SamplerAddressMode::MIRRORED_REPEAT
+                        | vk::SamplerAddressMode::CLAMP_TO_EDGE
+                        | vk::SamplerAddressMode::CLAMP_TO_BORDER
+                )
+            })
+        {
+            return Err(VkError::InvalidArgument("unsupported sampler options"));
+        }
+        let info = vk::SamplerCreateInfo::default()
             .mag_filter(self.mag_filter)
             .min_filter(self.min_filter)
             .address_mode_u(self.wrap_u)
@@ -932,8 +943,9 @@ impl SamplerOptions {
                 self.mipmap_mode
             } else {
                 vk::SamplerMipmapMode::NEAREST
-            })
-            .create_owned(device)
+            });
+        // SAFETY: Filter and address modes are checked above and get_sampler clamps enabled anisotropy.
+        unsafe { info.create(device) }
     }
 }
 

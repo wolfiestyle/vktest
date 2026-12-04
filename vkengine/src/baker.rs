@@ -53,55 +53,59 @@ impl Baker {
 
     fn create_irrmap_pipeline(engine: &VulkanEngine) -> VulkanResult<(Pipeline, VkOwned<vk::DescriptorSetLayout>)> {
         let device = &engine.device;
-        let irrmap_shader = vk::ShaderModuleCreateInfo::default()
-            .code(include_spirv!("src/shaders/irrmap.comp.glsl", comp, glsl))
-            .create_owned(device)?;
+        let info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/irrmap.comp.glsl", comp, glsl));
+        // SAFETY: The embedded compute shader was compiled to SPIR-V at build time.
+        let irrmap_shader = unsafe { info.create_owned(device) }?;
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
-        let desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .immutable_samplers(slice::from_ref(&sampler)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            ])
-            .create_owned(device)?;
+            .bindings(&bindings);
+        // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
+        let desc_layout = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*desc_layout, "Baker irrmap desc layout"));
-        let irrmap_pipeline = Pipeline::builder_compute(*irrmap_shader)
-            .descriptor_layout(&desc_layout)
-            .build(engine)?;
+        let builder = Pipeline::builder_compute(*irrmap_shader).descriptor_layout(&desc_layout);
+        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+        let irrmap_pipeline = unsafe { builder.build(engine) }?;
         Ok((irrmap_pipeline, desc_layout))
     }
 
     fn create_prefilter_pipeline(engine: &VulkanEngine) -> VulkanResult<(Pipeline, VkOwned<vk::DescriptorSetLayout>)> {
         let device = &engine.device;
-        let prefilter_shader = vk::ShaderModuleCreateInfo::default()
-            .code(include_spirv!("src/shaders/prefilter.comp.glsl", comp, glsl))
-            .create_owned(device)?;
+        let info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/prefilter.comp.glsl", comp, glsl));
+        // SAFETY: The embedded compute shader was compiled to SPIR-V at build time.
+        let prefilter_shader = unsafe { info.create_owned(device) }?;
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
-        let desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .immutable_samplers(slice::from_ref(&sampler)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            ])
-            .create_owned(device)?;
+            .bindings(&bindings);
+        // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
+        let desc_layout = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*desc_layout, "Baker prefilter desc layout"));
         let push_constants = vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::COMPUTE,
@@ -113,64 +117,69 @@ impl Baker {
             offset: 0,
             size: size_of::<u32>(),
         };
-        let prefilter_pipeline = Pipeline::builder_compute(*prefilter_shader)
+        let builder = Pipeline::builder_compute(*prefilter_shader)
             .descriptor_layout(&desc_layout)
-            .push_constants(&[push_constants])
-            .spec_constants(slice::from_ref(&spec_constants), bytemuck::bytes_of(&PREFILTERED_MIP_LEVELS))
-            .build(engine)?;
+            .push_constants(slice::from_ref(&push_constants))
+            .spec_constants(slice::from_ref(&spec_constants), bytemuck::bytes_of(&PREFILTERED_MIP_LEVELS));
+        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+        let prefilter_pipeline = unsafe { builder.build(engine) }?;
         Ok((prefilter_pipeline, desc_layout))
     }
 
     fn create_brdf_lut_pipeline(engine: &VulkanEngine) -> VulkanResult<(Pipeline, VkOwned<vk::DescriptorSetLayout>)> {
         let device = &engine.device;
-        let brdf_shader = vk::ShaderModuleCreateInfo::default()
-            .code(include_spirv!("src/shaders/brdf_lut.comp.glsl", comp, glsl))
-            .create_owned(device)?;
-        let desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
+        let info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/brdf_lut.comp.glsl", comp, glsl));
+        // SAFETY: The embedded compute shader was compiled to SPIR-V at build time.
+        let brdf_shader = unsafe { info.create_owned(device) }?;
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)])
-            .create_owned(device)?;
+            .bindings(&bindings);
+        // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
+        let desc_layout = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*desc_layout, "Baker BRDF LUT desc layout"));
-        let brdf_pipeline = Pipeline::builder_compute(*brdf_shader)
-            .descriptor_layout(&desc_layout)
-            .build(engine)?;
+        let builder = Pipeline::builder_compute(*brdf_shader).descriptor_layout(&desc_layout);
+        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+        let brdf_pipeline = unsafe { builder.build(engine) }?;
         Ok((brdf_pipeline, desc_layout))
     }
 
     fn create_eq2cube_pipeline(engine: &VulkanEngine) -> VulkanResult<(Pipeline, VkOwned<vk::DescriptorSetLayout>)> {
         let device = &engine.device;
-        let eq2cube_shader = vk::ShaderModuleCreateInfo::default()
-            .code(include_spirv!("src/shaders/equirect2cube.comp.glsl", comp, glsl))
-            .create_owned(device)?;
+        let info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/equirect2cube.comp.glsl", comp, glsl));
+        // SAFETY: The embedded compute shader was compiled to SPIR-V at build time.
+        let eq2cube_shader = unsafe { info.create_owned(device) }?;
         let sampler = engine.get_sampler(SamplerOptions {
             wrap_u: vk::SamplerAddressMode::REPEAT,
             wrap_v: vk::SamplerAddressMode::CLAMP_TO_EDGE,
             ..Default::default()
         })?;
-        let desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .immutable_samplers(slice::from_ref(&sampler)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            ])
-            .create_owned(device)?;
+            .bindings(&bindings);
+        // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
+        let desc_layout = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*desc_layout, "Baker eq2cube desc layout"));
-        let eq2cube_pipeline = Pipeline::builder_compute(*eq2cube_shader)
-            .descriptor_layout(&desc_layout)
-            .build(engine)?;
+        let builder = Pipeline::builder_compute(*eq2cube_shader).descriptor_layout(&desc_layout);
+        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+        let eq2cube_pipeline = unsafe { builder.build(engine) }?;
         Ok((eq2cube_pipeline, desc_layout))
     }
 
@@ -185,7 +194,7 @@ impl Baker {
         };
         let mut irrmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*irrmap.image, "Irradiance map"));
-        let cmd_buffer = self.device.begin_one_time_commands()?;
+        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
         irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
         unsafe {
@@ -211,7 +220,7 @@ impl Baker {
         }
         irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         drop(label);
-        self.device.end_one_time_commands(cmd_buffer)?;
+        self.device.end_one_time_commands(pool, cmd_buffer)?;
         Ok(irrmap)
     }
 
@@ -227,22 +236,25 @@ impl Baker {
         };
         let mut prefmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*prefmap.image, "Prefiltered map"));
-        let cmd_buffer = self.device.begin_one_time_commands()?;
+        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
         prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
         let mip_infos = (0..PREFILTERED_MIP_LEVELS)
             .map(|level| {
-                let image_view = prefmap.image.create_view_subresource(
-                    &self.device,
-                    vk::ImageViewType::CUBE,
-                    vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: level,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 6,
-                    },
-                )?;
+                // SAFETY: The newly allocated cube has six layers and the loop stays within its mip chain.
+                let image_view = unsafe {
+                    prefmap.image.create_view_subresource(
+                        &self.device,
+                        vk::ImageViewType::CUBE,
+                        vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: level,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 6,
+                        },
+                    )
+                }?;
                 Ok(vk::DescriptorImageInfo {
                     image_view,
                     ..prefmap.info
@@ -287,7 +299,7 @@ impl Baker {
         }
         prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         drop(label);
-        self.device.end_one_time_commands(cmd_buffer)?;
+        self.device.end_one_time_commands(pool, cmd_buffer)?;
         for info in mip_infos {
             unsafe { self.device.destroy_image_view(info.image_view, None) };
         }
@@ -304,7 +316,7 @@ impl Baker {
         };
         let mut brdf_lut = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::empty(), vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*brdf_lut.image, "BRDF lut"));
-        let cmd_buffer = self.device.begin_one_time_commands()?;
+        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
         brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
         unsafe {
@@ -324,7 +336,7 @@ impl Baker {
         }
         brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         drop(label);
-        self.device.end_one_time_commands(cmd_buffer)?;
+        self.device.end_one_time_commands(pool, cmd_buffer)?;
         Ok(brdf_lut)
     }
 
@@ -347,7 +359,7 @@ impl Baker {
         };
         let mut cubemap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
         self.device.debug(|d| d.set_object_name(*cubemap.image, "Cubemap image"));
-        let cmd_buffer = self.device.begin_one_time_commands()?;
+        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self
             .device
             .command_label(cmd_buffer, c"Convert HDR panorama to cubemap", BAKE_LABEL_COLOR);
@@ -384,7 +396,7 @@ impl Baker {
             cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
         drop(label);
-        self.device.end_one_time_commands(cmd_buffer)?;
+        self.device.end_one_time_commands(pool, cmd_buffer)?;
         Ok(cubemap)
     }
 }

@@ -34,15 +34,16 @@ impl ModelResources {
                 descriptor_count: count,
             },
         ];
-        let desc_pool = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(count)
-            .pool_sizes(&pool_sizes)
-            .create_owned(device)?;
+        let info = vk::DescriptorPoolCreateInfo::default().max_sets(count).pool_sizes(&pool_sizes);
+        // SAFETY: The local pool sizes cover every binding of every material set.
+        let desc_pool = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*desc_pool, "Model materials pool"));
-        let material_desc = vk::DescriptorSetAllocateInfo::default()
+        let layouts = vec![engine.pbr_desc_layout(); bindings.len()];
+        let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(*desc_pool)
-            .set_layouts(&vec![engine.pbr_desc_layout(); bindings.len()])
-            .create(device)?;
+            .set_layouts(&layouts);
+        // SAFETY: The fresh pool and all layouts belong to this device and the pool is exclusively accessed.
+        let material_desc = unsafe { info.create(device) }?;
 
         let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
         let stride = transform_size.next_multiple_of(device.dev_info.min_uniform_buffer_offset_alignment);

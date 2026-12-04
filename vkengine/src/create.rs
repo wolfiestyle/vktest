@@ -85,13 +85,35 @@ impl<H: VulkanHandle + fmt::Debug> fmt::Debug for VkOwned<H> {
 pub unsafe trait CreateFromInfo {
     type Output;
 
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output>;
+    /// # Safety
+    /// The device and create info must satisfy the corresponding Vulkan creation or allocation
+    /// command's valid usage, including all pointers, counts, handles and host synchronization.
+    ///
+    /// ```compile_fail,E0133
+    /// use vkengine::CreateFromInfo;
+    /// fn unchecked(device: &ash::Device) {
+    ///     let _ = ash::vk::FenceCreateInfo::default().create(device);
+    /// }
+    /// ```
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output>;
 
-    fn create_owned(&self, device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<Self::Output>>
+    /// # Safety
+    /// The requirements of [`Self::create`] apply. Any dependencies of the returned object
+    /// must remain valid for their required Vulkan lifetimes.
+    ///
+    /// ```compile_fail,E0133
+    /// use vkengine::CreateFromInfo;
+    /// fn unchecked(device: &std::sync::Arc<vkengine::VulkanDevice>) {
+    ///     let _ = ash::vk::FenceCreateInfo::default().create_owned(device);
+    /// }
+    /// ```
+    unsafe fn create_owned(&self, device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<Self::Output>>
     where
         Self::Output: VulkanHandle,
     {
-        let handle = self.create(device)?;
+        // SAFETY: The caller supplies the preconditions of create.
+        let handle = unsafe { self.create(device)? };
+        // SAFETY: The trait contract transfers unique ownership on success.
         Ok(unsafe { VkOwned::from_raw(handle, device) })
     }
 }
@@ -100,7 +122,7 @@ unsafe impl CreateFromInfo for vk::ShaderModuleCreateInfo<'_> {
     type Output = vk::ShaderModule;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe {
             device
                 .create_shader_module(self, None)
@@ -113,7 +135,7 @@ unsafe impl CreateFromInfo for vk::DescriptorSetLayoutCreateInfo<'_> {
     type Output = vk::DescriptorSetLayout;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe {
             device
                 .create_descriptor_set_layout(self, None)
@@ -126,7 +148,7 @@ unsafe impl CreateFromInfo for vk::PipelineLayoutCreateInfo<'_> {
     type Output = vk::PipelineLayout;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe {
             device
                 .create_pipeline_layout(self, None)
@@ -139,7 +161,7 @@ unsafe impl CreateFromInfo for vk::PipelineCacheCreateInfo<'_> {
     type Output = vk::PipelineCache;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe {
             device
                 .create_pipeline_cache(self, None)
@@ -152,7 +174,7 @@ unsafe impl CreateFromInfo for vk::CommandPoolCreateInfo<'_> {
     type Output = vk::CommandPool;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe { device.create_command_pool(self, None).describe_err("Failed to create command pool") }
     }
 }
@@ -161,7 +183,7 @@ unsafe impl CreateFromInfo for vk::CommandBufferAllocateInfo<'_> {
     type Output = Vec<vk::CommandBuffer>;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe {
             device
                 .allocate_command_buffers(self)
@@ -174,7 +196,7 @@ unsafe impl CreateFromInfo for vk::SemaphoreCreateInfo<'_> {
     type Output = vk::Semaphore;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe { device.create_semaphore(self, None).describe_err("Failed to create semaphore") }
     }
 }
@@ -183,7 +205,7 @@ unsafe impl CreateFromInfo for vk::FenceCreateInfo<'_> {
     type Output = vk::Fence;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe { device.create_fence(self, None).describe_err("Failed to create fence") }
     }
 }
@@ -192,7 +214,7 @@ unsafe impl CreateFromInfo for vk::ImageViewCreateInfo<'_> {
     type Output = vk::ImageView;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe { device.create_image_view(self, None).describe_err("Failed to create image view") }
     }
 }
@@ -201,7 +223,7 @@ unsafe impl CreateFromInfo for vk::SamplerCreateInfo<'_> {
     type Output = vk::Sampler;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe { device.create_sampler(self, None).describe_err("Failed to create texture sampler") }
     }
 }
@@ -210,7 +232,7 @@ unsafe impl CreateFromInfo for vk::QueryPoolCreateInfo<'_> {
     type Output = vk::QueryPool;
 
     #[inline]
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe { device.create_query_pool(self, None).describe_err("Failed to create query pool") }
     }
 }
@@ -218,7 +240,7 @@ unsafe impl CreateFromInfo for vk::QueryPoolCreateInfo<'_> {
 unsafe impl CreateFromInfo for vk::DescriptorPoolCreateInfo<'_> {
     type Output = vk::DescriptorPool;
 
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe {
             device
                 .create_descriptor_pool(self, None)
@@ -230,7 +252,7 @@ unsafe impl CreateFromInfo for vk::DescriptorPoolCreateInfo<'_> {
 unsafe impl CreateFromInfo for vk::DescriptorSetAllocateInfo<'_> {
     type Output = Vec<vk::DescriptorSet>;
 
-    fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
+    unsafe fn create(&self, device: &ash::Device) -> VulkanResult<Self::Output> {
         unsafe {
             device
                 .allocate_descriptor_sets(self)

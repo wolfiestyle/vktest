@@ -127,16 +127,19 @@ impl Swapchain {
         };
 
         for (index, &image) in swapchain.images.iter().enumerate() {
-            let view = vk::ImageViewCreateInfo::default()
+            let info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .format(surface_format.format)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .subresource_range(Self::SUBRESOURCE_RANGE)
-                .create_owned(device)?;
+                .subresource_range(Self::SUBRESOURCE_RANGE);
+            // SAFETY: The swapchain owns this one-layer image in the selected surface format.
+            let view = unsafe { info.create_owned(device) }?;
             swapchain.image_views.push(view);
 
             // Waiting on this image's next acquire signal makes its present wait semaphore reusable.
-            let sem = vk::SemaphoreCreateInfo::default().create_owned(device)?;
+            let info = vk::SemaphoreCreateInfo::default();
+            // SAFETY: The default info creates a binary semaphore with no dependencies.
+            let sem = unsafe { info.create_owned(device) }?;
             device.debug(|d| d.set_object_name(*sem, &format!("Render finished semaphore {index}")));
             swapchain.render_finished_sems.push(sem);
         }
@@ -173,9 +176,9 @@ impl Swapchain {
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
             MemoryLocation::GpuOnly,
         )?;
-        let imgview = image
-            .view_info(vk::ImageViewType::TYPE_2D, image.props.subresource_range())
-            .create_owned(&self.device)?;
+        let info = image.view_info(vk::ImageViewType::TYPE_2D, image.props.subresource_range());
+        // SAFETY: The new single-layer color attachment supplies its format and range.
+        let imgview = unsafe { info.create_owned(&self.device) }?;
 
         self.device.debug(|d| {
             d.set_object_name(*image, "MSAA color image");
@@ -204,9 +207,9 @@ impl Swapchain {
             MemoryLocation::GpuOnly,
         )?;
 
-        let depth_imgview = depth_image
-            .view_info(vk::ImageViewType::TYPE_2D, depth_image.props.subresource_range())
-            .create_owned(&self.device)?;
+        let info = depth_image.view_info(vk::ImageViewType::TYPE_2D, depth_image.props.subresource_range());
+        // SAFETY: The new single-layer depth attachment supplies its format and aspect range.
+        let depth_imgview = unsafe { info.create_owned(&self.device) }?;
 
         self.device.debug(|d| {
             d.set_object_name(*depth_image, "Depth image");

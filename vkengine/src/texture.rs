@@ -55,10 +55,24 @@ impl Texture {
     fn from_uploaded_image(
         image: VkImage, view_type: vk::ImageViewType, sampler: vk::Sampler, swizzle: Option<vk::ComponentMapping>,
     ) -> VulkanResult<Self> {
-        let image_view = image
-            .view_info(view_type, image.props.subresource_range())
-            .components(swizzle.unwrap_or_default())
-            .create_owned(image.device())?;
+        let mapping = swizzle.unwrap_or_default();
+        if ![mapping.r, mapping.g, mapping.b, mapping.a].into_iter().all(|c| {
+            matches!(
+                c,
+                vk::ComponentSwizzle::IDENTITY
+                    | vk::ComponentSwizzle::ZERO
+                    | vk::ComponentSwizzle::ONE
+                    | vk::ComponentSwizzle::R
+                    | vk::ComponentSwizzle::G
+                    | vk::ComponentSwizzle::B
+                    | vk::ComponentSwizzle::A
+            )
+        }) {
+            return Err(VkError::InvalidArgument("invalid image view component swizzle"));
+        }
+        let info = image.view_info(view_type, image.props.subresource_range()).components(mapping);
+        // SAFETY: The new image supplies the device, format and full view range.
+        let image_view = unsafe { info.create_owned(image.device()) }?;
         Ok(Self {
             info: vk::DescriptorImageInfo {
                 sampler,
@@ -74,6 +88,9 @@ impl Texture {
     pub fn new_empty(
         device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: vk::Sampler,
     ) -> VulkanResult<Self> {
+        if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && params.layers != 6 {
+            return Err(VkError::InvalidArgument("a full cube view requires six layers"));
+        }
         let image = device.allocate_image(
             params,
             flags,
@@ -85,10 +102,14 @@ impl Texture {
         )?;
         let view_type = if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) {
             vk::ImageViewType::CUBE
+        } else if params.layers > 1 {
+            vk::ImageViewType::TYPE_2D_ARRAY
         } else {
             vk::ImageViewType::TYPE_2D
         };
-        let image_view = image.view_info(view_type, image.props.subresource_range()).create_owned(device)?;
+        let info = image.view_info(view_type, image.props.subresource_range());
+        // SAFETY: The view uses the newly allocated image, its format and its subresource range.
+        let image_view = unsafe { info.create_owned(device) }?;
         Ok(Self {
             info: vk::DescriptorImageInfo {
                 sampler,

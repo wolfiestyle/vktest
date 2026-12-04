@@ -25,17 +25,20 @@ pub enum MeshShading {
 
 impl MeshShading {
     fn create_shader(self, device: &Arc<VulkanDevice>) -> VulkanResult<Shader> {
-        match self {
-            Self::Pbr => Shader::new(
-                device,
-                include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl),
-                include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl),
-            ),
-            Self::Unlit => Shader::new(
-                device,
-                include_spirv!("src/shaders/unlit.vert.glsl", vert, glsl),
-                include_spirv!("src/shaders/unlit.frag.glsl", frag, glsl),
-            ),
+        // SAFETY: Both variants use stage modules compiled from the engine shaders.
+        unsafe {
+            match self {
+                Self::Pbr => Shader::new(
+                    device,
+                    include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl),
+                    include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl),
+                ),
+                Self::Unlit => Shader::new(
+                    device,
+                    include_spirv!("src/shaders/unlit.vert.glsl", vert, glsl),
+                    include_spirv!("src/shaders/unlit.frag.glsl", frag, glsl),
+                ),
+            }
         }
     }
 }
@@ -122,6 +125,18 @@ impl MeshPipelineCache {
         &mut self, engine: &VulkanEngine, target: MeshPipelineTarget, variant: MeshPipelineVariant,
     ) -> VulkanResult<Arc<Pipeline>> {
         let (topology, shading, alpha_mode) = variant;
+        let supported = match topology {
+            vk::PrimitiveTopology::POINT_LIST
+            | vk::PrimitiveTopology::LINE_LIST
+            | vk::PrimitiveTopology::LINE_STRIP
+            | vk::PrimitiveTopology::TRIANGLE_LIST
+            | vk::PrimitiveTopology::TRIANGLE_STRIP => true,
+            vk::PrimitiveTopology::TRIANGLE_FAN => !engine.device.dev_info.extensions.contains(ash::khr::portability_subset::NAME),
+            _ => false,
+        };
+        if !supported {
+            return Err(VkError::InvalidArgument("unsupported mesh pipeline topology"));
+        }
         let binding = V::binding_desc(0);
         let mut attributes = V::attr_desc(0);
         if shading == MeshShading::Unlit {
@@ -198,9 +213,9 @@ impl MeshPipelineCache {
                 ];
                 let values = [alpha_mode as u32, vk::Bool32::from(FormatInfo::is_srgb(target.color_format))];
                 let count = if shading == MeshShading::Unlit { 2 } else { 1 };
-                let pipeline = builder
-                    .spec_constants(&specialization[..count], bytemuck::cast_slice(&values[..count]))
-                    .build(engine)?;
+                let builder = builder.spec_constants(&specialization[..count], bytemuck::cast_slice(&values[..count]));
+                // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+                let pipeline = unsafe { builder.build(engine) }?;
                 Ok(entry.insert(Arc::new(pipeline)).clone())
             }
         }
@@ -209,44 +224,46 @@ impl MeshPipelineCache {
     fn create_push_desc_layout(engine: &VulkanEngine) -> VulkanResult<VkOwned<vk::DescriptorSetLayout>> {
         let device = &engine.device;
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
-        let push_desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(slice::from_ref(&sampler)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(slice::from_ref(&sampler)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(slice::from_ref(&sampler)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+        ];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(2)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(3)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(4)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .immutable_samplers(slice::from_ref(&sampler)),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(5)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX),
-            ])
-            .create_owned(device)?;
+            .bindings(&bindings);
+        // SAFETY: The bindings and immutable samplers come from this engine.
+        let push_desc_layout = unsafe { info.create_owned(device) }?;
         device.debug(|d| d.set_object_name(*push_desc_layout, "Mesh push descriptor layout"));
         Ok(push_desc_layout)
     }
@@ -300,16 +317,23 @@ pub struct MeshRenderer<V> {
 }
 
 impl<V: VertexInput> MeshRenderer<V> {
-    pub fn new<I>(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self>
+    /// # Safety
+    /// The vertex layout returned by `V` must be valid on this device and compatible with
+    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
+    pub unsafe fn new<I>(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self>
     where
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
     {
-        Self::new_with_topologies(engine, vertices, indices, transform, [vk::PrimitiveTopology::TRIANGLE_LIST])
+        // SAFETY: The caller guarantees the mesh layout and the requested pipeline variants.
+        unsafe { Self::new_with_topologies(engine, vertices, indices, transform, [vk::PrimitiveTopology::TRIANGLE_LIST]) }
     }
 
     /// Create pipelines for the topologies that will be used by this mesh's draws.
-    pub fn new_with_topologies<I>(
+    /// # Safety
+    /// The vertex layout returned by `V` must be valid on this device and compatible with
+    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
+    pub unsafe fn new_with_topologies<I>(
         engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
         topologies: impl IntoIterator<Item = vk::PrimitiveTopology>,
     ) -> VulkanResult<Self>
@@ -317,17 +341,23 @@ impl<V: VertexInput> MeshRenderer<V> {
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
     {
-        Self::new_with_pipelines(
-            engine,
-            vertices,
-            indices,
-            transform,
-            topologies.into_iter().map(|topology| (topology, MeshShading::Pbr)),
-        )
+        // SAFETY: The caller guarantees the mesh layout and the requested pipeline variants.
+        unsafe {
+            Self::new_with_pipelines(
+                engine,
+                vertices,
+                indices,
+                transform,
+                topologies.into_iter().map(|topology| (topology, MeshShading::Pbr)),
+            )
+        }
     }
 
     /// Create opaque pipelines for the topology and shading pairs used by this mesh's draws.
-    pub fn new_with_pipelines<I>(
+    /// # Safety
+    /// The vertex layout returned by `V` must be valid on this device and compatible with
+    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
+    pub unsafe fn new_with_pipelines<I>(
         engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
         pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading)>,
     ) -> VulkanResult<Self>
@@ -335,19 +365,25 @@ impl<V: VertexInput> MeshRenderer<V> {
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
     {
-        Self::new_with_pipeline_variants(
-            engine,
-            vertices,
-            indices,
-            transform,
-            pipeline_keys
-                .into_iter()
-                .map(|(topology, shading)| (topology, shading, MeshAlphaMode::Opaque)),
-        )
+        // SAFETY: The caller guarantees the mesh layout and the requested pipeline variants.
+        unsafe {
+            Self::new_with_pipeline_variants(
+                engine,
+                vertices,
+                indices,
+                transform,
+                pipeline_keys
+                    .into_iter()
+                    .map(|(topology, shading)| (topology, shading, MeshAlphaMode::Opaque)),
+            )
+        }
     }
 
     /// Create pipelines for the topology, shading, and alpha modes used by this mesh's draws.
-    pub fn new_with_pipeline_variants<I>(
+    /// # Safety
+    /// The vertex layout returned by `V` must be valid on this device and compatible with
+    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
+    pub unsafe fn new_with_pipeline_variants<I>(
         engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
         pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode)>,
     ) -> VulkanResult<Self>
@@ -571,6 +607,9 @@ impl<V: VertexInput> MeshRenderer<V> {
 
     /// Refresh the mesh pipelines for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
+        if !Arc::ptr_eq(&self.device, engine.device()) {
+            return Err(VkError::InvalidArgument("pipeline belongs to another device"));
+        }
         let target = MeshPipelineTarget::from_engine(engine);
         if self.pipeline_target != target {
             self.pipelines = engine
@@ -905,32 +944,38 @@ pub struct SkyboxRenderer {
 impl SkyboxRenderer {
     pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
         let device = engine.device.clone();
-        let shader = Shader::new(
-            &device,
-            include_spirv!("src/shaders/skybox.vert.glsl", vert, glsl),
-            include_spirv!("src/shaders/skybox.frag.glsl", frag, glsl),
-        )?;
+        // SAFETY: Both stage modules are built from the engine shaders at compile time.
+        let shader = unsafe {
+            Shader::new(
+                &device,
+                include_spirv!("src/shaders/skybox.vert.glsl", vert, glsl),
+                include_spirv!("src/shaders/skybox.frag.glsl", frag, glsl),
+            )
+        }?;
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
-        let desc_layout = vk::DescriptorSetLayoutCreateInfo::default()
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .immutable_samplers(slice::from_ref(&sampler))];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .immutable_samplers(slice::from_ref(&sampler))])
-            .create_owned(&device)?;
+            .bindings(&bindings);
+        // SAFETY: The local bindings supply the count and any immutable samplers belong to this device.
+        let desc_layout = unsafe { info.create_owned(&device) }?;
         device.debug(|d| d.set_object_name(*desc_layout, "SkyboxRenderer desc layout"));
         let push_constants = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(size_of::<SkyboxParams>() as _);
-        let pipeline = Pipeline::builder_graphics(&shader)
+        let builder = Pipeline::builder_graphics(&shader)
             .descriptor_layout(&desc_layout)
             .push_constants(slice::from_ref(&push_constants))
             .render_to_swapchain(&engine.swapchain)
-            .mode(PipelineMode::Background)
-            .build(engine)?;
+            .mode(PipelineMode::Background);
+        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+        let pipeline = unsafe { builder.build(engine) }?;
 
         let cmd_buffers = CmdBufferRing::new(&device)?;
 
@@ -988,12 +1033,16 @@ impl SkyboxRenderer {
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
-        let pipeline = Pipeline::builder_graphics(&self.shader)
+        if !Arc::ptr_eq(&self.device, engine.device()) {
+            return Err(VkError::InvalidArgument("pipeline belongs to another device"));
+        }
+        let builder = Pipeline::builder_graphics(&self.shader)
             .descriptor_layout(&self.desc_layout)
             .push_constants(slice::from_ref(&self.push_constants))
             .render_to_swapchain(&engine.swapchain)
-            .mode(PipelineMode::Background)
-            .build(engine)?;
+            .mode(PipelineMode::Background);
+        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+        let pipeline = unsafe { builder.build(engine) }?;
         self.pipeline = pipeline;
         Ok(())
     }

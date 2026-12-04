@@ -49,21 +49,26 @@ pub struct UiRenderer {
 impl UiRenderer {
     pub fn new(window: &Window, engine: &VulkanEngine) -> VulkanResult<Self> {
         let device = engine.device.clone();
-        let shader = Shader::new(
-            &device,
-            include_spirv!("src/shaders/gui.vert.glsl", vert, glsl),
-            include_spirv!("src/shaders/gui.frag.glsl", frag, glsl),
-        )?;
+        // SAFETY: Both stage modules are built from the engine shaders at compile time.
+        let shader = unsafe {
+            Shader::new(
+                &device,
+                include_spirv!("src/shaders/gui.vert.glsl", vert, glsl),
+                include_spirv!("src/shaders/gui.frag.glsl", frag, glsl),
+            )
+        }?;
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
-        let set_layout = vk::DescriptorSetLayoutCreateInfo::default()
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .immutable_samplers(slice::from_ref(&sampler))];
+        let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&[vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .immutable_samplers(slice::from_ref(&sampler))])
-            .create_owned(&device)?;
+            .bindings(&bindings);
+        // SAFETY: The binding borrows the sampler obtained from this engine.
+        let set_layout = unsafe { info.create_owned(&device) }?;
         device.debug(|d| d.set_object_name(*set_layout, "UiRenderer desc layout"));
         let push_constants = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
@@ -314,6 +319,9 @@ impl UiRenderer {
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
+        if !Arc::ptr_eq(&self.device, engine.device()) {
+            return Err(crate::VkError::InvalidArgument("pipeline belongs to another device"));
+        }
         self.pipeline = Self::create_pipeline(engine, &self.shader, &self.set_layout, &self.push_constants)?;
         Ok(())
     }
@@ -327,14 +335,15 @@ impl UiRenderer {
             offset: 0,
             size: size_of::<vk::Bool32>(),
         };
-        Pipeline::builder_graphics(shader)
+        let builder = Pipeline::builder_graphics(shader)
             .vertex_input::<Vertex>()
             .descriptor_layout(set_layout)
             .push_constants(slice::from_ref(push_constants))
             .render_to_swapchain(&engine.swapchain)
             .mode(PipelineMode::Overlay)
-            .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb))
-            .build(engine)
+            .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb));
+        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
+        unsafe { builder.build(engine) }
     }
 }
 

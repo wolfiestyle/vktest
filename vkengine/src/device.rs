@@ -1,5 +1,6 @@
 use crate::create::{CreateFromInfo, CreationGuard, guard_device_handle};
 use crate::debug::{CommandLabel, DebugUtils};
+use crate::engine::SamplerOptions;
 use crate::format::{FormatInfo, image_aspect_flags, is_ycbcr_format};
 use crate::instance::{DeviceInfo, DeviceSelection, VulkanInstance};
 use crate::types::*;
@@ -9,6 +10,7 @@ use glam::UVec2;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::mem::{size_of, size_of_val};
@@ -24,7 +26,9 @@ pub struct VulkanDevice {
     pub device: ash::Device,
     pub graphics_queue: vk::Queue,
     pub present_queue: vk::Queue,
-    onetime_pool: vk::CommandPool,
+    // Immutable samplers must survive their layouts, including layouts held after engine drop.
+    samplers: Mutex<HashMap<SamplerOptions, vk::Sampler>>,
+    onetime_pool: Mutex<vk::CommandPool>,
     onetime_fence: vk::Fence,
     pub swapchain_fn: khr::swapchain::Device,
     pub pushdesc_fn: khr::push_descriptor::Device,
@@ -52,14 +56,13 @@ impl VulkanDevice {
         let swapchain_fn = khr::swapchain::Device::new(&instance, &device);
         let pushdesc_fn = khr::push_descriptor::Device::new(&instance, &device);
 
-        let transfer_pool = guard_device_handle(
-            &device,
-            vk::CommandPoolCreateInfo::default()
-                .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-                .queue_family_index(dev_info.graphics_idx)
-                .create(&device)?,
-        );
-        let transfer_fence = guard_device_handle(&device, vk::FenceCreateInfo::default().create(&device)?);
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(dev_info.graphics_idx);
+        // SAFETY: Logical device creation enabled this graphics queue family.
+        let transfer_pool = guard_device_handle(&device, unsafe { pool_info.create(&device) }?);
+        // SAFETY: The default fence info contains no pointers or handles.
+        let transfer_fence = guard_device_handle(&device, unsafe { vk::FenceCreateInfo::default().create(&device) }?);
 
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: (*instance).clone(),
@@ -83,7 +86,8 @@ impl VulkanDevice {
             device,
             graphics_queue,
             present_queue,
-            onetime_pool: transfer_pool,
+            samplers: Default::default(),
+            onetime_pool: Mutex::new(transfer_pool),
             onetime_fence: transfer_fence,
             swapchain_fn,
             pushdesc_fn,
@@ -91,7 +95,7 @@ impl VulkanDevice {
         };
 
         this.debug(|d| {
-            d.set_object_name(this.onetime_pool, "One-time command pool");
+            d.set_object_name(transfer_pool, "One-time command pool");
             d.set_object_name(this.onetime_fence, "One-time fence");
         });
 
@@ -116,27 +120,50 @@ impl VulkanDevice {
         }
     }
 
-    pub fn make_semaphore(&self, sem_type: vk::SemaphoreType) -> VulkanResult<vk::Semaphore> {
-        let mut sem_type_ci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(sem_type);
-        vk::SemaphoreCreateInfo::default().push_next(&mut sem_type_ci).create(&self.device)
+    pub(crate) fn get_sampler(&self, mut params: SamplerOptions) -> VulkanResult<vk::Sampler> {
+        use std::collections::hash_map::Entry;
+        if let Some(aniso) = &mut params.anisotropy {
+            *aniso = (*aniso).clamp(1, self.dev_info.max_aniso as u8);
+        }
+        match self.samplers.lock().unwrap().entry(params) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let sampler = params.create_sampler(self)?;
+                Ok(*entry.insert(sampler))
+            }
+        }
     }
 
-    pub(crate) fn begin_one_time_commands(&self) -> VulkanResult<vk::CommandBuffer> {
-        let cmd_buffer = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.onetime_pool)
+    pub fn make_semaphore(&self, sem_type: vk::SemaphoreType) -> VulkanResult<vk::Semaphore> {
+        if !matches!(sem_type, vk::SemaphoreType::BINARY | vk::SemaphoreType::TIMELINE) {
+            return Err(VkError::InvalidArgument("unsupported semaphore type"));
+        }
+        let mut sem_type_ci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(sem_type);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type_ci);
+        // SAFETY: The type is supported, the initial value is zero and the chained info is live.
+        unsafe { info.create(&self.device) }
+    }
+
+    pub(crate) fn begin_one_time_commands(&self) -> VulkanResult<(std::sync::MutexGuard<'_, vk::CommandPool>, vk::CommandBuffer)> {
+        let pool = self.onetime_pool.lock().unwrap();
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(*pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1)
-            .create(&self.device)?[0];
+            .command_buffer_count(1);
+        // SAFETY: The live transfer pool belongs to this device and is locked by this operation.
+        let cmd_buffer = unsafe { info.create(&self.device) }?[0];
         let begin_info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
             self.device
                 .begin_command_buffer(cmd_buffer, &begin_info)
                 .describe_err("Failed to begin recording command buffer")?;
         }
-        Ok(cmd_buffer)
+        Ok((pool, cmd_buffer))
     }
 
-    pub(crate) fn end_one_time_commands(&self, cmd_buffer: vk::CommandBuffer) -> VulkanResult<()> {
+    pub(crate) fn end_one_time_commands(
+        &self, pool: std::sync::MutexGuard<'_, vk::CommandPool>, cmd_buffer: vk::CommandBuffer,
+    ) -> VulkanResult<()> {
         let submit_info = vk::SubmitInfo::default().command_buffers(slice::from_ref(&cmd_buffer));
         unsafe {
             self.device
@@ -151,7 +178,7 @@ impl VulkanDevice {
             self.device
                 .reset_fences(slice::from_ref(&self.onetime_fence))
                 .describe_err("Failed to reset fence")?;
-            self.device.free_command_buffers(self.onetime_pool, slice::from_ref(&cmd_buffer));
+            self.device.free_command_buffers(*pool, slice::from_ref(&cmd_buffer));
         }
         Ok(())
     }
@@ -226,7 +253,7 @@ impl VulkanDevice {
         if src_buffer.size() > dst_offset + dst_buffer.size() {
             return VkError::InvalidArgument("Buffer write out of bounds").into();
         }
-        let cmd_buffer = self.begin_one_time_commands()?;
+        let (pool, cmd_buffer) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd_buffer, c"Copy buffer", TRANSFER_LABEL_COLOR);
         let copy_region = vk::BufferCopy {
             src_offset: 0,
@@ -257,7 +284,7 @@ impl VulkanDevice {
             }
         }
         drop(label);
-        self.end_one_time_commands(cmd_buffer)
+        self.end_one_time_commands(pool, cmd_buffer)
     }
 
     pub fn create_buffer_from_data<T: bytemuck::NoUninit>(
@@ -579,7 +606,7 @@ impl VulkanDevice {
             }
         }
 
-        let cmd = self.begin_one_time_commands()?;
+        let (pool, cmd) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd, c"Upload texture mip levels", TRANSFER_LABEL_COLOR);
         self.transition_image_layout(
             cmd,
@@ -611,7 +638,7 @@ impl VulkanDevice {
             );
         }
         drop(label);
-        self.end_one_time_commands(cmd)?;
+        self.end_one_time_commands(pool, cmd)?;
         Ok(image)
     }
 
@@ -673,7 +700,7 @@ impl VulkanDevice {
         // write image data to the staging buffer
         data.write_to_buffer(&mut src_buffer.map()?);
         // setup all layers and mip levels for transfer
-        let cmd_buffer = self.begin_one_time_commands()?;
+        let (pool, cmd_buffer) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
         self.transition_image_layout(
             cmd_buffer,
@@ -704,7 +731,7 @@ impl VulkanDevice {
             self.generate_mipmaps(cmd_buffer, *tex_image, params);
         }
         drop(label);
-        self.end_one_time_commands(cmd_buffer)?;
+        self.end_one_time_commands(pool, cmd_buffer)?;
 
         self.debug(|d| {
             d.set_object_name(
@@ -734,7 +761,7 @@ impl VulkanDevice {
         let mut src_buffer = image.device().allocate_cpu_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
         data.write_to_buffer(&mut src_buffer.map()?);
 
-        let cmd_buffer = self.begin_one_time_commands()?;
+        let (pool, cmd_buffer) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd_buffer, c"Update texture", TRANSFER_LABEL_COLOR);
         // transition everything because we're gonna recreate mipmaps after
         self.transition_image_layout(
@@ -774,7 +801,7 @@ impl VulkanDevice {
             self.generate_mipmaps(cmd_buffer, image.handle, image.props);
         }
         drop(label);
-        self.end_one_time_commands(cmd_buffer)?;
+        self.end_one_time_commands(pool, cmd_buffer)?;
 
         Ok(())
     }
@@ -854,8 +881,11 @@ impl std::ops::Deref for VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         unsafe {
+            for (_, sampler) in self.samplers.get_mut().unwrap().drain() {
+                self.device.destroy_sampler(sampler, None);
+            }
             ManuallyDrop::drop(&mut self.allocator);
-            self.device.destroy_command_pool(self.onetime_pool, None);
+            self.device.destroy_command_pool(*self.onetime_pool.get_mut().unwrap(), None);
             self.device.destroy_fence(self.onetime_fence, None);
             // surface should already be destroyed by VulkanEngine::drop, but handle it just in case
             self.destroy_surface();
@@ -997,7 +1027,7 @@ impl MemoryObject<vk::Buffer, BufferParams> {
         }
         let new_buffer = self.device.allocate_buffer(new_size, self.props)?;
         if preserve_contents {
-            let cmd_buffer = self.device.begin_one_time_commands()?;
+            let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
             let label = self
                 .device
                 .command_label(cmd_buffer, c"Copy existing buffer contents", TRANSFER_LABEL_COLOR);
@@ -1011,7 +1041,7 @@ impl MemoryObject<vk::Buffer, BufferParams> {
                     .cmd_copy_buffer(cmd_buffer, self.handle, *new_buffer, slice::from_ref(&copy_region));
             }
             drop(label);
-            self.device.end_one_time_commands(cmd_buffer)?;
+            self.device.end_one_time_commands(pool, cmd_buffer)?;
         }
         *self = new_buffer;
         Ok(())
@@ -1030,22 +1060,33 @@ impl MemoryObject<vk::Buffer, BufferParams> {
 
 impl MemoryObject<vk::Image, ImageParams> {
     #[inline]
-    pub fn create_view(&self, device: &ash::Device, view_type: vk::ImageViewType) -> VulkanResult<vk::ImageView> {
-        self.create_view_subresource(device, view_type, self.props.subresource_range())
+    /// # Safety
+    /// The image handle and metadata must describe a live image owned by `device`. The view type,
+    /// format, subresource range and component mapping must be valid for that image.
+    pub unsafe fn create_view(&self, device: &ash::Device, view_type: vk::ImageViewType) -> VulkanResult<vk::ImageView> {
+        // SAFETY: The caller guarantees compatibility with the full image range.
+        unsafe { self.create_view_subresource(device, view_type, self.props.subresource_range()) }
     }
 
-    pub fn create_view_subresource(
+    /// # Safety
+    /// The image handle and metadata must describe a live image owned by `device`. The view type,
+    /// format, subresource range and component mapping must be valid for that image.
+    pub unsafe fn create_view_subresource(
         &self, device: &ash::Device, view_type: vk::ImageViewType, subresource: vk::ImageSubresourceRange,
     ) -> VulkanResult<vk::ImageView> {
-        self.view_info(view_type, subresource).create(device)
+        // SAFETY: The caller guarantees device identity and validity of the requested view.
+        unsafe { self.view_info(view_type, subresource).create(device) }
     }
 
-    pub fn create_view_swizzle(
+    /// # Safety
+    /// The image handle and metadata must describe a live image owned by `device`. The view type,
+    /// format, subresource range and component mapping must be valid for that image.
+    pub unsafe fn create_view_swizzle(
         &self, device: &ash::Device, view_type: vk::ImageViewType, swizzle: vk::ComponentMapping,
     ) -> VulkanResult<vk::ImageView> {
-        self.view_info(view_type, self.props.subresource_range())
-            .components(swizzle)
-            .create(device)
+        let info = self.view_info(view_type, self.props.subresource_range()).components(swizzle);
+        // SAFETY: The caller guarantees that the view and swizzle are valid on this device.
+        unsafe { info.create(device) }
     }
 
     pub(crate) fn view_info(
@@ -1160,6 +1201,7 @@ impl<'a> ImageData<'a> {
 
     pub(crate) fn view_type(&self) -> vk::ImageViewType {
         match self {
+            Self::Array(layers) if layers.len() > 1 => vk::ImageViewType::TYPE_2D_ARRAY,
             Self::Single(_) | Self::Array(_) => vk::ImageViewType::TYPE_2D,
             Self::Cube(_) => vk::ImageViewType::CUBE,
         }
