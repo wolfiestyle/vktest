@@ -37,8 +37,8 @@ impl ModelResources {
         ];
         let info = vk::DescriptorPoolCreateInfo::default().max_sets(count).pool_sizes(&pool_sizes);
         // SAFETY: The local pool sizes cover every binding of every material set.
-        let desc_pool = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*desc_pool, "Model materials pool"));
+        let mut desc_pool = unsafe { info.create_owned(device) }?;
+        desc_pool.set_debug_name("Model materials pool");
         let layouts = vec![engine.pbr_desc_layout(); bindings.len()];
         let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(*desc_pool)
@@ -69,7 +69,7 @@ impl ModelResources {
                 range: transform_size,
             };
             engine.write_pbr_descriptors(descriptor, binding.images.each_ref().map(Option::as_ref), &transform_info);
-            device.debug(|d| d.set_object_name(descriptor, &format!("Descriptor material {}", binding.name)));
+            device.debug(|d| unsafe { d.set_object_name(descriptor, &format!("Descriptor material {}", binding.name)) });
         }
         Ok(Self {
             desc_pool,

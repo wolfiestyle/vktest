@@ -102,10 +102,16 @@ impl Texture {
     pub fn new_empty(
         device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: vk::Sampler,
     ) -> VulkanResult<Self> {
+        Self::new_empty_with_name(device, params, flags, sampler, None)
+    }
+
+    pub(crate) fn new_empty_with_name(
+        device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: vk::Sampler, name: Option<&str>,
+    ) -> VulkanResult<Self> {
         if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && params.layers != 6 {
             return Err(VkError::InvalidArgument("a full cube view requires six layers"));
         }
-        let image = device.allocate_image(
+        let mut image = device.allocate_image(
             params,
             flags,
             vk::ImageUsageFlags::SAMPLED
@@ -114,6 +120,9 @@ impl Texture {
                 | vk::ImageUsageFlags::TRANSFER_DST,
             gpu_allocator::MemoryLocation::GpuOnly,
         )?;
+        if let Some(name) = name {
+            image.set_debug_name(name);
+        }
         let view_type = if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) {
             vk::ImageViewType::CUBE
         } else if params.layers > 1 {
@@ -169,14 +178,20 @@ impl Texture {
             .update_image_from_data(&self.storage.image, pos, size, 0, ImageData::Single(data))
     }
 
-    pub fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, new_layout: vk::ImageLayout) {
-        self.device().transition_image_layout(
-            cmd_buffer,
-            *self.storage.image,
-            self.storage.image.props().subresource_range(),
-            self.info.image_layout,
-            new_layout,
-        );
+    /// # Safety
+    /// The command buffer and its pool must be exclusively accessed and the buffer must be recording
+    /// on this texture's device. The tracked layout and requested transition must be valid.
+    pub unsafe fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, new_layout: vk::ImageLayout) {
+        // SAFETY: The caller controls the recording and this texture owns the image and range.
+        unsafe {
+            self.device().transition_image_layout(
+                cmd_buffer,
+                *self.storage.image,
+                self.storage.image.props().subresource_range(),
+                self.info.image_layout,
+                new_layout,
+            )
+        };
         self.info.image_layout = new_layout;
     }
 }

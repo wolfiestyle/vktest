@@ -21,7 +21,9 @@ impl DebugUtils {
         Self { debug_dfn }
     }
 
-    pub fn set_object_name<O: Handle + Copy>(&self, object: O, name: &str) {
+    /// # Safety
+    /// The object must be live on this device and host access to it must be exclusive.
+    pub unsafe fn set_object_name<O: Handle + Copy>(&self, object: O, name: &str) {
         // Asset names can contain NULs, which would otherwise break a profiling build on import.
         let name = CString::new(sanitize_nul(name).as_bytes()).unwrap();
         let name_info = vk::DebugUtilsObjectNameInfoEXT::default().object_handle(object).object_name(&name);
@@ -32,7 +34,9 @@ impl DebugUtils {
         }
     }
 
-    pub fn set_object_tag<O: Handle + Copy>(&self, object: O, tag_name: u64, tag: &[u8]) {
+    /// # Safety
+    /// The object must be live on this device and host access to it must be exclusive.
+    pub unsafe fn set_object_tag<O: Handle + Copy>(&self, object: O, tag_name: u64, tag: &[u8]) {
         let tag_info = vk::DebugUtilsObjectTagInfoEXT::default()
             .object_handle(object)
             .tag_name(tag_name)
@@ -44,7 +48,9 @@ impl DebugUtils {
         }
     }
 
-    pub fn cmd_begin_label(&self, cmd_buffer: vk::CommandBuffer, name: &str, color: [f32; 4]) {
+    /// # Safety
+    /// The buffer must be recording on this device with exclusive host access to the buffer and its pool.
+    pub unsafe fn cmd_begin_label(&self, cmd_buffer: vk::CommandBuffer, name: &str, color: [f32; 4]) {
         let name = CString::new(name).unwrap();
         self.begin_label(cmd_buffer, &name, color);
     }
@@ -56,7 +62,9 @@ impl DebugUtils {
         }
     }
 
-    pub fn cmd_insert_label(&self, cmd_buffer: vk::CommandBuffer, name: &str, color: [f32; 4]) {
+    /// # Safety
+    /// The buffer must be recording on this device with exclusive host access to the buffer and its pool.
+    pub unsafe fn cmd_insert_label(&self, cmd_buffer: vk::CommandBuffer, name: &str, color: [f32; 4]) {
         let name = CString::new(name).unwrap();
         let label_info = vk::DebugUtilsLabelEXT::default().label_name(&name).color(color);
         unsafe {
@@ -64,13 +72,17 @@ impl DebugUtils {
         }
     }
 
-    pub fn cmd_end_label(&self, cmd_buffer: vk::CommandBuffer) {
+    /// # Safety
+    /// The buffer must be recording on this device with exclusive host access to the buffer and its pool. A matching label must be open.
+    pub unsafe fn cmd_end_label(&self, cmd_buffer: vk::CommandBuffer) {
         unsafe {
             self.debug_dfn.cmd_end_debug_utils_label(cmd_buffer);
         }
     }
 
-    pub fn queue_begin_label(&self, queue: vk::Queue, name: &str, color: [f32; 4]) {
+    /// # Safety
+    /// The queue must belong to this device and be exclusively accessed, e.g. inside VulkanDevice::with_queues.
+    pub unsafe fn queue_begin_label(&self, queue: vk::Queue, name: &str, color: [f32; 4]) {
         let name = CString::new(name).unwrap();
         let label_info = vk::DebugUtilsLabelEXT::default().label_name(&name).color(color);
         unsafe {
@@ -78,13 +90,17 @@ impl DebugUtils {
         }
     }
 
-    pub fn queue_insert_label(&self, queue: vk::Queue, name: &str, color: [f32; 4]) {
+    /// # Safety
+    /// The queue must belong to this device and be exclusively accessed, e.g. inside VulkanDevice::with_queues.
+    pub unsafe fn queue_insert_label(&self, queue: vk::Queue, name: &str, color: [f32; 4]) {
         let name = CString::new(name).unwrap();
         let label_info = vk::DebugUtilsLabelEXT::default().label_name(&name).color(color);
         unsafe { self.debug_dfn.queue_insert_debug_utils_label(queue, &label_info) }
     }
 
-    pub fn queue_end_label(&self, queue: vk::Queue) {
+    /// # Safety
+    /// The queue must belong to this device and be exclusively accessed, e.g. inside VulkanDevice::with_queues. A matching label must be open.
+    pub unsafe fn queue_end_label(&self, queue: vk::Queue) {
         unsafe {
             self.debug_dfn.queue_end_debug_utils_label(queue);
         }
@@ -111,7 +127,8 @@ impl Drop for CommandLabel<'_> {
     #[inline]
     fn drop(&mut self) {
         if let Some(debug) = self.debug {
-            debug.cmd_end_label(self.cmd_buffer);
+            // SAFETY: The recording scope retains exclusive pool access until after this guard drops.
+            unsafe { debug.cmd_end_label(self.cmd_buffer) };
         }
     }
 }

@@ -263,8 +263,8 @@ impl MeshPipelineCache {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The bindings and immutable samplers come from this engine.
-        let push_desc_layout = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*push_desc_layout, "Mesh push descriptor layout"));
+        let mut push_desc_layout = unsafe { info.create_owned(device) }?;
+        push_desc_layout.set_debug_name("Mesh push descriptor layout");
         Ok(push_desc_layout)
     }
 }
@@ -471,9 +471,8 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.prepare_draws(engine)?;
         }
 
-        let mut payload = self.cmd_buffers.draw_payload(engine)?;
+        let mut payload = self.cmd_buffers.begin_draw(engine)?;
         let cmd_buffer = payload.cmd_buffer;
-        engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         if has_draws {
             let name = if submeshes.clone().any(|draw| draw.alpha_mode == MeshAlphaMode::Blend) {
                 c"Mesh geometry"
@@ -483,8 +482,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             let _label = self.device.command_label(cmd_buffer, name, [0.2, 0.6, 0.4, 1.0]);
             self.record_draws(engine, &mut payload, submeshes, irrmap, prefmap, brdf_lut)?;
         }
-        engine.end_secondary_draw_commands(cmd_buffer)?;
-        Ok(payload)
+        payload.finish_recording(engine)
     }
 
     pub(crate) fn prepare_draws(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
@@ -997,8 +995,8 @@ impl SkyboxRenderer {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The local bindings supply the count and any immutable samplers belong to this device.
-        let desc_layout = unsafe { info.create_owned(&device) }?;
-        device.debug(|d| d.set_object_name(*desc_layout, "SkyboxRenderer desc layout"));
+        let mut desc_layout = unsafe { info.create_owned(&device) }?;
+        desc_layout.set_debug_name("SkyboxRenderer desc layout");
         let push_constants = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
@@ -1028,11 +1026,10 @@ impl SkyboxRenderer {
         if !Arc::ptr_eq(cubemap.device(), engine.device()) {
             return Err(VkError::InvalidArgument("skybox texture belongs to another device"));
         }
-        let mut payload = self.cmd_buffers.draw_payload(engine)?;
+        let mut payload = self.cmd_buffers.begin_draw(engine)?;
         payload.retain(cubemap.storage.clone());
         payload.retain(self.pipeline.clone());
         let cmd_buffer = payload.cmd_buffer;
-        engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
 
         let far_depth = if engine.reverse_depth { 0.0 } else { 1.0 };
         let rect = engine.scene_rect();
@@ -1069,8 +1066,7 @@ impl SkyboxRenderer {
             self.device.cmd_draw(cmd_buffer, 3, 1, 0, 0);
         }
 
-        engine.end_secondary_draw_commands(cmd_buffer)?;
-        Ok(payload)
+        payload.finish_recording(engine)
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {

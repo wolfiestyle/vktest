@@ -74,8 +74,8 @@ impl Baker {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
-        let desc_layout = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*desc_layout, "Baker irrmap desc layout"));
+        let mut desc_layout = unsafe { info.create_owned(device) }?;
+        desc_layout.set_debug_name("Baker irrmap desc layout");
         let builder = Pipeline::builder_compute(*irrmap_shader).descriptor_layout(&desc_layout);
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         let irrmap_pipeline = unsafe { builder.build(engine) }?;
@@ -105,8 +105,8 @@ impl Baker {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
-        let desc_layout = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*desc_layout, "Baker prefilter desc layout"));
+        let mut desc_layout = unsafe { info.create_owned(device) }?;
+        desc_layout.set_debug_name("Baker prefilter desc layout");
         let push_constants = vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::COMPUTE,
             offset: 0,
@@ -140,8 +140,8 @@ impl Baker {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
-        let desc_layout = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*desc_layout, "Baker BRDF LUT desc layout"));
+        let mut desc_layout = unsafe { info.create_owned(device) }?;
+        desc_layout.set_debug_name("Baker BRDF LUT desc layout");
         let builder = Pipeline::builder_compute(*brdf_shader).descriptor_layout(&desc_layout);
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         let brdf_pipeline = unsafe { builder.build(engine) }?;
@@ -175,8 +175,8 @@ impl Baker {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
-        let desc_layout = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*desc_layout, "Baker eq2cube desc layout"));
+        let mut desc_layout = unsafe { info.create_owned(device) }?;
+        desc_layout.set_debug_name("Baker eq2cube desc layout");
         let builder = Pipeline::builder_compute(*eq2cube_shader).descriptor_layout(&desc_layout);
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         let eq2cube_pipeline = unsafe { builder.build(engine) }?;
@@ -192,11 +192,17 @@ impl Baker {
             format: vk::Format::R16G16B16A16_SFLOAT,
             ..Default::default()
         };
-        let mut irrmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(**irrmap.image(), "Irradiance map"));
+        let mut irrmap = Texture::new_empty_with_name(
+            &self.device,
+            params,
+            vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            vk::Sampler::null(),
+            Some("Irradiance map"),
+        )?;
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
-        irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
+        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.irrmap_pipeline);
@@ -218,7 +224,8 @@ impl Baker {
             );
             self.device.cmd_dispatch(cmd_buffer, IRRMAP_WG, IRRMAP_WG, 6);
         }
-        irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
         self.device.end_one_time_commands(pool, cmd_buffer)?;
         Ok(irrmap)
@@ -234,11 +241,17 @@ impl Baker {
             format: vk::Format::R16G16B16A16_SFLOAT,
             ..Default::default()
         };
-        let mut prefmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(**prefmap.image(), "Prefiltered map"));
+        let mut prefmap = Texture::new_empty_with_name(
+            &self.device,
+            params,
+            vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            vk::Sampler::null(),
+            Some("Prefiltered map"),
+        )?;
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
-        prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
+        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         let mip_infos = (0..PREFILTERED_MIP_LEVELS)
             .map(|level| {
                 // SAFETY: The newly allocated cube has six layers and the loop stays within its mip chain.
@@ -297,7 +310,8 @@ impl Baker {
                 wg_size = 1.max(wg_size / 2);
             }
         }
-        prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
         self.device.end_one_time_commands(pool, cmd_buffer)?;
         for info in mip_infos {
@@ -314,11 +328,17 @@ impl Baker {
             format: vk::Format::R16G16_UNORM,
             ..Default::default()
         };
-        let mut brdf_lut = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::empty(), vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(**brdf_lut.image(), "BRDF lut"));
+        let mut brdf_lut = Texture::new_empty_with_name(
+            &self.device,
+            params,
+            vk::ImageCreateFlags::empty(),
+            vk::Sampler::null(),
+            Some("BRDF lut"),
+        )?;
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
-        brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
+        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.brdf_pipeline);
@@ -334,7 +354,8 @@ impl Baker {
             );
             self.device.cmd_dispatch(cmd_buffer, BRDFLUT_WG, BRDFLUT_WG, 1);
         }
-        brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
         self.device.end_one_time_commands(pool, cmd_buffer)?;
         Ok(brdf_lut)
@@ -357,13 +378,19 @@ impl Baker {
             format: vk::Format::R16G16B16A16_SFLOAT,
             ..Default::default()
         };
-        let mut cubemap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(**cubemap.image(), "Cubemap image"));
+        let mut cubemap = Texture::new_empty_with_name(
+            &self.device,
+            params,
+            vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            vk::Sampler::null(),
+            Some("Cubemap image"),
+        )?;
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self
             .device
             .command_label(cmd_buffer, c"Convert HDR panorama to cubemap", BAKE_LABEL_COLOR);
-        cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
+        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.eq2cube_pipeline);
@@ -387,13 +414,15 @@ impl Baker {
             self.device.cmd_dispatch(cmd_buffer, wg_size, wg_size, 6);
         }
         if gen_mipmaps {
-            cubemap.transition_layout(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+            unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
             unsafe {
                 self.device.generate_mipmaps(cmd_buffer, **cubemap.image(), params);
             }
             cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         } else {
-            cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+            unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         }
         drop(label);
         self.device.end_one_time_commands(pool, cmd_buffer)?;

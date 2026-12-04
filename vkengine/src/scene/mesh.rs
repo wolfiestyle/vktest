@@ -194,9 +194,8 @@ impl BlendRenderer {
         // Stable sorting preserves scene and primitive order for equal depths.
         draws.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut payload = self.cmd_buffers.draw_payload(engine)?;
+        let mut payload = self.cmd_buffers.begin_draw(engine)?;
         let cmd_buffer = payload.cmd_buffer;
-        engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         {
             let _label = self
                 .device
@@ -209,7 +208,6 @@ impl BlendRenderer {
                     .record_draws(engine, &mut payload, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut)?;
             }
         }
-        engine.end_secondary_draw_commands(cmd_buffer)?;
-        Ok(Some(payload))
+        payload.finish_recording(engine).map(Some)
     }
 }

@@ -44,6 +44,16 @@ pub struct VkOwned<H: VulkanHandle> {
 }
 
 impl<H: VulkanHandle> VkOwned<H> {
+    /// Names this object on its owning device when Vulkan debug utilities are enabled.
+    pub fn set_debug_name(&mut self, name: &str)
+    where
+        H: vk::Handle,
+    {
+        // SAFETY: The owner keeps the handle and its device live. Naming requires exclusive
+        // access to the owner; users of copied raw handles must synchronize their Vulkan calls.
+        self.device.debug(|debug| unsafe { debug.set_object_name(self.handle, name) });
+    }
+
     pub(crate) fn device(&self) -> &Arc<VulkanDevice> {
         &self.device
     }

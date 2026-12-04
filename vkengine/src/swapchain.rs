@@ -58,7 +58,7 @@ impl Swapchain {
         }
         let old_handle = old_swapchain.as_ref().map_or(vk::SwapchainKHR::null(), |old| old.handle);
         if old_handle != vk::SwapchainKHR::null() {
-            unsafe { device.device_wait_idle()? };
+            device.device_wait_idle()?;
         }
         let surface_info = device.instance.query_surface_info(device.dev_info.phys_dev, device.surface())?;
         let extent = surface_info.calc_extent(width, height).ok_or(VkError::SurfaceNotDrawable)?;
@@ -139,8 +139,8 @@ impl Swapchain {
             // Waiting on this image's next acquire signal makes its present wait semaphore reusable.
             let info = vk::SemaphoreCreateInfo::default();
             // SAFETY: The default info creates a binary semaphore with no dependencies.
-            let sem = unsafe { info.create_owned(device) }?;
-            device.debug(|d| d.set_object_name(*sem, &format!("Render finished semaphore {index}")));
+            let mut sem = unsafe { info.create_owned(device) }?;
+            sem.set_debug_name(&format!("Render finished semaphore {index}"));
             swapchain.render_finished_sems.push(sem);
         }
 
@@ -164,7 +164,7 @@ impl Swapchain {
         if samples == vk::SampleCountFlags::TYPE_1 {
             return Ok(());
         }
-        let image = self.device.allocate_image(
+        let mut image = self.device.allocate_image(
             ImageParams {
                 width: self.extent.width,
                 height: self.extent.height,
@@ -178,12 +178,10 @@ impl Swapchain {
         )?;
         let info = image.view_info(vk::ImageViewType::TYPE_2D, image.props().subresource_range());
         // SAFETY: The new single-layer color attachment supplies its format and range.
-        let imgview = unsafe { info.create_owned(&self.device) }?;
+        let mut imgview = unsafe { info.create_owned(&self.device) }?;
 
-        self.device.debug(|d| {
-            d.set_object_name(*image, "MSAA color image");
-            d.set_object_name(*imgview, "MSAA color image view");
-        });
+        image.set_debug_name("MSAA color image");
+        imgview.set_debug_name("MSAA color image view");
         self.samples = samples;
         self.msaa_image = Some(image);
         self.msaa_imgview = Some(imgview);
@@ -194,7 +192,7 @@ impl Swapchain {
         if depth_format == vk::Format::UNDEFINED {
             return VkError::EngineError("depth format undefined").into();
         }
-        let depth_image = self.device.allocate_image(
+        let mut depth_image = self.device.allocate_image(
             ImageParams {
                 width: self.extent.width,
                 height: self.extent.height,
@@ -209,12 +207,10 @@ impl Swapchain {
 
         let info = depth_image.view_info(vk::ImageViewType::TYPE_2D, depth_image.props().subresource_range());
         // SAFETY: The new single-layer depth attachment supplies its format and aspect range.
-        let depth_imgview = unsafe { info.create_owned(&self.device) }?;
+        let mut depth_imgview = unsafe { info.create_owned(&self.device) }?;
 
-        self.device.debug(|d| {
-            d.set_object_name(*depth_image, "Depth image");
-            d.set_object_name(*depth_imgview, "Depth image view");
-        });
+        depth_image.set_debug_name("Depth image");
+        depth_imgview.set_debug_name("Depth image view");
 
         self.depth_image = Some(depth_image);
         self.depth_imgview = Some(depth_imgview);

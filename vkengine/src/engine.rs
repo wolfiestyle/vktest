@@ -199,8 +199,8 @@ impl VulkanEngine {
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: The binding slice contains distinct binding numbers and no immutable sampler pointers.
-        let desc_layout = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*desc_layout, "PBR desc layout"));
+        let mut desc_layout = unsafe { info.create_owned(device) }?;
+        desc_layout.set_debug_name("PBR desc layout");
         Ok(desc_layout)
     }
 
@@ -474,7 +474,12 @@ impl VulkanEngine {
         Ok(())
     }
 
-    pub fn begin_secondary_draw_commands(&self, cmd_buffer: vk::CommandBuffer, flags: vk::CommandBufferUsageFlags) -> VulkanResult<()> {
+    /// # Safety
+    /// The secondary command buffer must belong to this device, be ready to begin with the
+    /// supplied flags, and have exclusive host access to both the buffer and its command pool.
+    pub unsafe fn begin_secondary_draw_commands(
+        &self, cmd_buffer: vk::CommandBuffer, flags: vk::CommandBufferUsageFlags,
+    ) -> VulkanResult<()> {
         let mut render_info = vk::CommandBufferInheritanceRenderingInfo::default()
             .color_attachment_formats(slice::from_ref(&self.swapchain.format))
             .depth_attachment_format(self.swapchain.depth_format)
@@ -491,7 +496,10 @@ impl VulkanEngine {
         Ok(())
     }
 
-    pub fn end_secondary_draw_commands(&self, cmd_buffer: vk::CommandBuffer) -> VulkanResult<vk::CommandBuffer> {
+    /// # Safety
+    /// The buffer must be recording on this device and ready to end. Host access to it and its
+    /// command pool must be exclusive.
+    pub unsafe fn end_secondary_draw_commands(&self, cmd_buffer: vk::CommandBuffer) -> VulkanResult<vk::CommandBuffer> {
         unsafe {
             self.device
                 .end_command_buffer(cmd_buffer)
@@ -612,7 +620,7 @@ impl VulkanEngine {
             .push_next(&mut timeline_info);
         unsafe {
             self.device
-                .queue_submit(self.device.graphics_queue, slice::from_ref(&submit_info), vk::Fence::null())
+                .with_queues(|graphics, _| self.device.queue_submit(graphics, slice::from_ref(&submit_info), vk::Fence::null()))
                 .describe_err("Failed to submit draw command buffer")?
         }
 
@@ -625,7 +633,9 @@ impl VulkanEngine {
             .wait_semaphores(slice::from_ref(&render_finish_sem))
             .swapchains(slice::from_ref(&*self.swapchain))
             .image_indices(slice::from_ref(&image_idx));
-        let present_result = unsafe { self.device.swapchain_fn.queue_present(self.device.present_queue, &present_info) };
+        let present_result = self
+            .device
+            .with_queues(|_, present| unsafe { self.device.swapchain_fn.queue_present(present, &present_info) });
         match present_result {
             Ok(suboptimal) => {
                 self.swapchain_needs_recreate = suboptimal || acquire_suboptimal;
@@ -675,11 +685,11 @@ fn fits_fixed_camera_aspect_in_wide_and_tall_windows() {
 
 impl Drop for VulkanEngine {
     fn drop(&mut self) {
+        self.device.device_wait_idle().unwrap();
+        for frame in &mut self.frame_state {
+            frame.execute_on_finish();
+        }
         unsafe {
-            self.device.device_wait_idle().unwrap();
-            for frame in &mut self.frame_state {
-                frame.execute_on_finish();
-            }
             // swapchain must be destroyed before surface
             ManuallyDrop::drop(&mut self.swapchain);
         }
@@ -744,8 +754,8 @@ impl CmdBufferRing {
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(device.dev_info.graphics_idx);
         // SAFETY: The pool uses the graphics family selected at device creation.
-        let pool = unsafe { info.create_owned(device) }?;
-        device.debug(|d| d.set_object_name(*pool, "CmdBufferRing pool"));
+        let mut pool = unsafe { info.create_owned(device) }?;
+        pool.set_debug_name("CmdBufferRing pool");
         // we use N + 1 command buffers so we can write on them right away without waiting for the previous frame
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(*pool)
@@ -765,7 +775,7 @@ impl CmdBufferRing {
         })
     }
 
-    pub(crate) fn draw_payload(&mut self, engine: &VulkanEngine) -> VulkanResult<DrawPayload> {
+    pub(crate) fn begin_draw(&mut self, engine: &VulkanEngine) -> VulkanResult<DrawPayload> {
         let index = (engine.current_frame % self.slots.len() as u64) as usize;
         if !Arc::ptr_eq(self.slots[index].pool.device(), engine.device()) {
             return Err(VkError::InvalidArgument("command pool belongs to another device"));
@@ -774,7 +784,13 @@ impl CmdBufferRing {
         if Arc::strong_count(&self.slots[index]) != 1 {
             *self = Self::new(engine.device())?;
         }
-        let cmd_buffer = self.get_current_buffer(engine)?;
+        let cmd_buffer = self.slots[index].buffer;
+        // SAFETY: The slot is unretained, so no outstanding payload can submit or still be using
+        // it. The renderer exclusively owns this ring throughout recording.
+        unsafe {
+            engine.device.reset_command_buffer(cmd_buffer, Default::default())?;
+            engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
+        }
         Ok(DrawPayload {
             cmd_buffer,
             swapchain_generation: engine.swapchain_generation,
@@ -783,7 +799,15 @@ impl CmdBufferRing {
         })
     }
 
-    pub fn get_current_buffer(&self, engine: &VulkanEngine) -> VulkanResult<vk::CommandBuffer> {
+    /// Resets the current ring slot for an externally managed recording.
+    ///
+    /// # Safety
+    /// The buffer must no longer be pending or needed by an outstanding recording. Synchronize
+    /// all host access to this pool, including recording through previously obtained handles.
+    pub unsafe fn get_current_buffer(&mut self, engine: &VulkanEngine) -> VulkanResult<vk::CommandBuffer> {
+        if !Arc::ptr_eq(self.slots[0].pool.device(), engine.device()) {
+            return Err(VkError::InvalidArgument("command pool belongs to another device"));
+        }
         let cmd_buffer = self[engine.current_frame];
         unsafe { engine.device.reset_command_buffer(cmd_buffer, Default::default())? };
         Ok(cmd_buffer)
@@ -815,13 +839,15 @@ pub struct UploadBuffer {
 impl UploadBuffer {
     pub fn new(device: &Arc<VulkanDevice>, size: vk::DeviceSize, usage: vk::BufferUsageFlags, name: &str) -> VulkanResult<Self> {
         let buffers = (0..QUEUE_DEPTH + 1)
-            .map(|_| device.allocate_cpu_buffer(size, usage).map(Arc::new))
-            .collect::<Result<Vec<_>, _>>()?
+            .map(|_| {
+                let mut buffer = device.allocate_cpu_buffer(size, usage)?;
+                buffer.set_debug_name(name);
+                Ok(Arc::new(buffer))
+            })
+            .collect::<VulkanResult<Vec<_>>>()?
             .try_into()
             .unwrap();
-        let this = Self { buffers };
-        device.debug(|d| this.buffers.iter().for_each(|b| d.set_object_name(b.handle(), name)));
-        Ok(this)
+        Ok(Self { buffers })
     }
 
     pub(crate) fn retain(&self, frame: u64) -> Arc<VkBuffer> {
@@ -934,6 +960,13 @@ impl DrawPayload {
         payload
     }
 
+    pub(crate) fn finish_recording(self, engine: &VulkanEngine) -> VulkanResult<Self> {
+        // SAFETY: Managed draw producers finish on the recording thread under the same exclusive
+        // renderer borrow as begin_draw, before handing the payload to the submitter.
+        unsafe { engine.end_secondary_draw_commands(self.cmd_buffer)? };
+        Ok(self)
+    }
+
     pub(crate) fn retain(&mut self, resource: Arc<dyn Send + Sync>) {
         self.resources.push(resource);
     }
@@ -952,24 +985,22 @@ impl FrameState {
     fn new(device: &Arc<VulkanDevice>) -> VulkanResult<Self> {
         let info = vk::SemaphoreCreateInfo::default();
         // SAFETY: The default info creates a binary semaphore with no dependencies.
-        let image_avail_sem = unsafe { info.create_owned(device) }?;
+        let mut image_avail_sem = unsafe { info.create_owned(device) }?;
         let mut timeline_info = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_info);
         // SAFETY: Timeline semaphores are enabled and the chained type info is live.
-        let in_flight_sem = unsafe { info.create_owned(device) }?;
+        let mut in_flight_sem = unsafe { info.create_owned(device) }?;
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(2);
         // SAFETY: The timestamp pool requests two slots and has no external dependencies.
-        let time_query = unsafe { info.create_owned(device) }?;
+        let mut time_query = unsafe { info.create_owned(device) }?;
         unsafe {
             device.reset_query_pool(*time_query, 0, 2);
         }
-        device.debug(|d| {
-            d.set_object_name(*image_avail_sem, "Image available semaphore");
-            d.set_object_name(*in_flight_sem, "In-flight semaphore");
-            d.set_object_name(*time_query, "Timestamp QueryPool");
-        });
+        image_avail_sem.set_debug_name("Image available semaphore");
+        in_flight_sem.set_debug_name("In-flight semaphore");
+        time_query.set_debug_name("Timestamp QueryPool");
         Ok(Self {
             device: Arc::clone(device),
             image_avail_sem,

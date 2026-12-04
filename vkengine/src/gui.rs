@@ -68,8 +68,8 @@ impl UiRenderer {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The binding borrows the sampler obtained from this engine.
-        let set_layout = unsafe { info.create_owned(&device) }?;
-        device.debug(|d| d.set_object_name(*set_layout, "UiRenderer desc layout"));
+        let mut set_layout = unsafe { info.create_owned(&device) }?;
+        set_layout.set_debug_name("UiRenderer desc layout");
         let push_constants = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
@@ -152,8 +152,9 @@ impl UiRenderer {
             self.buffers_dirty = false;
         }
 
-        let mut payload = self.cmd_buffers.draw_payload(engine)?;
-        self.build_draw_commands(&mut payload, engine)?;
+        let mut payload = self.cmd_buffers.begin_draw(engine)?;
+        self.build_draw_commands(&mut payload, engine);
+        let payload = payload.finish_recording(engine)?;
         if self.textures_to_free.is_empty() {
             return Ok(payload);
         }
@@ -229,7 +230,7 @@ impl UiRenderer {
         let buffer = self.buffers.for_overwrite(self.local_frame)?;
         let resized = buffer.ensure_capacity(total_bytes as _, false)?;
         if resized {
-            self.device.debug(|d| d.set_object_name(buffer.handle(), "UiRenderer buffer"))
+            buffer.set_debug_name("UiRenderer buffer");
         }
         // write vertices and indices on the same buffer
         let mut vert_offset = 0;
@@ -249,12 +250,11 @@ impl UiRenderer {
         Ok(())
     }
 
-    fn build_draw_commands(&mut self, payload: &mut DrawPayload, engine: &VulkanEngine) -> VulkanResult<()> {
+    fn build_draw_commands(&mut self, payload: &mut DrawPayload, engine: &VulkanEngine) {
         let cmd_buffer = payload.cmd_buffer;
         payload.retain(self.pipeline.clone());
         payload.retain(self.buffers.retain(self.local_frame));
         let device = &*self.device;
-        engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
         let buffer = self.buffers[self.local_frame].handle();
         unsafe {
@@ -316,8 +316,6 @@ impl UiRenderer {
             }
         }
         drop(label);
-        engine.end_secondary_draw_commands(cmd_buffer)?;
-        Ok(())
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {

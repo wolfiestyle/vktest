@@ -24,10 +24,12 @@ pub struct VulkanDevice {
     surface: Mutex<vk::SurfaceKHR>,
     pub dev_info: DeviceInfo,
     pub device: ash::Device,
-    pub graphics_queue: vk::Queue,
-    pub present_queue: vk::Queue,
+    // The two roles can identify the same Vulkan queue.
+    queues: Mutex<(vk::Queue, vk::Queue)>,
     // Immutable samplers must survive their layouts, including layouts held after engine drop.
     samplers: Mutex<HashMap<SamplerOptions, vk::Sampler>>,
+    // Held from allocation through recording, fence wait/reset and command buffer release.
+    // This guard also serializes all uses of onetime_fence.
     onetime_pool: Mutex<vk::CommandPool>,
     onetime_fence: vk::Fence,
     pub swapchain_fn: khr::swapchain::Device,
@@ -84,8 +86,7 @@ impl VulkanDevice {
             surface: Mutex::new(surface),
             dev_info,
             device,
-            graphics_queue,
-            present_queue,
+            queues: Mutex::new((graphics_queue, present_queue)),
             samplers: Default::default(),
             onetime_pool: Mutex::new(transfer_pool),
             onetime_fence: transfer_fence,
@@ -94,12 +95,25 @@ impl VulkanDevice {
             allocator: ManuallyDrop::new(allocator.into()),
         };
 
-        this.debug(|d| {
+        this.debug(|d| unsafe {
             d.set_object_name(transfer_pool, "One-time command pool");
             d.set_object_name(this.onetime_fence, "One-time fence");
         });
 
         Ok(this)
+    }
+
+    /// Runs a host operation with exclusive access to the graphics and presentation queues, in that order.
+    /// Use the handles only during the callback. The callback must not reenter queue access or
+    /// call engine operations that acquire the transfer pool (the transfer pool is locked first).
+    pub fn with_queues<R>(&self, operation: impl FnOnce(vk::Queue, vk::Queue) -> R) -> R {
+        let queues = self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        operation(queues.0, queues.1)
+    }
+
+    /// Waits for all queues while excluding concurrent host submissions and presentation.
+    pub fn device_wait_idle(&self) -> ash::prelude::VkResult<()> {
+        self.with_queues(|_, _| unsafe { self.device.device_wait_idle() })
     }
 
     pub(crate) fn surface(&self) -> vk::SurfaceKHR {
@@ -169,9 +183,11 @@ impl VulkanDevice {
             self.device
                 .end_command_buffer(cmd_buffer)
                 .describe_err("Failed to end recording command buffer")?;
-            self.device
-                .queue_submit(self.graphics_queue, slice::from_ref(&submit_info), self.onetime_fence)
-                .describe_err("Failed to submit queue")?;
+            self.with_queues(|graphics, _| {
+                self.device
+                    .queue_submit(graphics, slice::from_ref(&submit_info), self.onetime_fence)
+            })
+            .describe_err("Failed to submit queue")?;
             self.device
                 .wait_for_fences(slice::from_ref(&self.onetime_fence), true, u64::MAX)
                 .describe_err("Failed to wait fence")?;
@@ -299,17 +315,14 @@ impl VulkanDevice {
     ) -> VulkanResult<VkBuffer> {
         let size = size_of_val(data) as _;
         let mut src_buffer = self.allocate_cpu_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        let dst_buffer = self.allocate_gpu_buffer(size, vk::BufferUsageFlags::TRANSFER_DST | usage)?;
+        let mut dst_buffer = self.allocate_gpu_buffer(size, vk::BufferUsageFlags::TRANSFER_DST | usage)?;
 
         src_buffer.map()?.write_slice(data, 0);
         self.copy_buffer(&src_buffer, &dst_buffer, 0)?;
 
-        self.debug(|d| {
-            d.set_object_name(
-                dst_buffer.handle(),
-                &format!("Buffer {:?}", (dst_buffer.props().location, dst_buffer.props().usage)),
-            )
-        });
+        if self.debug_utils().is_some() {
+            dst_buffer.set_debug_name(&format!("Buffer {:?}", (dst_buffer.props().location, dst_buffer.props().usage)));
+        }
         drop(src_buffer);
         Ok(dst_buffer)
     }
@@ -398,7 +411,10 @@ impl VulkanDevice {
         }
     }
 
-    pub fn transition_image_layout(
+    /// # Safety
+    /// The command buffer must be recording on this device with exclusive host access to it and
+    /// its pool. The image, subresources, layouts and synchronization must be valid for the barrier.
+    pub unsafe fn transition_image_layout(
         &self, cmd_buffer: vk::CommandBuffer, image: vk::Image, subresource: vk::ImageSubresourceRange, old_layout: vk::ImageLayout,
         new_layout: vk::ImageLayout,
     ) {
@@ -615,13 +631,16 @@ impl VulkanDevice {
 
         let (pool, cmd) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd, c"Upload texture mip levels", TRANSFER_LABEL_COLOR);
-        self.transition_image_layout(
-            cmd,
-            *image,
-            params.subresource_range(),
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
+        unsafe {
+            self.transition_image_layout(
+                cmd,
+                *image,
+                params.subresource_range(),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+        };
         unsafe {
             self.device
                 .cmd_copy_buffer_to_image(cmd, *staging, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
@@ -698,7 +717,7 @@ impl VulkanDevice {
         // create staging buffer that will contain the image bytes
         let mut src_buffer = self.allocate_cpu_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
         // create destination image that will be usable from shaders
-        let tex_image = self.allocate_image(
+        let mut tex_image = self.allocate_image(
             params,
             flags,
             vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
@@ -709,13 +728,16 @@ impl VulkanDevice {
         // setup all layers and mip levels for transfer
         let (pool, cmd_buffer) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
-        self.transition_image_layout(
-            cmd_buffer,
-            *tex_image,
-            params.subresource_range(),
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
+        unsafe {
+            self.transition_image_layout(
+                cmd_buffer,
+                *tex_image,
+                params.subresource_range(),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+        };
         unsafe {
             // copy the image bytes into the base mip level
             let region = vk::BufferImageCopy::default()
@@ -740,12 +762,9 @@ impl VulkanDevice {
         drop(label);
         self.end_one_time_commands(pool, cmd_buffer)?;
 
-        self.debug(|d| {
-            d.set_object_name(
-                tex_image.handle(),
-                &format!("Image {:?}", (params.width, params.height, params.layers)),
-            )
-        });
+        if self.debug_utils().is_some() {
+            tex_image.set_debug_name(&format!("Image {:?}", (params.width, params.height, params.layers)));
+        }
 
         Ok(tex_image)
     }
@@ -771,13 +790,16 @@ impl VulkanDevice {
         let (pool, cmd_buffer) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd_buffer, c"Update texture", TRANSFER_LABEL_COLOR);
         // transition everything because we're gonna recreate mipmaps after
-        self.transition_image_layout(
-            cmd_buffer,
-            image.handle(),
-            image.props().subresource_range(),
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
+        unsafe {
+            self.transition_image_layout(
+                cmd_buffer,
+                image.handle(),
+                image.props().subresource_range(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+        };
         unsafe {
             // update base mip
             let region = vk::BufferImageCopy::default()
@@ -907,8 +929,6 @@ impl std::fmt::Debug for VulkanDevice {
             .field("instance", &self.instance)
             .field("surface", &self.surface)
             .field("dev_info", &self.dev_info)
-            .field("graphics_queue", &self.graphics_queue)
-            .field("present_queue", &self.present_queue)
             .field("transfer_pool", &self.onetime_pool)
             .field("transfer_fence", &self.onetime_fence)
             .finish_non_exhaustive()
@@ -976,6 +996,16 @@ pub struct MemoryObject<T: VulkanHandle, P> {
 }
 
 impl<T: VulkanHandle, P> MemoryObject<T, P> {
+    /// Names this allocation on its owning device when Vulkan debug utilities are enabled.
+    pub fn set_debug_name(&mut self, name: &str)
+    where
+        T: vk::Handle,
+    {
+        // SAFETY: The allocation owns the live handle and its device. The mutable borrow
+        // excludes other safe accesses, and raw handle users must synchronize their calls.
+        self.device.debug(|debug| unsafe { debug.set_object_name(self.handle, name) });
+    }
+
     /// Returns the raw Vulkan handle. The allocation retains ownership.
     #[inline]
     pub fn handle(&self) -> T {
