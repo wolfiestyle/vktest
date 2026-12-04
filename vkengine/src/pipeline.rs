@@ -8,6 +8,25 @@ use ash::vk;
 use std::slice;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GraphicsPipelineTarget {
+    pub(crate) color_format: vk::Format,
+    depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
+    reverse_depth: bool,
+}
+
+impl GraphicsPipelineTarget {
+    pub(crate) fn from_engine(engine: &VulkanEngine) -> Self {
+        Self {
+            color_format: engine.swapchain.format,
+            depth_format: engine.swapchain.depth_format,
+            samples: engine.swapchain.samples,
+            reverse_depth: engine.reverse_depth,
+        }
+    }
+}
+
 pub struct Pipeline {
     handle: VkOwned<vk::Pipeline>,
     pub(crate) layout: VkOwned<vk::PipelineLayout>,

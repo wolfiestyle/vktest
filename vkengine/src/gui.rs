@@ -2,7 +2,7 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ImageData, VulkanDevice};
 use crate::engine::{CmdBufferRing, DrawPayload, UploadBuffer, VulkanEngine};
 use crate::format::FormatInfo;
-use crate::pipeline::{Pipeline, PipelineMode, Shader};
+use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 use crate::texture::{Texture, TextureOptions};
 use crate::types::VulkanResult;
 use ash::vk;
@@ -36,6 +36,7 @@ pub struct UiRenderer {
     textures_to_free: HashSet<TextureId>,
     shader: Shader,
     pipeline: Arc<Pipeline>,
+    pipeline_target: GraphicsPipelineTarget,
     set_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
     buffers: UploadBuffer,
@@ -99,6 +100,7 @@ impl UiRenderer {
             textures_to_free: HashSet::new(),
             shader,
             pipeline: Arc::new(pipeline),
+            pipeline_target: GraphicsPipelineTarget::from_engine(engine),
             set_layout,
             push_constants,
             buffers,
@@ -130,9 +132,7 @@ impl UiRenderer {
     }
 
     pub fn draw(&mut self, engine: &VulkanEngine) -> VulkanResult<DrawPayload> {
-        if !Arc::ptr_eq(&self.device, engine.device()) {
-            return Err(crate::VkError::InvalidArgument("UI renderer belongs to another device"));
-        }
+        self.rebuild_pipeline(engine)?;
         if let Some(output) = &mut self.frame_output {
             let device = &self.device;
             let textures = &mut self.textures;
@@ -318,11 +318,16 @@ impl UiRenderer {
         drop(label);
     }
 
+    /// Refresh the pipeline for the current render target. Drawing also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
-            return Err(crate::VkError::InvalidArgument("pipeline belongs to another device"));
+            return Err(crate::VkError::InvalidArgument("UI renderer belongs to another device"));
         }
-        self.pipeline = Arc::new(Self::create_pipeline(engine, &self.shader, &self.set_layout, &self.push_constants)?);
+        let target = GraphicsPipelineTarget::from_engine(engine);
+        if self.pipeline_target != target {
+            self.pipeline = Arc::new(Self::create_pipeline(engine, &self.shader, &self.set_layout, &self.push_constants)?);
+            self.pipeline_target = target;
+        }
         Ok(())
     }
 

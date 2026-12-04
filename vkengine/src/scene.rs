@@ -170,7 +170,7 @@ pub struct SceneRenderer {
     brdf_lut: Option<Texture>,
     black_cubemap: Texture,
     neutral_brdf: Texture,
-    skybox: Option<(SkyboxRenderer, RenderTarget)>,
+    skybox: Option<SkyboxRenderer>,
     blend_renderer: BlendRenderer,
     pool: yastl::Pool,
     mesh_draws: Vec<Option<VulkanResult<Option<DrawPayload>>>>,
@@ -178,8 +178,6 @@ pub struct SceneRenderer {
     settings: RenderSettings,
     engine: VulkanEngine,
 }
-
-type RenderTarget = (vk::Format, vk::SampleCountFlags);
 
 impl SceneRenderer {
     pub fn new<W>(window: Arc<W>, app_name: &str, device_selection: DeviceSelection) -> VulkanResult<Self>
@@ -445,7 +443,6 @@ impl SceneRenderer {
     pub fn create_egui_overlay(&self, window: &winit::window::Window) -> VulkanResult<EguiOverlay> {
         Ok(EguiOverlay {
             renderer: self.id,
-            target: (self.engine.swapchain.format, self.engine.swapchain.samples),
             ui: crate::gui::UiRenderer::new(window, &self.engine)?,
         })
     }
@@ -479,16 +476,12 @@ impl SceneRenderer {
         }
 
         let engine = &mut self.engine;
-        let target = (engine.swapchain.format, engine.swapchain.samples);
         let skybox = if let Some((cubemap, lod)) = skybox_view {
             if self.skybox.is_none() {
-                self.skybox = Some((SkyboxRenderer::new(engine)?, target));
+                self.skybox = Some(SkyboxRenderer::new(engine)?);
             }
-            let (skybox, pipeline_target) = self.skybox.as_mut().unwrap();
-            if *pipeline_target != target {
-                skybox.rebuild_pipeline(engine)?;
-                *pipeline_target = target;
-            }
+            let skybox = self.skybox.as_mut().unwrap();
+            skybox.rebuild_pipeline(engine)?;
             skybox.lod = lod;
             Some((skybox, cubemap))
         } else {
@@ -520,7 +513,7 @@ impl SceneRenderer {
             // egui-winit owns an AppKit event monitor on macOS.
             #[cfg(feature = "egui")]
             {
-                frame.overlay.map(|overlay| overlay.draw(engine, target))
+                frame.overlay.map(|overlay| overlay.ui.draw(engine))
             }
             #[cfg(not(feature = "egui"))]
             None
@@ -569,7 +562,6 @@ impl SceneRenderer {
 #[cfg(feature = "egui")]
 pub struct EguiOverlay {
     renderer: u64,
-    target: RenderTarget,
     ui: crate::gui::UiRenderer,
 }
 
@@ -582,13 +574,5 @@ impl EguiOverlay {
     pub fn run(&mut self, window: &winit::window::Window, build: impl FnMut(&mut crate::gui::egui::Ui)) {
         self.ui.run(window, build);
         self.ui.event_output(window);
-    }
-
-    fn draw(&mut self, engine: &VulkanEngine, target: RenderTarget) -> VulkanResult<DrawPayload> {
-        if self.target != target {
-            self.ui.rebuild_pipeline(engine)?;
-            self.target = target;
-        }
-        self.ui.draw(engine)
     }
 }

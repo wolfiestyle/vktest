@@ -2,7 +2,7 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkBuffer, VulkanDevice};
 use crate::engine::{CmdBufferRing, DrawPayload, UploadBuffer, VulkanEngine};
 use crate::format::FormatInfo;
-use crate::pipeline::{Pipeline, PipelineMode, Shader};
+use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 use crate::texture::Texture;
 use crate::types::{VkError, VulkanResult};
 use crate::vertex::{IndexInput, VertexInput};
@@ -56,25 +56,6 @@ pub enum MeshAlphaMode {
 type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode);
 type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct MeshPipelineTarget {
-    color_format: vk::Format,
-    depth_format: vk::Format,
-    samples: vk::SampleCountFlags,
-    reverse_depth: bool,
-}
-
-impl MeshPipelineTarget {
-    fn from_engine(engine: &VulkanEngine) -> Self {
-        Self {
-            color_format: engine.swapchain.format,
-            depth_format: engine.swapchain.depth_format,
-            samples: engine.swapchain.samples,
-            reverse_depth: engine.reverse_depth,
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MeshVertexAttribute {
     location: u32,
@@ -85,7 +66,7 @@ struct MeshVertexAttribute {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MeshPipelineKey {
-    target: MeshPipelineTarget,
+    target: GraphicsPipelineTarget,
     variant: MeshPipelineVariant,
     binding: u32,
     stride: u32,
@@ -107,7 +88,7 @@ impl MeshPipelineCache {
     }
 
     fn get_pipelines<V: VertexInput>(
-        &mut self, engine: &VulkanEngine, target: MeshPipelineTarget, variants: impl IntoIterator<Item = MeshPipelineVariant>,
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variants: impl IntoIterator<Item = MeshPipelineVariant>,
     ) -> VulkanResult<MeshPipelines> {
         let mut pipelines = HashMap::new();
         for variant in variants {
@@ -122,7 +103,7 @@ impl MeshPipelineCache {
     }
 
     fn get_pipeline<V: VertexInput>(
-        &mut self, engine: &VulkanEngine, target: MeshPipelineTarget, variant: MeshPipelineVariant,
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant,
     ) -> VulkanResult<Arc<Pipeline>> {
         let (topology, shading, alpha_mode) = variant;
         let supported = match topology {
@@ -308,7 +289,7 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
 #[derive(Debug)]
 pub struct MeshRenderer<V> {
     device: Arc<VulkanDevice>,
-    pipeline_target: MeshPipelineTarget,
+    pipeline_target: GraphicsPipelineTarget,
     pipelines: MeshPipelines,
     geometry: Arc<MeshGeometry<V>>,
     cmd_buffers: CmdBufferRing,
@@ -400,7 +381,7 @@ impl<V: VertexInput> MeshRenderer<V> {
         pipeline_keys: impl IntoIterator<Item = MeshPipelineVariant>,
     ) -> VulkanResult<Self> {
         let device = engine.device.clone();
-        let pipeline_target = MeshPipelineTarget::from_engine(engine);
+        let pipeline_target = GraphicsPipelineTarget::from_engine(engine);
         let pipelines = engine
             .mesh_pipelines
             .lock()
@@ -670,7 +651,7 @@ impl<V: VertexInput> MeshRenderer<V> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
             return Err(VkError::InvalidArgument("pipeline belongs to another device"));
         }
-        let target = MeshPipelineTarget::from_engine(engine);
+        let target = GraphicsPipelineTarget::from_engine(engine);
         if self.pipeline_target != target {
             self.pipelines = engine
                 .mesh_pipelines
@@ -978,6 +959,7 @@ pub struct SkyboxRenderer {
     push_constants: vk::PushConstantRange,
     shader: Shader,
     pipeline: Arc<Pipeline>,
+    pipeline_target: GraphicsPipelineTarget,
     cmd_buffers: CmdBufferRing,
     pub lod: f32,
 }
@@ -1010,13 +992,7 @@ impl SkyboxRenderer {
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(size_of::<SkyboxParams>() as _);
-        let builder = Pipeline::builder_graphics(&shader)
-            .descriptor_layout(&desc_layout)
-            .push_constants(slice::from_ref(&push_constants))
-            .render_to_swapchain(&engine.swapchain)
-            .mode(PipelineMode::Background);
-        // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
-        let pipeline = unsafe { builder.build(engine) }?;
+        let pipeline = Self::create_pipeline(engine, &shader, &desc_layout, &push_constants)?;
 
         let cmd_buffers = CmdBufferRing::new(&device)?;
 
@@ -1026,6 +1002,7 @@ impl SkyboxRenderer {
             push_constants,
             shader,
             pipeline: Arc::new(pipeline),
+            pipeline_target: GraphicsPipelineTarget::from_engine(engine),
             cmd_buffers,
             lod: 0.0,
         })
@@ -1033,6 +1010,7 @@ impl SkyboxRenderer {
 
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
         cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE)?;
+        self.rebuild_pipeline(engine)?;
         let mut payload = self.cmd_buffers.begin_draw(engine)?;
         payload.keep_alive(cubemap.storage.clone());
         payload.keep_alive(self.pipeline.clone());
@@ -1076,19 +1054,34 @@ impl SkyboxRenderer {
         payload.finish_recording(engine)
     }
 
+    /// Refresh the pipeline for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
             return Err(VkError::InvalidArgument("pipeline belongs to another device"));
         }
-        let builder = Pipeline::builder_graphics(&self.shader)
-            .descriptor_layout(&self.desc_layout)
-            .push_constants(slice::from_ref(&self.push_constants))
+        let target = GraphicsPipelineTarget::from_engine(engine);
+        if self.pipeline_target != target {
+            self.pipeline = Arc::new(Self::create_pipeline(
+                engine,
+                &self.shader,
+                &self.desc_layout,
+                &self.push_constants,
+            )?);
+            self.pipeline_target = target;
+        }
+        Ok(())
+    }
+
+    fn create_pipeline(
+        engine: &VulkanEngine, shader: &Shader, desc_layout: &vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
+    ) -> VulkanResult<Pipeline> {
+        let builder = Pipeline::builder_graphics(shader)
+            .descriptor_layout(desc_layout)
+            .push_constants(slice::from_ref(push_constants))
             .render_to_swapchain(&engine.swapchain)
             .mode(PipelineMode::Background);
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
-        let pipeline = unsafe { builder.build(engine) }?;
-        self.pipeline = Arc::new(pipeline);
-        Ok(())
+        unsafe { builder.build(engine) }
     }
 }
 
