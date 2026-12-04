@@ -32,10 +32,8 @@ pub struct VulkanDevice {
     queues: Mutex<(vk::Queue, vk::Queue)>,
     // Immutable samplers must survive their layouts, including layouts held after engine drop.
     samplers: Mutex<HashMap<SamplerOptions, vk::Sampler>>,
-    // Held from allocation through recording, fence wait/reset and command buffer release.
-    // This guard also serializes all uses of onetime_fence.
-    onetime_pool: Mutex<vk::CommandPool>,
-    onetime_fence: vk::Fence,
+    // Held from command buffer allocation through completion and release.
+    transfer: Mutex<TransferState>,
     swapchain_fn: khr::swapchain::Device,
     pushdesc_fn: khr::push_descriptor::Device,
     allocator: ManuallyDrop<Mutex<Allocator>>,
@@ -85,8 +83,10 @@ impl VulkanDevice {
             device,
             queues: Mutex::new((graphics_queue, present_queue)),
             samplers: Default::default(),
-            onetime_pool: Mutex::new(transfer_pool),
-            onetime_fence: transfer_fence,
+            transfer: Mutex::new(TransferState {
+                pool: transfer_pool,
+                fence: Some(transfer_fence),
+            }),
             swapchain_fn,
             pushdesc_fn,
             allocator: ManuallyDrop::new(allocator.into()),
@@ -94,7 +94,7 @@ impl VulkanDevice {
 
         this.debug(|d| unsafe {
             d.set_object_name(transfer_pool, "One-time command pool");
-            d.set_object_name(this.onetime_fence, "One-time fence");
+            d.set_object_name(transfer_fence, "One-time fence");
         });
 
         Ok(this)
@@ -178,45 +178,24 @@ impl VulkanDevice {
         unsafe { info.create(&self.device) }
     }
 
-    pub(crate) fn begin_one_time_commands(&self) -> VulkanResult<(std::sync::MutexGuard<'_, vk::CommandPool>, vk::CommandBuffer)> {
-        let pool = self.onetime_pool.lock().unwrap();
+    pub(crate) fn begin_one_time_commands(&self) -> VulkanResult<TransferCommands<'_>> {
+        let state = self.transfer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(*pool)
+            .command_pool(state.pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         // SAFETY: The live transfer pool belongs to this device and is locked by this operation.
-        let cmd_buffer = unsafe { info.create(&self.device) }?[0];
+        let buffer = unsafe { info.create(&self.device) }?[0];
+        let commands = TransferCommands {
+            device: self,
+            state,
+            buffer,
+            pending: false,
+        };
         let begin_info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe {
-            self.device
-                .begin_command_buffer(cmd_buffer, &begin_info)
-                .describe_err("Failed to begin recording command buffer")?;
-        }
-        Ok((pool, cmd_buffer))
-    }
-
-    pub(crate) fn end_one_time_commands(
-        &self, pool: std::sync::MutexGuard<'_, vk::CommandPool>, cmd_buffer: vk::CommandBuffer,
-    ) -> VulkanResult<()> {
-        let submit_info = vk::SubmitInfo::default().command_buffers(slice::from_ref(&cmd_buffer));
-        unsafe {
-            self.device
-                .end_command_buffer(cmd_buffer)
-                .describe_err("Failed to end recording command buffer")?;
-            self.with_queues(|graphics, _| {
-                self.device
-                    .queue_submit(graphics, slice::from_ref(&submit_info), self.onetime_fence)
-            })
-            .describe_err("Failed to submit queue")?;
-            self.device
-                .wait_for_fences(slice::from_ref(&self.onetime_fence), true, u64::MAX)
-                .describe_err("Failed to wait fence")?;
-            self.device
-                .reset_fences(slice::from_ref(&self.onetime_fence))
-                .describe_err("Failed to reset fence")?;
-            self.device.free_command_buffers(*pool, slice::from_ref(&cmd_buffer));
-        }
-        Ok(())
+        // SAFETY: The fresh command buffer and its pool are exclusively accessed.
+        unsafe { self.device.begin_command_buffer(buffer, &begin_info) }.describe_err("Failed to begin recording command buffer")?;
+        Ok(commands)
     }
 
     pub fn allocate_buffer(self: &Arc<Self>, size: vk::DeviceSize, params: BufferParams) -> VulkanResult<VkBuffer> {
@@ -302,7 +281,8 @@ impl VulkanDevice {
             return Err(VkError::InvalidArgument("destination buffer requires TRANSFER_DST usage"));
         }
         let copy_region = buffer_copy_region(src_buffer.size(), dst_buffer.size(), dst_offset)?;
-        let (pool, cmd_buffer) = self.begin_one_time_commands()?;
+        let commands = self.begin_one_time_commands()?;
+        let cmd_buffer = commands.buffer();
         let label = self.command_label(cmd_buffer, c"Copy buffer", TRANSFER_LABEL_COLOR);
         unsafe {
             self.device
@@ -328,7 +308,7 @@ impl VulkanDevice {
             }
         }
         drop(label);
-        self.end_one_time_commands(pool, cmd_buffer)
+        commands.submit_and_wait()
     }
 
     pub fn create_buffer_from_data<T: bytemuck::NoUninit>(
@@ -688,7 +668,8 @@ impl VulkanDevice {
             }
         }
 
-        let (pool, cmd) = self.begin_one_time_commands()?;
+        let commands = self.begin_one_time_commands()?;
+        let cmd = commands.buffer();
         let label = self.command_label(cmd, c"Upload texture mip levels", TRANSFER_LABEL_COLOR);
         // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
         unsafe {
@@ -723,7 +704,7 @@ impl VulkanDevice {
             );
         }
         drop(label);
-        self.end_one_time_commands(pool, cmd)?;
+        commands.submit_and_wait()?;
         Ok(image)
     }
 
@@ -764,7 +745,8 @@ impl VulkanDevice {
         // write image data to the staging buffer
         data.write_to_buffer(&mut src_buffer.map()?);
         // setup all layers and mip levels for transfer
-        let (pool, cmd_buffer) = self.begin_one_time_commands()?;
+        let commands = self.begin_one_time_commands()?;
+        let cmd_buffer = commands.buffer();
         let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
         // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
         unsafe {
@@ -790,7 +772,7 @@ impl VulkanDevice {
             self.generate_mipmaps(cmd_buffer, *tex_image, params);
         }
         drop(label);
-        self.end_one_time_commands(pool, cmd_buffer)?;
+        commands.submit_and_wait()?;
 
         if self.debug_utils().is_some() {
             tex_image.set_debug_name(&format!("Image {:?}", (params.width, params.height, params.layers)));
@@ -830,7 +812,8 @@ impl VulkanDevice {
             .allocate_cpu_buffer(size as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC)?;
         data.write_to_buffer(&mut src_buffer.map()?);
 
-        let (pool, cmd_buffer) = self.begin_one_time_commands()?;
+        let commands = self.begin_one_time_commands()?;
+        let cmd_buffer = commands.buffer();
         let label = self.command_label(cmd_buffer, c"Update texture", TRANSFER_LABEL_COLOR);
         // Synchronize prior graphics or compute uses on this queue, including sampled reads.
         let src_access = if current_layout == vk::ImageLayout::UNDEFINED {
@@ -859,7 +842,7 @@ impl VulkanDevice {
             self.generate_mipmaps(cmd_buffer, image.handle(), params);
         }
         drop(label);
-        self.end_one_time_commands(pool, cmd_buffer)
+        commands.submit_and_wait()
     }
 
     fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
@@ -962,8 +945,11 @@ impl Drop for VulkanDevice {
                 self.device.destroy_sampler(sampler, None);
             }
             ManuallyDrop::drop(&mut self.allocator);
-            self.device.destroy_command_pool(*self.onetime_pool.get_mut().unwrap(), None);
-            self.device.destroy_fence(self.onetime_fence, None);
+            let transfer = self.transfer.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.device.destroy_command_pool(transfer.pool, None);
+            if let Some(fence) = transfer.fence {
+                self.device.destroy_fence(fence, None);
+            }
             self.device.destroy_device(None);
         }
     }
@@ -974,9 +960,116 @@ impl std::fmt::Debug for VulkanDevice {
         f.debug_struct("VulkanDevice")
             .field("instance", &self.instance)
             .field("dev_info", self.dev_info())
-            .field("transfer_pool", &self.onetime_pool)
-            .field("transfer_fence", &self.onetime_fence)
+            .field("transfer", &self.transfer)
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct TransferState {
+    pool: vk::CommandPool,
+    fence: Option<vk::Fence>,
+}
+
+#[must_use = "call submit_and_wait to execute the transfer, or drop the guard to discard it"]
+pub(crate) struct TransferCommands<'a> {
+    device: &'a VulkanDevice,
+    state: std::sync::MutexGuard<'a, TransferState>,
+    buffer: vk::CommandBuffer,
+    pending: bool,
+}
+
+impl TransferCommands<'_> {
+    pub(crate) fn buffer(&self) -> vk::CommandBuffer {
+        self.buffer
+    }
+
+    /// Submits the transfer and waits before returning to the caller that owns its resources.
+    pub(crate) fn submit_and_wait(mut self) -> VulkanResult<()> {
+        let device = self.device;
+        // SAFETY: The guard keeps this buffer and its pool exclusively accessed.
+        unsafe { device.end_command_buffer(self.buffer) }.describe_err("Failed to end recording command buffer")?;
+        let fence = match self.state.fence {
+            Some(fence) => fence,
+            None => {
+                // SAFETY: The default fence info creates an unsignaled fence on this device.
+                let fence = unsafe { vk::FenceCreateInfo::default().create(device) }?;
+                self.state.fence = Some(fence);
+                // SAFETY: The newly created fence is exclusively accessed by this transfer.
+                device.debug(|debug| unsafe { debug.set_object_name(fence, "One-time fence") });
+                fence
+            }
+        };
+        let info = vk::SubmitInfo::default().command_buffers(slice::from_ref(&self.buffer));
+        // SAFETY: The buffer is executable, the fence is unsignaled, and queue access is locked.
+        // The transfer caller owns the referenced resources until this method returns.
+        let result = device.with_queues(|graphics, _| unsafe { device.queue_submit(graphics, slice::from_ref(&info), fence) });
+        if result == Err(vk::Result::ERROR_DEVICE_LOST) {
+            self.discard_fence();
+        }
+        result.describe_err("Failed to submit transfer")?;
+        self.pending = true;
+
+        // SAFETY: The transfer state lock excludes other host access to this fence.
+        let wait = unsafe { device.wait_for_fences(slice::from_ref(&fence), true, u64::MAX) };
+        let completion = wait_for_transfer(wait, || {
+            // SAFETY: The fallback waits on the same graphics queue under its host lock.
+            device.with_queues(|graphics, _| unsafe { device.queue_wait_idle(graphics) })
+        });
+        // Device loss also ends Vulkan's pending-resource lifetime requirements.
+        self.pending = false;
+        if let Err(error) = completion {
+            self.discard_fence();
+            return Err(VkError::VulkanMsg("Transfer device lost while waiting for completion", error));
+        }
+
+        // SAFETY: The transfer has completed and the fence is still exclusively accessed.
+        if let Err(error) = unsafe { device.reset_fences(slice::from_ref(&fence)) } {
+            self.discard_fence();
+            if error == vk::Result::ERROR_DEVICE_LOST {
+                return Err(VkError::VulkanMsg("Transfer device lost while resetting its fence", error));
+            }
+            // The copy completed. The next transfer will allocate a new unsignaled fence.
+        }
+        Ok(())
+    }
+
+    fn discard_fence(&mut self) {
+        if let Some(fence) = self.state.fence.take() {
+            // SAFETY: The transfer completed or Vulkan reported device loss.
+            unsafe { self.device.destroy_fence(fence, None) };
+        }
+    }
+}
+
+impl Drop for TransferCommands<'_> {
+    fn drop(&mut self) {
+        // Unwinding while the submission is pending would also release the caller's resources.
+        if self.pending {
+            std::process::abort();
+        }
+        // SAFETY: This buffer is not pending, and the guard still holds its pool lock.
+        unsafe { self.device.free_command_buffers(self.state.pool, slice::from_ref(&self.buffer)) };
+    }
+}
+
+/// Returns only after completion or device loss, so the transfer's borrowed resources can be released.
+fn wait_for_transfer(
+    fence_result: ash::prelude::VkResult<()>, wait_idle: impl FnOnce() -> ash::prelude::VkResult<()>,
+) -> ash::prelude::VkResult<()> {
+    match fence_result {
+        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => fence_result,
+        Err(wait_error) => match wait_idle() {
+            result @ (Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) => result,
+            Err(idle_error) => {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Cannot establish Vulkan transfer completion. Fence wait returned {wait_error:?}, queue wait returned {idle_error:?}."
+                );
+                std::process::abort();
+            }
+        },
     }
 }
 
@@ -1140,7 +1233,8 @@ impl MemoryObject<vk::Buffer, BufferParams> {
         }
         let new_buffer = self.device.allocate_buffer(new_size, new_props)?;
         if preserve_contents {
-            let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
+            let commands = self.device.begin_one_time_commands()?;
+            let cmd_buffer = commands.buffer();
             let label = self
                 .device
                 .command_label(cmd_buffer, c"Copy existing buffer contents", TRANSFER_LABEL_COLOR);
@@ -1154,7 +1248,7 @@ impl MemoryObject<vk::Buffer, BufferParams> {
                     .cmd_copy_buffer(cmd_buffer, self.handle, *new_buffer, slice::from_ref(&copy_region));
             }
             drop(label);
-            self.device.end_one_time_commands(pool, cmd_buffer)?;
+            commands.submit_and_wait()?;
         }
         *self = new_buffer;
         Ok(())
@@ -1604,6 +1698,23 @@ fn mip_upload_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_wait_uses_queue_idle_when_the_fence_wait_fails() {
+        let failure = Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        assert_eq!(wait_for_transfer(failure, || Ok(())), Ok(()));
+        assert_eq!(
+            wait_for_transfer(failure, || Err(vk::Result::ERROR_DEVICE_LOST)),
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        );
+    }
+
+    #[test]
+    fn transfer_wait_skips_queue_idle_after_completion_or_device_loss() {
+        for result in [Ok(()), Err(vk::Result::ERROR_DEVICE_LOST)] {
+            assert_eq!(wait_for_transfer(result, || panic!("queue wait should be skipped")), result);
+        }
+    }
 
     #[test]
     fn rejects_invalid_image_creation_parameters() {

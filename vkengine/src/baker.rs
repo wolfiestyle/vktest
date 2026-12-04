@@ -200,7 +200,8 @@ impl Baker {
             vk::Sampler::null(),
             Some("Irradiance map"),
         )?;
-        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
+        let commands = self.device.begin_one_time_commands()?;
+        let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
@@ -228,7 +229,7 @@ impl Baker {
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
-        self.device.end_one_time_commands(pool, cmd_buffer)?;
+        commands.submit_and_wait()?;
         Ok(irrmap)
     }
 
@@ -250,7 +251,8 @@ impl Baker {
             vk::Sampler::null(),
             Some("Prefiltered map"),
         )?;
-        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
+        let commands = self.device.begin_one_time_commands()?;
+        let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
@@ -315,7 +317,7 @@ impl Baker {
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
-        self.device.end_one_time_commands(pool, cmd_buffer)?;
+        commands.submit_and_wait()?;
         for info in mip_infos {
             unsafe { self.device.destroy_image_view(info.image_view, None) };
         }
@@ -337,7 +339,8 @@ impl Baker {
             vk::Sampler::null(),
             Some("BRDF lut"),
         )?;
-        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
+        let commands = self.device.begin_one_time_commands()?;
+        let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
@@ -359,7 +362,7 @@ impl Baker {
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
-        self.device.end_one_time_commands(pool, cmd_buffer)?;
+        commands.submit_and_wait()?;
         Ok(brdf_lut)
     }
 
@@ -388,7 +391,8 @@ impl Baker {
             vk::Sampler::null(),
             Some("Cubemap image"),
         )?;
-        let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
+        let commands = self.device.begin_one_time_commands()?;
+        let cmd_buffer = commands.buffer();
         let label = self
             .device
             .command_label(cmd_buffer, c"Convert HDR panorama to cubemap", BAKE_LABEL_COLOR);
@@ -428,7 +432,7 @@ impl Baker {
             unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         }
         drop(label);
-        self.device.end_one_time_commands(pool, cmd_buffer)?;
+        commands.submit_and_wait()?;
         Ok(cubemap)
     }
 }
