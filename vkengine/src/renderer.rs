@@ -427,9 +427,18 @@ impl<V: VertexInput> MeshRenderer<V> {
         })
     }
 
+    #[cfg(feature = "scene")]
+    pub(crate) fn uses_geometry(&self, geometry: &Arc<MeshGeometry<V>>) -> bool {
+        Arc::ptr_eq(&self.geometry, geometry)
+    }
+
     /// Record draws that use externally supplied material descriptor sets.
     ///
     /// # Safety
+    /// Each draw's `index_offset` and `index_count` must select a range in this renderer's
+    /// uploaded index buffer. Its `vertex_offset` must fit in a nonnegative `i32`, and adding
+    /// that offset to each selected index must address a vertex in the uploaded vertex buffer.
+    /// Any extra UV accesses described by the draw must also be within the uploaded UV buffer.
     /// Every material descriptor set must be valid for its draw on this engine. The supplied
     /// owner must keep the sets, their pools and bound resources valid through GPU completion.
     pub unsafe fn render(
@@ -439,12 +448,16 @@ impl<V: VertexInput> MeshRenderer<V> {
     where
         V: 'static,
     {
-        let mut payload = self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut)?;
+        // SAFETY: The caller guarantees the draw ranges and material descriptors.
+        let mut payload = unsafe { self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut) }?;
         payload.retain(material_owner);
         Ok(payload)
     }
 
-    pub(crate) fn render_draws<'a>(
+    /// # Safety
+    /// Draw ranges and material descriptors must satisfy [Self::render]'s safety contract.
+    /// The caller must retain the material resources in the returned payload.
+    pub(crate) unsafe fn render_draws<'a>(
         &mut self, engine: &VulkanEngine, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone, irrmap: &Texture, prefmap: &Texture,
         brdf_lut: &Texture,
     ) -> VulkanResult<DrawPayload>
@@ -476,7 +489,8 @@ impl<V: VertexInput> MeshRenderer<V> {
                 c"Opaque and masked geometry"
             };
             let _label = self.device.command_label(cmd_buffer, name, [0.2, 0.6, 0.4, 1.0]);
-            self.record_draws(engine, &mut payload, submeshes, irrmap, prefmap, brdf_lut)?;
+            // SAFETY: The caller validates the draws, and this payload is recording on this engine.
+            unsafe { self.record_draws(engine, &mut payload, submeshes, irrmap, prefmap, brdf_lut) }?;
         }
         payload.finish_recording(engine)
     }
@@ -491,7 +505,11 @@ impl<V: VertexInput> MeshRenderer<V> {
         Ok(())
     }
 
-    pub(crate) fn record_draws<'a>(
+    /// # Safety
+    /// Draw ranges and material descriptors must satisfy [Self::render]'s safety contract.
+    /// The payload must be recording on this engine with exclusive access to its command pool,
+    /// and it must retain the material resources before submission.
+    pub(crate) unsafe fn record_draws<'a>(
         &self, engine: &VulkanEngine, payload: &mut DrawPayload, submeshes: impl IntoIterator<Item = &'a MeshRenderData>, irrmap: &Texture,
         prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<()>
@@ -606,12 +624,13 @@ impl<V: VertexInput> MeshRenderer<V> {
                     0,
                     bytemuck::bytes_of(&submesh.material_data),
                 );
+                // SAFETY: The caller guarantees that the offset fits in i32 and the draw stays within the uploaded buffers.
                 self.device.cmd_draw_indexed(
                     cmd_buffer,
                     submesh.index_count,
                     1,
                     submesh.index_offset,
-                    submesh.vertex_offset as _,
+                    submesh.vertex_offset as i32,
                     0,
                 );
             }

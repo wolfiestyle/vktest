@@ -98,12 +98,12 @@ fn upload_mesh(
         Indices::U16(indices) => MeshGeometry::upload(device, vertices, if indices.is_empty() { &[0] } else { indices }, &mesh.extra_uvs)?,
         Indices::U32(indices) => MeshGeometry::upload(device, vertices, if indices.is_empty() { &[0] } else { indices }, &mesh.extra_uvs)?,
     };
-    Ok(Arc::new(UploadedMesh::new(
-        mesh.name.clone(),
-        geometry,
-        primitives,
-        Arc::clone(resources),
-    )))
+    // SAFETY: upload_model validated each primitive's ranges, signed base vertex, local
+    // indices and UV accesses. The buffers contain that geometry, and each descriptor
+    // was selected from the material resources retained by this mesh.
+    Ok(Arc::new(unsafe {
+        UploadedMesh::new(mesh.name.clone(), geometry, primitives, Arc::clone(resources))
+    }))
 }
 
 pub(crate) fn resolve_draw(

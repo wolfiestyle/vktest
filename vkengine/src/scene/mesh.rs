@@ -49,7 +49,10 @@ struct BoundedPrimitive {
 }
 
 impl UploadedMesh {
-    pub(crate) fn new(
+    /// # Safety
+    /// Each draw must reference valid index, vertex, and extra UV ranges in this geometry
+    /// and use a material descriptor owned by `resources`.
+    pub(super) unsafe fn new(
         name: Option<String>, geometry: Arc<MeshGeometry<Vertex>>, primitives: impl IntoIterator<Item = (MeshRenderData, Option<Aabb>)>,
         resources: Arc<ModelResources>,
     ) -> Self {
@@ -113,16 +116,26 @@ impl SceneMesh {
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
         match self.render_visible(engine, irrmap, prefmap, brdf_lut)? {
             Some(draw) => Ok(draw),
-            None => self.renderer.render_draws(engine, std::iter::empty(), irrmap, prefmap, brdf_lut),
+            // SAFETY: There are no draw ranges or material descriptors in this payload.
+            None => unsafe { self.renderer.render_draws(engine, std::iter::empty(), irrmap, prefmap, brdf_lut) },
         }
+    }
+
+    fn validate_draw_source(&self, engine: &VulkanEngine) -> VulkanResult<()> {
+        if !self.mesh.materials.belongs_to(engine) {
+            return Err(crate::VkError::InvalidArgument("mesh materials belong to another device"));
+        }
+        // Callers can replace the public renderer. The uploaded ranges only apply to its original geometry.
+        if !self.renderer.uses_geometry(&self.mesh.geometry) {
+            return Err(crate::VkError::InvalidArgument("mesh draws belong to different geometry"));
+        }
+        Ok(())
     }
 
     pub(crate) fn render_visible(
         &mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
-        if !self.mesh.materials.belongs_to(engine) {
-            return Err(crate::VkError::InvalidArgument("mesh materials belong to another device"));
-        }
+        self.validate_draw_source(engine)?;
         let frustum = Frustum::new(engine.view_proj * self.renderer.model);
         for (primitives, visible) in [
             (&self.mesh.opaque, &mut self.visible_opaque),
@@ -146,7 +159,9 @@ impl SceneMesh {
             return Ok(None);
         }
         let draws = self.visible_opaque.iter().map(|&index| &self.mesh.opaque[index].draw);
-        let mut payload = self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut)?;
+        // SAFETY: These immutable draws were validated at upload for this geometry and materials.
+        // The source check above ties them to the current renderer and device.
+        let mut payload = unsafe { self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut) }?;
         payload.retain(self.mesh.clone());
         Ok(Some(payload))
     }
@@ -174,9 +189,7 @@ impl BlendRenderer {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
         for mesh in meshes.into_iter().filter(|mesh| !mesh.visible_blended.is_empty()) {
-            if !mesh.mesh.materials.belongs_to(engine) {
-                return Err(crate::VkError::InvalidArgument("mesh materials belong to another device"));
-            }
+            mesh.validate_draw_source(engine)?;
             let model_view = view * mesh.renderer.model;
             draws.extend(mesh.visible_blended.iter().map(|&index| {
                 let primitive = &mesh.mesh.blended[index];
@@ -202,10 +215,14 @@ impl BlendRenderer {
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
             for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
                 payload.retain(run[0].1.mesh.clone());
-                run[0]
-                    .1
-                    .renderer
-                    .record_draws(engine, &mut payload, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut)?;
+                // SAFETY: These draws were validated at upload and each mesh passed the source
+                // check. The payload retains the materials and is recording on this engine.
+                unsafe {
+                    run[0]
+                        .1
+                        .renderer
+                        .record_draws(engine, &mut payload, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut)
+                }?;
             }
         }
         payload.finish_recording(engine).map(Some)
