@@ -249,17 +249,24 @@ impl VulkanDevice {
         self.allocate_buffer(size, params)
     }
 
+    /// Copies the entire source into a distinct destination buffer on this device.
     pub fn copy_buffer(&self, src_buffer: &VkBuffer, dst_buffer: &VkBuffer, dst_offset: u64) -> VulkanResult<()> {
-        if src_buffer.size() > dst_offset + dst_buffer.size() {
-            return VkError::InvalidArgument("Buffer write out of bounds").into();
+        if !std::ptr::eq(self, src_buffer.device().as_ref()) || !std::ptr::eq(self, dst_buffer.device().as_ref()) {
+            return Err(VkError::InvalidArgument("copy buffers must belong to the submitting device"));
         }
+        // Distinct VkBuffers own disjoint allocations. A full-source copy into itself always overlaps if it fits.
+        if src_buffer.handle() == dst_buffer.handle() {
+            return Err(VkError::InvalidArgument("source and destination buffer overlap"));
+        }
+        if !src_buffer.props().usage.contains(vk::BufferUsageFlags::TRANSFER_SRC) {
+            return Err(VkError::InvalidArgument("source buffer requires TRANSFER_SRC usage"));
+        }
+        if !dst_buffer.props().usage.contains(vk::BufferUsageFlags::TRANSFER_DST) {
+            return Err(VkError::InvalidArgument("destination buffer requires TRANSFER_DST usage"));
+        }
+        let copy_region = buffer_copy_region(src_buffer.size(), dst_buffer.size(), dst_offset)?;
         let (pool, cmd_buffer) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd_buffer, c"Copy buffer", TRANSFER_LABEL_COLOR);
-        let copy_region = vk::BufferCopy {
-            src_offset: 0,
-            dst_offset,
-            size: src_buffer.size(),
-        };
         unsafe {
             self.device
                 .cmd_copy_buffer(cmd_buffer, src_buffer.handle(), dst_buffer.handle(), slice::from_ref(&copy_region));
@@ -1332,6 +1339,13 @@ impl ImageParams {
     }
 }
 
+fn buffer_copy_region(src_size: u64, dst_size: u64, dst_offset: u64) -> VulkanResult<vk::BufferCopy> {
+    if src_size == 0 || dst_offset.checked_add(src_size).is_none_or(|end| end > dst_size) {
+        return Err(VkError::InvalidArgument("buffer copy is empty or exceeds the destination"));
+    }
+    Ok(vk::BufferCopy::default().dst_offset(dst_offset).size(src_size))
+}
+
 fn mip_upload_layout(
     size: UVec2, format: vk::Format, level_sizes: impl ExactSizeIterator<Item = usize>,
 ) -> VulkanResult<(usize, Vec<vk::BufferImageCopy>)> {
@@ -1383,6 +1397,18 @@ fn mip_upload_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_copy_must_fit_the_remaining_destination_bytes() {
+        let region = buffer_copy_region(4, 16, 12).unwrap();
+        assert_eq!((region.src_offset, region.dst_offset, region.size), (0, 12, 4));
+        assert!(buffer_copy_region(4, 16, 13).is_err());
+        assert!(buffer_copy_region(16, 16, 1).is_err());
+        assert!(buffer_copy_region(1, 16, 17).is_err());
+        assert!(buffer_copy_region(0, 16, 0).is_err());
+        assert!(buffer_copy_region(4, u64::MAX, u64::MAX - 4).is_ok());
+        assert!(buffer_copy_region(4, u64::MAX, u64::MAX - 3).is_err());
+    }
 
     #[test]
     fn plans_compressed_mips_in_blocks_and_copies_in_texels() {
