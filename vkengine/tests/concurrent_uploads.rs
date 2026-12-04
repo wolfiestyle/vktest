@@ -23,7 +23,7 @@ fn concurrent_uploads_and_presentation() -> Result<(), Box<dyn std::error::Error
     let mut params = *cube.image().props();
     params.layers = 1;
     params.format = vk::Format::R8G8B8A8_UNORM;
-    let mut texture = Texture::new_empty(engine.device(), params, vk::ImageCreateFlags::empty(), vk::Sampler::null())?;
+    let mut texture = Texture::new_empty(engine.device(), params, vk::ImageCreateFlags::empty(), None)?;
     assert_eq!(texture.info().image_layout, vk::ImageLayout::UNDEFINED);
     let sampled_only = engine.device().allocate_image(
         params,

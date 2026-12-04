@@ -176,7 +176,6 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
 }
 
 pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2]) -> VulkanResult<Texture> {
-    let sampler = engine.get_sampler(data.sampler)?;
     let device = engine.device();
     let pixels = match &data.source {
         TextureSource::Pixels(pixels) => pixels,
@@ -192,7 +191,7 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
                 });
             }
             match BasisUpload::prepare(device, bytes, (linear || srgb).then_some(srgb).or(*expected_srgb)) {
-                Ok(upload) => return upload.upload(device, sampler),
+                Ok(upload) => return upload.upload(device, data.sampler),
                 Err(reason) => {
                     let error = VkError::ModelTexture { texture: id, reason };
                     if let Some(pixels) = fallback.as_ref() {
@@ -219,9 +218,16 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
                 reason: "cannot generate mipmaps from compressed pixels".into(),
             });
         }
-        return Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], sampler, options.swizzle);
+        return Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], Some(data.sampler), options.swizzle);
     }
-    Texture::new(device, (*size).into(), *format, ImageData::Single(bytes), sampler, *options)
+    Texture::new(
+        device,
+        (*size).into(),
+        *format,
+        ImageData::Single(bytes),
+        Some(data.sampler),
+        *options,
+    )
 }
 
 #[cfg(test)]

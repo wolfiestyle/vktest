@@ -198,7 +198,7 @@ impl UiRenderer {
                     // egui filters and multiplies these gamma-encoded values in the fragment shader.
                     vk::Format::R8G8B8A8_UNORM,
                     ImageData::Single(bytes),
-                    vk::Sampler::null(),
+                    None,
                     TextureOptions {
                         gen_mipmaps: false,
                         swizzle: None,

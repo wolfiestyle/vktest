@@ -1,5 +1,5 @@
 use crate::device::VulkanDevice;
-use crate::{Texture, VulkanResult};
+use crate::{SamplerOptions, Texture, VulkanResult};
 use ash::vk;
 use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
 use glam::UVec2;
@@ -31,9 +31,9 @@ impl BasisUpload {
         })
     }
 
-    pub(crate) fn upload(&self, device: &std::sync::Arc<VulkanDevice>, sampler: vk::Sampler) -> VulkanResult<Texture> {
+    pub(crate) fn upload(&self, device: &std::sync::Arc<VulkanDevice>, sampler: SamplerOptions) -> VulkanResult<Texture> {
         let levels: Vec<_> = self.levels.iter().map(Vec::as_slice).collect();
-        Texture::from_mip_levels_with_swizzle(device, self.size, self.format, &levels, sampler, self.swizzle)
+        Texture::from_mip_levels_with_swizzle(device, self.size, self.format, &levels, Some(sampler), self.swizzle)
     }
 }
 

@@ -197,7 +197,7 @@ impl Baker {
             &self.device,
             params,
             vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            vk::Sampler::null(),
+            None,
             Some("Irradiance map"),
         )?;
         let commands = self.device.begin_one_time_commands()?;
@@ -248,7 +248,7 @@ impl Baker {
             &self.device,
             params,
             vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            vk::Sampler::null(),
+            None,
             Some("Prefiltered map"),
         )?;
         let mip_views = (0..PREFILTERED_MIP_LEVELS)
@@ -327,13 +327,7 @@ impl Baker {
             format: vk::Format::R16G16_UNORM,
             ..Default::default()
         };
-        let mut brdf_lut = Texture::new_empty_with_name(
-            &self.device,
-            params,
-            vk::ImageCreateFlags::empty(),
-            vk::Sampler::null(),
-            Some("BRDF lut"),
-        )?;
+        let mut brdf_lut = Texture::new_empty_with_name(&self.device, params, vk::ImageCreateFlags::empty(), None, Some("BRDF lut"))?;
         let commands = self.device.begin_one_time_commands()?;
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
@@ -383,7 +377,7 @@ impl Baker {
             &self.device,
             params,
             vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            vk::Sampler::null(),
+            None,
             Some("Cubemap image"),
         )?;
         let commands = self.device.begin_one_time_commands()?;

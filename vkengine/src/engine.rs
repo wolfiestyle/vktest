@@ -103,7 +103,7 @@ impl VulkanEngine {
             UVec2::ONE,
             vk::Format::R8G8B8A8_UNORM,
             ImageData::Single(&[255; 4]),
-            vk::Sampler::null(),
+            Some(vk::Filter::NEAREST.into()),
             Default::default(),
         )?;
         let default_normalmap = Texture::new(
@@ -111,7 +111,7 @@ impl VulkanEngine {
             UVec2::ONE,
             vk::Format::R8G8B8A8_UNORM,
             ImageData::Single(&[128, 128, 255, 255]),
-            vk::Sampler::null(),
+            Some(vk::Filter::NEAREST.into()),
             Default::default(),
         )?;
 
@@ -131,7 +131,7 @@ impl VulkanEngine {
             "LightData",
         )?;
 
-        let mut this = Self {
+        Ok(Self {
             device,
             window_size,
             swapchain_needs_recreate: false,
@@ -157,13 +157,7 @@ impl VulkanEngine {
             lights: vec![],
             uploaded_light_count: 0,
             light_buffer,
-        };
-
-        let sampler = this.get_sampler(vk::Filter::NEAREST.into())?;
-        this.default_texture.info.sampler = sampler;
-        this.default_normalmap.info.sampler = sampler;
-
-        Ok(this)
+        })
     }
 
     fn pbr_descriptor_layout(device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<vk::DescriptorSetLayout>> {
@@ -348,13 +342,12 @@ impl VulkanEngine {
     }
 
     pub fn create_cubemap(&self, width: u32, height: u32, cube_data: CubeData) -> VulkanResult<Texture> {
-        let sampler = self.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
         Texture::new(
             &self.device,
             [width, height].into(),
             vk::Format::R8G8B8A8_SRGB,
             ImageData::Cube(cube_data),
-            sampler,
+            Some(vk::SamplerAddressMode::CLAMP_TO_EDGE.into()),
             Default::default(),
         )
     }

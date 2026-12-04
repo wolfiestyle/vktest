@@ -1,5 +1,6 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ImageData, ImageParams, VkImage, VulkanDevice};
+use crate::engine::SamplerOptions;
 use crate::format::FormatInfo;
 use crate::types::{VkError, VulkanResult};
 use ash::vk;
@@ -63,8 +64,11 @@ impl Texture {
         Ok(())
     }
 
+    /// Upload a texture, resolving sampler options through the image's device cache.
+    /// Pass `None` when the descriptor will use an immutable sampler or no sampler.
     pub fn new(
-        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, data: ImageData, sampler: vk::Sampler, options: TextureOptions,
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, data: ImageData, sampler: Option<SamplerOptions>,
+        options: TextureOptions,
     ) -> VulkanResult<Self> {
         if size.min_element() == 0 {
             return Err(VkError::InvalidArgument("Image dimensions must be nonzero"));
@@ -82,14 +86,15 @@ impl Texture {
     }
 
     /// Upload an immutable sampled 2D texture from tightly packed mip data, starting at level zero.
+    /// Pass `None` when the descriptor will use an immutable sampler or no sampler.
     pub fn from_mip_levels(
-        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: vk::Sampler,
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: Option<SamplerOptions>,
     ) -> VulkanResult<Self> {
         Self::from_mip_levels_with_swizzle(device, size, format, mips, sampler, None)
     }
 
     pub(crate) fn from_mip_levels_with_swizzle(
-        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: vk::Sampler,
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, mips: &[&[u8]], sampler: Option<SamplerOptions>,
         swizzle: Option<vk::ComponentMapping>,
     ) -> VulkanResult<Self> {
         let image = device.create_image_from_mips(size, format, mips)?;
@@ -99,7 +104,7 @@ impl Texture {
     }
 
     fn from_uploaded_image(
-        image: VkImage, view_type: vk::ImageViewType, sampler: vk::Sampler, swizzle: Option<vk::ComponentMapping>,
+        image: VkImage, view_type: vk::ImageViewType, sampler: Option<SamplerOptions>, swizzle: Option<vk::ComponentMapping>,
     ) -> VulkanResult<Self> {
         let mapping = swizzle.unwrap_or_default();
         if ![mapping.r, mapping.g, mapping.b, mapping.a].into_iter().all(|c| {
@@ -116,6 +121,10 @@ impl Texture {
         }) {
             return Err(VkError::InvalidArgument("invalid image view component swizzle"));
         }
+        let sampler = sampler
+            .map(|options| image.device().get_sampler(options))
+            .transpose()?
+            .unwrap_or_default();
         let info = image.view_info(view_type, image.props().subresource_range()).components(mapping);
         // SAFETY: The new image supplies the device, format and full view range.
         let image_view = unsafe { info.create_owned(image.device()) }?;
@@ -134,14 +143,16 @@ impl Texture {
         })
     }
 
+    /// Allocate a texture with an undefined layout. Pass `None` when the descriptor
+    /// will use an immutable sampler or no sampler.
     pub fn new_empty(
-        device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: vk::Sampler,
+        device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: Option<SamplerOptions>,
     ) -> VulkanResult<Self> {
         Self::new_empty_with_name(device, params, flags, sampler, None)
     }
 
     pub(crate) fn new_empty_with_name(
-        device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: vk::Sampler, name: Option<&str>,
+        device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: Option<SamplerOptions>, name: Option<&str>,
     ) -> VulkanResult<Self> {
         if params.aspect_flags() != vk::ImageAspectFlags::COLOR {
             return Err(VkError::InvalidArgument("Empty textures require a color format"));
@@ -168,6 +179,7 @@ impl Texture {
         } else {
             vk::ImageViewType::TYPE_2D
         };
+        let sampler = sampler.map(|options| device.get_sampler(options)).transpose()?.unwrap_or_default();
         let info = image.view_info(view_type, image.props().subresource_range());
         // SAFETY: The view uses the newly allocated image, its format and its subresource range.
         let image_view = unsafe { info.create_owned(device) }?;
@@ -191,9 +203,10 @@ impl Texture {
         self.storage.image.device()
     }
 
+    /// Upload a decoded image with the same sampler options as [`Self::new`].
     #[cfg(feature = "image")]
     pub fn from_dynamicimage(
-        device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: vk::Sampler,
+        device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: Option<SamplerOptions>,
     ) -> VulkanResult<Texture> {
         let pixels = decoded_pixels(image, is_srgb);
         Self::new(

@@ -204,7 +204,7 @@ impl SceneRenderer {
             [1, 1].into(),
             vk::Format::R8G8B8A8_UNORM,
             ImageData::Single(&[0, 255, 0, 255]),
-            engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?,
+            None,
             Default::default(),
         )?;
         let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
@@ -370,7 +370,7 @@ impl SceneRenderer {
             path: path.to_owned(),
             source,
         })?;
-        let panorama = Texture::from_dynamicimage(self.engine.device(), &image, false, false, Default::default())?;
+        let panorama = Texture::from_dynamicimage(self.engine.device(), &image, false, false, None)?;
         let baker = Baker::new(&self.engine)?;
         let skybox = baker.equirect_to_cubemap(&panorama, true, options.max_size)?;
         let irradiance = baker.generate_irradiance_map(&skybox)?;

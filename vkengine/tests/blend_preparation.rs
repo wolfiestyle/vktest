@@ -27,7 +27,7 @@ fn blended_draws_require_preparation_for_the_frame_and_renderer() -> Result<(), 
         UVec2::ONE,
         vk::Format::R8G8B8A8_UNORM,
         ImageData::Single(pixels),
-        vk::Sampler::null(),
+        None,
         Default::default(),
     )?;
     let data = ModelData {
