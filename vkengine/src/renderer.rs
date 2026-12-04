@@ -1027,9 +1027,7 @@ impl SkyboxRenderer {
     }
 
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
-        if !Arc::ptr_eq(cubemap.device(), engine.device()) {
-            return Err(VkError::InvalidArgument("skybox texture belongs to another device"));
-        }
+        cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE)?;
         let mut payload = self.cmd_buffers.begin_draw(engine)?;
         payload.retain(cubemap.storage.clone());
         payload.retain(self.pipeline.clone());

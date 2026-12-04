@@ -858,6 +858,11 @@ impl VulkanDevice {
         self.format_properties(format).optimal_tiling_features.contains(required)
     }
 
+    pub(crate) fn supports_linear_sampling(&self, format: vk::Format) -> bool {
+        let required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        self.format_properties(format).optimal_tiling_features.contains(required)
+    }
+
     pub fn find_supported_format(
         &self, candidates: &[vk::Format], tiling: vk::ImageTiling, features: vk::FormatFeatureFlags,
     ) -> VulkanResult<vk::Format> {

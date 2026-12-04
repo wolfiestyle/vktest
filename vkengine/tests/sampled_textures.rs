@@ -1,0 +1,69 @@
+#![cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
+
+use ash::vk;
+use glam::UVec2;
+use std::sync::Arc;
+use vkengine::{Baker, CubeData, ImageData, SkyboxRenderer, Texture, VkError, VulkanEngine};
+#[cfg(target_os = "windows")]
+use winit::platform::windows::EventLoopBuilderExtWindows as _;
+#[cfg(target_os = "linux")]
+use winit::platform::x11::EventLoopBuilderExtX11 as _;
+use winit::{event_loop::EventLoop, window::Window};
+
+#[test]
+#[ignore = "requires a Vulkan device, validation layers and a window system"]
+#[allow(deprecated)]
+fn rejects_incompatible_baker_and_skybox_textures() -> Result<(), Box<dyn std::error::Error>> {
+    let events = EventLoop::builder().with_any_thread(true).build()?;
+    let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    let engine = VulkanEngine::new(window, "Sampled texture validation", Default::default())?;
+    let baker = Baker::new(&engine)?;
+    let mut skybox = SkyboxRenderer::new(&engine)?;
+    let pixels = &[255; 4];
+    let faces = CubeData::from_array([pixels; 6]);
+    let panorama = Texture::new(
+        engine.device(),
+        UVec2::ONE,
+        vk::Format::R8G8B8A8_UNORM,
+        ImageData::Single(pixels),
+        vk::Sampler::null(),
+        Default::default(),
+    )?;
+    let cube = baker.equirect_to_cubemap(&panorama, false, None)?;
+    skybox.render(&engine, &cube)?;
+
+    assert!(matches!(baker.generate_irradiance_map(&panorama), Err(VkError::InvalidArgument(_))));
+    assert!(matches!(baker.generate_prefilter_map(&panorama), Err(VkError::InvalidArgument(_))));
+    assert!(matches!(
+        baker.equirect_to_cubemap(&cube, false, None),
+        Err(VkError::InvalidArgument(_))
+    ));
+    assert!(matches!(skybox.render(&engine, &panorama), Err(VkError::InvalidArgument(_))));
+
+    let empty = Texture::new_empty(
+        engine.device(),
+        *cube.image().props(),
+        vk::ImageCreateFlags::CUBE_COMPATIBLE,
+        vk::Sampler::null(),
+    )?;
+    assert!(matches!(skybox.render(&engine, &empty), Err(VkError::InvalidArgument(_))));
+    let integer_cube = Texture::new(
+        engine.device(),
+        UVec2::ONE,
+        vk::Format::R8G8B8A8_UINT,
+        ImageData::Cube(faces),
+        vk::Sampler::null(),
+        Default::default(),
+    )?;
+    assert!(matches!(skybox.render(&engine, &integer_cube), Err(VkError::InvalidArgument(_))));
+
+    let other_window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    let other_engine = VulkanEngine::new(other_window, "Foreign texture device", Default::default())?;
+    let foreign_cube = other_engine.create_cubemap(1, 1, faces)?;
+    assert!(matches!(
+        baker.generate_irradiance_map(&foreign_cube),
+        Err(VkError::InvalidArgument(_))
+    ));
+    assert!(matches!(skybox.render(&engine, &foreign_cube), Err(VkError::InvalidArgument(_))));
+    Ok(())
+}

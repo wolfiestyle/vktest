@@ -1,5 +1,6 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ImageData, ImageParams, VkImage, VulkanDevice};
+use crate::format::FormatInfo;
 use crate::types::{VkError, VulkanResult};
 use ash::vk;
 use glam::UVec2;
@@ -15,6 +16,7 @@ pub(crate) struct TextureStorage {
     // The view must drop before the image it references.
     _image_view: VkOwned<vk::ImageView>,
     image: VkImage,
+    view_type: vk::ImageViewType,
 }
 
 pub struct Texture {
@@ -30,6 +32,35 @@ impl Texture {
 
     pub fn info(&self) -> vk::DescriptorImageInfo {
         self.info
+    }
+
+    pub(crate) fn validate_linear_sampled(&self, device: &Arc<VulkanDevice>, view_type: vk::ImageViewType) -> VulkanResult<()> {
+        if !Arc::ptr_eq(self.device(), device) {
+            return Err(VkError::InvalidArgument("sampled texture belongs to another device"));
+        }
+        if self.storage.view_type != view_type {
+            return Err(VkError::InvalidArgument("sampled texture view type does not match the shader"));
+        }
+        if !matches!(
+            self.info.image_layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL
+        ) {
+            return Err(VkError::InvalidArgument("texture is not in a shader-readable layout"));
+        }
+        let image = self.image();
+        let props = image.props();
+        if props.samples != vk::SampleCountFlags::TYPE_1 || !image.usage().contains(vk::ImageUsageFlags::SAMPLED) {
+            return Err(VkError::InvalidArgument(
+                "shader requires a single-sampled image with SAMPLED usage",
+            ));
+        }
+        let float_sampled_color = FormatInfo::try_from(props.format).is_ok_and(|info| info.float_sampled_color);
+        if !float_sampled_color || !device.supports_linear_sampling(props.format) {
+            return Err(VkError::InvalidArgument(
+                "shader requires a floating-point sampled color format that supports linear filtering",
+            ));
+        }
+        Ok(())
     }
 
     pub fn new(
@@ -94,6 +125,7 @@ impl Texture {
             storage: Arc::new(TextureStorage {
                 _image_view: image_view,
                 image,
+                view_type,
             }),
             uploaded_mip_chain: false,
         })
@@ -142,6 +174,7 @@ impl Texture {
             storage: Arc::new(TextureStorage {
                 _image_view: image_view,
                 image,
+                view_type,
             }),
             uploaded_mip_chain: false,
         })

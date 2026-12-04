@@ -184,6 +184,7 @@ impl Baker {
     }
 
     pub fn generate_irradiance_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
+        cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE)?;
         eprintln!("generating irradiance map..");
         let params = ImageParams {
             width: IRRMAP_SIZE,
@@ -232,6 +233,7 @@ impl Baker {
     }
 
     pub fn generate_prefilter_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
+        cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE)?;
         eprintln!("generating prefiltered map..");
         let params = ImageParams {
             width: PREFILTERED_SIZE,
@@ -362,6 +364,7 @@ impl Baker {
     }
 
     pub fn equirect_to_cubemap(&self, equirect: &Texture, gen_mipmaps: bool, max_size: Option<u32>) -> VulkanResult<Texture> {
+        equirect.validate_linear_sampled(&self.device, vk::ImageViewType::TYPE_2D)?;
         let mut size = equirect.image().props().size().min_element();
         if let Some(max) = max_size {
             size = size.min(max);
