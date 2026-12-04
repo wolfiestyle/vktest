@@ -224,7 +224,7 @@ impl VulkanDevice {
 
         unsafe {
             self.device
-                .bind_buffer_memory(resource.handle, resource.memory.memory(), resource.memory.offset())
+                .bind_buffer_memory(resource.handle(), resource.memory.memory(), resource.memory.offset())
                 .describe_err("Failed to bind buffer memory")?
         };
 
@@ -262,14 +262,14 @@ impl VulkanDevice {
         };
         unsafe {
             self.device
-                .cmd_copy_buffer(cmd_buffer, src_buffer.handle, dst_buffer.handle, slice::from_ref(&copy_region));
-            if dst_buffer.props.usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) {
+                .cmd_copy_buffer(cmd_buffer, src_buffer.handle(), dst_buffer.handle(), slice::from_ref(&copy_region));
+            if dst_buffer.props().usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) {
                 let barrier = vk::BufferMemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(dst_buffer.handle)
+                    .buffer(dst_buffer.handle())
                     .offset(dst_offset)
                     .size(copy_region.size);
                 self.device.cmd_pipeline_barrier(
@@ -299,8 +299,8 @@ impl VulkanDevice {
 
         self.debug(|d| {
             d.set_object_name(
-                dst_buffer.handle,
-                &format!("Buffer {:?}", (dst_buffer.props.location, dst_buffer.props.usage)),
+                dst_buffer.handle(),
+                &format!("Buffer {:?}", (dst_buffer.props().location, dst_buffer.props().usage)),
             )
         });
         drop(src_buffer);
@@ -360,7 +360,7 @@ impl VulkanDevice {
 
         unsafe {
             self.device
-                .bind_image_memory(resource.handle, resource.memory.memory(), resource.memory.offset())
+                .bind_image_memory(resource.handle(), resource.memory.memory(), resource.memory.offset())
                 .describe_err("Failed to bind image memory")?;
         }
 
@@ -735,7 +735,7 @@ impl VulkanDevice {
 
         self.debug(|d| {
             d.set_object_name(
-                tex_image.handle,
+                tex_image.handle(),
                 &format!("Image {:?}", (params.width, params.height, params.layers)),
             )
         });
@@ -745,13 +745,13 @@ impl VulkanDevice {
 
     pub fn update_image_from_data(&self, image: &VkImage, pos: UVec2, dims: UVec2, base_layer: u32, data: ImageData) -> VulkanResult<()> {
         let layers = data.layer_count();
-        if base_layer + layers > image.props.layers {
+        if base_layer + layers > image.props().layers {
             return VkError::InvalidArgument("Data layer count out of bounds").into();
         }
-        if !image.props.contains_update_rect(pos, dims) {
+        if !image.props().contains_update_rect(pos, dims) {
             return VkError::InvalidArgument("Image update rect out of bounds").into();
         }
-        let fmt_info = FormatInfo::try_from(image.props.format)?;
+        let fmt_info = FormatInfo::try_from(image.props().format)?;
         let layer_size = dims.x as usize * dims.y as usize * fmt_info.size;
         let size = layer_size as vk::DeviceSize * layers as vk::DeviceSize;
         if !data.check_size(layer_size) {
@@ -766,8 +766,8 @@ impl VulkanDevice {
         // transition everything because we're gonna recreate mipmaps after
         self.transition_image_layout(
             cmd_buffer,
-            image.handle,
-            image.props.subresource_range(),
+            image.handle(),
+            image.props().subresource_range(),
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         );
@@ -775,7 +775,7 @@ impl VulkanDevice {
             // update base mip
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: image.props.aspect_flags(),
+                    aspect_mask: image.props().aspect_flags(),
                     mip_level: 0,
                     base_array_layer: base_layer,
                     layer_count: layers,
@@ -793,12 +793,12 @@ impl VulkanDevice {
             self.device.cmd_copy_buffer_to_image(
                 cmd_buffer,
                 *src_buffer,
-                image.handle,
+                image.handle(),
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 slice::from_ref(&region),
             );
             // re-generate mips and put image back in shader read layout
-            self.generate_mipmaps(cmd_buffer, image.handle, image.props);
+            self.generate_mipmaps(cmd_buffer, image.handle(), *image.props());
         }
         drop(label);
         self.end_one_time_commands(pool, cmd_buffer)?;
@@ -908,7 +908,21 @@ impl std::fmt::Debug for VulkanDevice {
     }
 }
 
+/// An owned Vulkan buffer with read-only access to its handle.
+///
+/// ```compile_fail,E0616
+/// fn replace_handle(dst: &mut vkengine::VkBuffer, src: &vkengine::VkBuffer) {
+///     dst.handle = src.handle();
+/// }
+/// ```
 pub type VkBuffer = MemoryObject<vk::Buffer, BufferParams>;
+/// An owned Vulkan image with read-only access to its creation properties.
+///
+/// ```compile_fail,E0594
+/// fn change_layer_count(image: &mut vkengine::VkImage) {
+///     image.props().layers = 1;
+/// }
+/// ```
 pub type VkImage = MemoryObject<vk::Image, ImageParams>;
 
 /// Trait for Vulkan handles that can be destroyed
@@ -948,13 +962,25 @@ impl_vulkan_handle! {
 
 pub struct MemoryObject<T: VulkanHandle, P> {
     device: Arc<VulkanDevice>,
-    pub handle: T,
+    handle: T,
     memory: ManuallyDrop<Allocation>,
     size: u64,
-    pub props: P,
+    props: P,
 }
 
 impl<T: VulkanHandle, P> MemoryObject<T, P> {
+    /// Returns the raw Vulkan handle. The allocation retains ownership.
+    #[inline]
+    pub fn handle(&self) -> T {
+        self.handle
+    }
+
+    /// Returns the properties used to create this allocation.
+    #[inline]
+    pub fn props(&self) -> &P {
+        &self.props
+    }
+
     #[inline]
     pub fn size(&self) -> u64 {
         self.size
@@ -1022,10 +1048,14 @@ impl<P> MemoryObject<vk::Buffer, P> {
 
 impl MemoryObject<vk::Buffer, BufferParams> {
     pub fn resize(&mut self, new_size: vk::DeviceSize, preserve_contents: bool) -> VulkanResult<()> {
+        let mut new_props = self.props;
         if preserve_contents {
-            self.props.usage |= vk::BufferUsageFlags::TRANSFER_DST;
+            if !self.props.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC) {
+                return Err(VkError::InvalidArgument("preserving buffer contents requires TRANSFER_SRC usage"));
+            }
+            new_props.usage |= vk::BufferUsageFlags::TRANSFER_DST;
         }
-        let new_buffer = self.device.allocate_buffer(new_size, self.props)?;
+        let new_buffer = self.device.allocate_buffer(new_size, new_props)?;
         if preserve_contents {
             let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
             let label = self

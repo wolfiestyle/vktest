@@ -337,7 +337,7 @@ impl VulkanEngine {
         normal: Option<&vk::DescriptorImageInfo>, emissive: Option<&vk::DescriptorImageInfo>, occlusion: Option<&vk::DescriptorImageInfo>,
     ) {
         let transform_info = vk::DescriptorBufferInfo {
-            buffer: self.default_uv_transforms.handle,
+            buffer: self.default_uv_transforms.handle(),
             offset: 0,
             range: size_of::<MaterialUvTransforms>() as _,
         };
@@ -411,14 +411,14 @@ impl VulkanEngine {
         );
         self.device.image_reuse_barrier(
             cmd_buffer,
-            self.swapchain.depth_image.as_ref().expect("missing depth image").handle,
+            self.swapchain.depth_image.as_ref().expect("missing depth image").handle(),
             self.swapchain.depth_format,
             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         );
         if let Some(image) = &self.swapchain.msaa_image {
             self.device.image_reuse_barrier(
                 cmd_buffer,
-                image.handle,
+                image.handle(),
                 self.swapchain.format,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             );
@@ -744,7 +744,7 @@ impl UploadBuffer {
             .try_into()
             .unwrap();
         let this = Self { buffers };
-        device.debug(|d| this.buffers.iter().for_each(|b| d.set_object_name(b.handle, name)));
+        device.debug(|d| this.buffers.iter().for_each(|b| d.set_object_name(b.handle(), name)));
         Ok(this)
     }
 

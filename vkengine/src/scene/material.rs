@@ -63,7 +63,7 @@ impl ModelResources {
         }
         for (index, (binding, &descriptor)) in bindings.iter().zip(&material_desc).enumerate() {
             let transform_info = vk::DescriptorBufferInfo {
-                buffer: uv_transforms.handle,
+                buffer: uv_transforms.handle(),
                 offset: index as u64 * stride,
                 range: transform_size,
             };

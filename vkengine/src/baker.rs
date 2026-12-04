@@ -341,7 +341,7 @@ impl Baker {
     }
 
     pub fn equirect_to_cubemap(&self, equirect: &Texture, gen_mipmaps: bool, max_size: Option<u32>) -> VulkanResult<Texture> {
-        let mut size = equirect.image.props.size().min_element();
+        let mut size = equirect.image.props().size().min_element();
         if let Some(max) = max_size {
             size = size.min(max);
         }

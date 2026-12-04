@@ -176,7 +176,7 @@ impl Swapchain {
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
             MemoryLocation::GpuOnly,
         )?;
-        let info = image.view_info(vk::ImageViewType::TYPE_2D, image.props.subresource_range());
+        let info = image.view_info(vk::ImageViewType::TYPE_2D, image.props().subresource_range());
         // SAFETY: The new single-layer color attachment supplies its format and range.
         let imgview = unsafe { info.create_owned(&self.device) }?;
 
@@ -207,7 +207,7 @@ impl Swapchain {
             MemoryLocation::GpuOnly,
         )?;
 
-        let info = depth_image.view_info(vk::ImageViewType::TYPE_2D, depth_image.props.subresource_range());
+        let info = depth_image.view_info(vk::ImageViewType::TYPE_2D, depth_image.props().subresource_range());
         // SAFETY: The new single-layer depth attachment supplies its format and aspect range.
         let depth_imgview = unsafe { info.create_owned(&self.device) }?;
 

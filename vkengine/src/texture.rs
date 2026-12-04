@@ -70,7 +70,7 @@ impl Texture {
         }) {
             return Err(VkError::InvalidArgument("invalid image view component swizzle"));
         }
-        let info = image.view_info(view_type, image.props.subresource_range()).components(mapping);
+        let info = image.view_info(view_type, image.props().subresource_range()).components(mapping);
         // SAFETY: The new image supplies the device, format and full view range.
         let image_view = unsafe { info.create_owned(image.device()) }?;
         Ok(Self {
@@ -107,7 +107,7 @@ impl Texture {
         } else {
             vk::ImageViewType::TYPE_2D
         };
-        let info = image.view_info(view_type, image.props.subresource_range());
+        let info = image.view_info(view_type, image.props().subresource_range());
         // SAFETY: The view uses the newly allocated image, its format and its subresource range.
         let image_view = unsafe { info.create_owned(device) }?;
         Ok(Self {
@@ -157,7 +157,7 @@ impl Texture {
         self.device().transition_image_layout(
             cmd_buffer,
             *self.image,
-            self.image.props.subresource_range(),
+            self.image.props().subresource_range(),
             self.info.image_layout,
             new_layout,
         );

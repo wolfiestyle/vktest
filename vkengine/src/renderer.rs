@@ -539,7 +539,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.device
                 .cmd_bind_vertex_buffers(cmd_buffer, 0, slice::from_ref(&*self.geometry.vertex_buffer), &[0]);
             self.device
-                .cmd_bind_index_buffer(cmd_buffer, self.geometry.index_buffer.handle, 0, self.geometry.index_type);
+                .cmd_bind_index_buffer(cmd_buffer, self.geometry.index_buffer.handle(), 0, self.geometry.index_type);
 
             let mut current_pipeline = None;
             let mut current_cull_mode = None;

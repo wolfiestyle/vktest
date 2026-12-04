@@ -231,7 +231,7 @@ impl UiRenderer {
         let buffer = &mut self.buffers[self.local_frame];
         let resized = buffer.ensure_capacity(total_bytes as _, false)?;
         if resized {
-            self.device.debug(|d| d.set_object_name(buffer.handle, "UiRenderer buffer"))
+            self.device.debug(|d| d.set_object_name(buffer.handle(), "UiRenderer buffer"))
         }
         // write vertices and indices on the same buffer
         let mut vert_offset = 0;
@@ -255,7 +255,7 @@ impl UiRenderer {
         let device = &*self.device;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
-        let buffer = self.buffers[self.local_frame].handle;
+        let buffer = self.buffers[self.local_frame].handle();
         unsafe {
             device.cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
             device.cmd_bind_vertex_buffers(cmd_buffer, 0, &[buffer], &[0]);
