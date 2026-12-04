@@ -66,6 +66,9 @@ impl Texture {
     pub fn new(
         device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, data: ImageData, sampler: vk::Sampler, options: TextureOptions,
     ) -> VulkanResult<Self> {
+        if size.min_element() == 0 {
+            return Err(VkError::InvalidArgument("Image dimensions must be nonzero"));
+        }
         let params = ImageParams {
             width: size.x,
             height: size.y,
@@ -140,6 +143,9 @@ impl Texture {
     pub(crate) fn new_empty_with_name(
         device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: vk::Sampler, name: Option<&str>,
     ) -> VulkanResult<Self> {
+        if params.aspect_flags() != vk::ImageAspectFlags::COLOR {
+            return Err(VkError::InvalidArgument("Empty textures require a color format"));
+        }
         if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && params.layers != 6 {
             return Err(VkError::InvalidArgument("a full cube view requires six layers"));
         }

@@ -1,5 +1,6 @@
 use crate::types::VkError;
-use ash::vk;
+use ash::{img, khr, nv, vk};
+use std::ffi::CStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormatInfo {
@@ -312,6 +313,23 @@ pub fn image_aspect_flags(format: vk::Format) -> vk::ImageAspectFlags {
         vk::Format::D16_UNORM | vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
         vk::Format::S8_UINT => vk::ImageAspectFlags::STENCIL,
         _ => vk::ImageAspectFlags::COLOR,
+    }
+}
+
+/// Returns the device extension required by a known image format outside Vulkan 1.3 core.
+pub(crate) fn image_format_extension(format: vk::Format) -> Option<&'static CStr> {
+    match format {
+        vk::Format::A8_UNORM_KHR | vk::Format::A1B5G5R5_UNORM_PACK16_KHR => Some(khr::maintenance5::NAME),
+        vk::Format::R16G16_S10_5_NV => Some(nv::optical_flow::NAME),
+        vk::Format::PVRTC1_2BPP_UNORM_BLOCK_IMG
+        | vk::Format::PVRTC1_4BPP_UNORM_BLOCK_IMG
+        | vk::Format::PVRTC2_2BPP_UNORM_BLOCK_IMG
+        | vk::Format::PVRTC2_4BPP_UNORM_BLOCK_IMG
+        | vk::Format::PVRTC1_2BPP_SRGB_BLOCK_IMG
+        | vk::Format::PVRTC1_4BPP_SRGB_BLOCK_IMG
+        | vk::Format::PVRTC2_2BPP_SRGB_BLOCK_IMG
+        | vk::Format::PVRTC2_4BPP_SRGB_BLOCK_IMG => Some(img::format_pvrtc::NAME),
+        _ => None,
     }
 }
 

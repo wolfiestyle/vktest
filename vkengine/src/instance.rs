@@ -300,6 +300,10 @@ impl VulkanInstance {
             max_aniso: limits.max_sampler_anisotropy,
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             max_storage_buffer_range: limits.max_storage_buffer_range,
+            max_framebuffer_extent: vk::Extent2D {
+                width: limits.max_framebuffer_width,
+                height: limits.max_framebuffer_height,
+            },
             timestamp_period: limits.timestamp_period,
             timestamp_valid_bits,
             texture_compression_bc,
@@ -429,6 +433,7 @@ pub struct DeviceInfo {
     pub max_aniso: f32,
     pub min_uniform_buffer_offset_alignment: vk::DeviceSize,
     pub max_storage_buffer_range: u32,
+    pub max_framebuffer_extent: vk::Extent2D,
     pub timestamp_period: f32,
     /// Valid bits in a graphics queue timestamp, or zero when unsupported.
     pub timestamp_valid_bits: u32,
