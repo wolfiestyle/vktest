@@ -1,0 +1,121 @@
+use crate::{VkError, VulkanResult};
+use glam::Affine3A;
+use std::ops::Range;
+
+#[derive(Default)]
+pub(super) struct Placements {
+    entries: Vec<Placement>,
+    next_id: u64,
+}
+
+pub(super) struct Placement {
+    id: u64,
+    start: usize,
+    local_transforms: Vec<Affine3A>,
+}
+
+impl Placement {
+    pub(super) fn range(&self) -> Range<usize> {
+        self.start..self.start + self.local_transforms.len()
+    }
+
+    pub(super) fn transforms(&self, transform: Affine3A) -> VulkanResult<impl ExactSizeIterator<Item = Affine3A> + '_> {
+        world_transforms(transform, &self.local_transforms)
+    }
+}
+
+impl Placements {
+    pub(super) fn original_len(&self, scene_len: usize) -> usize {
+        self.entries.first().map_or(scene_len, |placement| placement.start)
+    }
+
+    pub(super) fn append(&mut self, start: usize, local_transforms: Vec<Affine3A>) -> VulkanResult<u64> {
+        if local_transforms.is_empty() {
+            return Err(VkError::InvalidArgument("placement needs at least one mesh instance"));
+        }
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(VkError::EngineError("placement ID limit reached"))?;
+        self.entries.push(Placement {
+            id,
+            start,
+            local_transforms,
+        });
+        Ok(id)
+    }
+
+    fn index(&self, id: u64) -> VulkanResult<usize> {
+        self.entries
+            .binary_search_by_key(&id, |placement| placement.id)
+            .map_err(|_| VkError::InvalidArgument("unknown scene placement"))
+    }
+
+    pub(super) fn get(&self, id: u64) -> VulkanResult<&Placement> {
+        Ok(&self.entries[self.index(id)?])
+    }
+
+    pub(super) fn remove(&mut self, id: u64) -> VulkanResult<Range<usize>> {
+        let index = self.index(id)?;
+        let range = self.entries.remove(index).range();
+        for placement in &mut self.entries[index..] {
+            placement.start -= range.len();
+        }
+        Ok(range)
+    }
+}
+
+pub(super) fn world_transforms(
+    transform: Affine3A, local_transforms: &[Affine3A],
+) -> VulkanResult<impl ExactSizeIterator<Item = Affine3A> + '_> {
+    let transforms = local_transforms.iter().map(move |&local| transform * local);
+    if !transform.is_finite() || transforms.clone().any(|world| !world.is_finite()) {
+        return Err(VkError::InvalidArgument("non-finite placement transform"));
+    }
+    Ok(transforms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+
+    #[test]
+    fn removing_placements_keeps_other_ids_and_scene_order() {
+        let mut placements = Placements::default();
+        let first = placements.append(4, vec![Affine3A::IDENTITY; 2]).unwrap();
+        let middle = placements.append(6, vec![Affine3A::IDENTITY; 3]).unwrap();
+        let last = placements.append(9, vec![Affine3A::IDENTITY]).unwrap();
+        assert_eq!(placements.original_len(10), 4);
+        assert_eq!(placements.remove(middle).unwrap(), 6..9);
+        assert_eq!(placements.get(first).unwrap().range(), 4..6);
+        assert_eq!(placements.get(last).unwrap().range(), 6..7);
+        assert!(placements.get(middle).is_err());
+        assert!(placements.remove(middle).is_err());
+        assert_eq!(placements.remove(first).unwrap(), 4..6);
+        assert_eq!(placements.get(last).unwrap().range(), 4..5);
+        assert_eq!(placements.original_len(5), 4);
+        assert_eq!(placements.remove(last).unwrap(), 4..5);
+        assert_eq!(placements.original_len(4), 4);
+        let next = placements.append(4, vec![Affine3A::IDENTITY]).unwrap();
+        assert!(next > last);
+    }
+
+    #[test]
+    fn placement_transform_preserves_relative_mesh_transforms() {
+        let mut placements = Placements::default();
+        let id = placements
+            .append(0, vec![Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)])
+            .unwrap();
+        let placement = placements.get(id).unwrap();
+        let transform = Affine3A::from_translation(Vec3::Y) * Affine3A::from_scale(Vec3::splat(2.0));
+        let positions: Vec<_> = placement
+            .transforms(transform)
+            .unwrap()
+            .map(|world| world.transform_point3(Vec3::ZERO))
+            .collect();
+        assert_eq!(positions, [Vec3::Y, 2.0 * Vec3::X + Vec3::Y]);
+        assert!(placement.transforms(Affine3A::from_translation(Vec3::splat(f32::NAN))).is_err());
+
+        let large_local = [Affine3A::from_translation(Vec3::splat(f32::MAX))];
+        assert!(world_transforms(transform, &large_local).is_err());
+    }
+}

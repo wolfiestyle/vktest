@@ -9,23 +9,16 @@ use vkengine::model::{
 };
 use vkengine::scene::{Background, Frame, FrameOutcome, SceneRenderer};
 use vkengine::{Camera, MeshShading};
-use winit::event::{Event, WindowEvent};
+use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::EventLoop;
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::Window;
 
-fn model() -> ModelData {
+fn triangle_asset() -> ModelData {
     let corners = [
         ([-0.4, -0.4, 0.0], [0, 255, 0, 255]),
         ([0.4, -0.4, 0.0], [0, 0, 255, 255]),
         ([0.0, 0.4, 0.0], [255, 0, 0, 255]),
-    ];
-    let instance_transforms = [
-        Affine3A::from_translation(Vec3::new(-0.6, 0.0, 0.0)),
-        Affine3A::from_scale_rotation_translation(
-            Vec3::splat(0.85),
-            Quat::from_rotation_z(15.0_f32.to_radians()),
-            Vec3::new(0.6, 0.0, 0.0),
-        ),
     ];
     ModelData {
         meshes: vec![MeshData {
@@ -70,15 +63,21 @@ fn model() -> ModelData {
             }),
         }],
         scenes: vec![SceneData {
-            instances: instance_transforms
-                .into_iter()
-                .map(|transform| MeshInstance {
-                    mesh: MeshId(0),
-                    transform,
-                    name: None,
-                    enabled: true,
-                })
-                .collect(),
+            instances: vec![MeshInstance {
+                mesh: MeshId(0),
+                transform: Affine3A::IDENTITY,
+                name: None,
+                enabled: true,
+            }],
+            ..SceneData::default()
+        }],
+        default_scene: Some(0),
+    }
+}
+
+fn root_scene() -> ModelData {
+    ModelData {
+        scenes: vec![SceneData {
             cameras: vec![Camera {
                 position: Vec3::new(0.0, 0.0, 3.0),
                 ..Camera::default()
@@ -90,17 +89,32 @@ fn model() -> ModelData {
     }
 }
 
+fn second_transform(raised: bool) -> Affine3A {
+    Affine3A::from_scale_rotation_translation(
+        Vec3::splat(0.85),
+        Quat::from_rotation_z(15.0_f32.to_radians()),
+        Vec3::new(0.6, if raised { 0.4 } else { 0.0 }, 0.0),
+    )
+}
+
 // Use the same winit entry points as vktest.
 #[allow(deprecated)]
 fn main() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
-    let window = event_loop.create_window(Window::default_attributes().with_title("vkengine native scene"))?;
+    let window =
+        event_loop.create_window(Window::default_attributes().with_title("vkengine native scene (Space: move, Delete: toggle)"))?;
     let mut renderer = SceneRenderer::new(&window, "vkengine native scene", Default::default())?;
-    let model = renderer.upload_model(&model())?;
-    let scene = renderer.default_scene(model)?;
+    let root = renderer.upload_model(&root_scene())?;
+    let scene = renderer.default_scene(root)?;
     let camera = renderer.initial_camera(scene)?;
+    let asset = renderer.upload_model(&triangle_asset())?;
+    let template = renderer.default_scene(asset)?;
+    renderer.place_mesh(scene, asset, MeshId(0), Affine3A::from_translation(Vec3::new(-0.6, 0.0, 0.0)))?;
+    let mut raised = false;
+    let mut second = Some(renderer.place_scene(scene, template, second_transform(raised))?);
+
     let mut render_error = None;
-    let mut first_frame = true;
+    let mut last_counts = None;
     window.request_redraw();
     event_loop.run(|event, event_loop| match event {
         Event::WindowEvent {
@@ -112,6 +126,38 @@ fn main() -> Result<(), Box<dyn Error>> {
             ..
         } => {
             renderer.resize(size.width, size.height);
+            window.request_redraw();
+        }
+        Event::WindowEvent {
+            event:
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            physical_key: PhysicalKey::Code(key),
+                            state: ElementState::Pressed,
+                            repeat: false,
+                            ..
+                        },
+                    ..
+                },
+            ..
+        } => {
+            let result = match (key, second) {
+                (KeyCode::Space, Some(id)) => {
+                    raised = !raised;
+                    renderer.set_placement_transform(id, second_transform(raised))
+                }
+                (KeyCode::Delete, Some(id)) => renderer.remove_placement(id).map(|()| second = None),
+                (KeyCode::Delete, None) => renderer
+                    .place_scene(scene, template, second_transform(raised))
+                    .map(|id| second = Some(id)),
+                _ => return,
+            };
+            if let Err(error) = result {
+                render_error = Some(error);
+                event_loop.exit();
+                return;
+            }
             window.request_redraw();
         }
         Event::WindowEvent {
@@ -127,10 +173,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 #[cfg(feature = "egui")]
                 overlay: None,
             }) {
-                Ok(FrameOutcome::Presented) if first_frame => {
-                    first_frame = false;
+                Ok(FrameOutcome::Presented) => {
                     let counts = renderer.primitive_visibility(scene).expect("presented frame counts");
-                    println!("Visible primitives {} / {}", counts.visible, counts.total);
+                    let pair = (counts.visible, counts.total);
+                    if last_counts != Some(pair) {
+                        last_counts = Some(pair);
+                        println!("Visible primitives {} / {}", counts.visible, counts.total);
+                    }
                 }
                 Ok(FrameOutcome::Skipped) if !renderer.is_window_hidden() => window.request_redraw(),
                 Ok(_) => (),

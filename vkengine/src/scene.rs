@@ -4,9 +4,11 @@ pub(crate) mod basis_texture;
 mod frustum;
 pub(crate) mod material;
 mod mesh;
+mod placement;
 pub(crate) mod upload;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,7 @@ use glam::Affine3A;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
-use crate::model::ModelData;
+use crate::model::{MeshId, ModelData};
 use crate::{
     Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanEngine,
     VulkanResult, WindowSize,
@@ -24,6 +26,7 @@ use crate::{
 pub use material::ModelResources;
 pub(crate) use mesh::UploadedMesh;
 pub use mesh::{BlendRenderer, Scene, SceneMesh, SceneModel};
+use placement::{Placements, world_transforms};
 use upload::ModelAssets;
 
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +47,13 @@ impl SceneId {
     pub fn index(self) -> usize {
         self.index
     }
+}
+
+/// A group of mesh instances placed into a scene after upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementId {
+    scene: SceneId,
+    id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +151,8 @@ pub struct SceneMeshMut<'a> {
 
 struct RegisteredModel {
     rendered: SceneModel,
-    _assets: ModelAssets,
+    assets: ModelAssets,
+    placements: Vec<Placements>,
 }
 
 struct Environment {
@@ -219,7 +230,12 @@ impl SceneRenderer {
     /// Validate and upload a native asset package and its scenes.
     pub fn upload_model(&mut self, data: &ModelData) -> VulkanResult<ModelId> {
         let (rendered, assets) = upload::upload_model(&self.engine, data)?;
-        Ok(self.register_model(RegisteredModel { rendered, _assets: assets }))
+        let placements = (0..rendered.scenes.len()).map(|_| Placements::default()).collect();
+        Ok(self.register_model(RegisteredModel {
+            rendered,
+            assets,
+            placements,
+        }))
     }
 
     fn register_model(&mut self, model: RegisteredModel) -> ModelId {
@@ -232,11 +248,11 @@ impl SceneRenderer {
     }
 
     pub fn scenes(&self, model: ModelId) -> VulkanResult<&[Scene]> {
-        Ok(&self.model(model)?.scenes)
+        Ok(&self.model(model)?.rendered.scenes)
     }
 
     pub fn default_scene(&self, model: ModelId) -> VulkanResult<SceneId> {
-        self.scene_id(model, self.model(model)?.default_scene.unwrap_or(0))
+        self.scene_id(model, self.model(model)?.rendered.default_scene.unwrap_or(0))
     }
 
     pub fn scene_id(&self, model: ModelId, index: usize) -> VulkanResult<SceneId> {
@@ -247,7 +263,72 @@ impl SceneRenderer {
     }
 
     pub fn scene(&self, scene: SceneId) -> VulkanResult<&Scene> {
-        Ok(&self.scenes(scene.model)?[scene.index])
+        self.scenes(scene.model)?
+            .get(scene.index)
+            .ok_or(VkError::InvalidArgument("unknown scene index"))
+    }
+
+    /// Place instances of the source scene's original meshes in the destination.
+    /// The placement transform is applied to the source instances' current transforms.
+    /// The destination keeps its cameras and lights, and existing live placements are excluded from the source.
+    pub fn place_scene(&mut self, destination: SceneId, source: SceneId, transform: Affine3A) -> VulkanResult<PlacementId> {
+        self.scene(destination)?;
+        let scene = self.scene(source)?;
+        let placements = &self.model(source.model)?.placements[source.index];
+        let source_meshes = &scene.meshes[..placements.original_len(scene.meshes.len())];
+        let locals: Vec<_> = source_meshes.iter().map(|mesh| mesh.renderer.model).collect();
+        let meshes = source_meshes
+            .iter()
+            .zip(world_transforms(transform, &locals)?)
+            .map(|(mesh, world)| mesh.instantiate(&self.engine, world))
+            .collect::<VulkanResult<Vec<_>>>()?;
+        self.append_placement(destination, locals, meshes)
+    }
+
+    /// Place one mesh from an uploaded package, including packages with no scenes.
+    pub fn place_mesh(&mut self, destination: SceneId, source: ModelId, mesh: MeshId, transform: Affine3A) -> VulkanResult<PlacementId> {
+        self.scene(destination)?;
+        if !transform.is_finite() {
+            return Err(VkError::InvalidArgument("non-finite placement transform"));
+        }
+        let asset = self
+            .model(source)?
+            .assets
+            .meshes
+            .get(mesh.0)
+            .ok_or(VkError::InvalidArgument("unknown mesh index"))?;
+        let name = asset.name.clone().unwrap_or_else(|| format!("Mesh {}", mesh.0));
+        let instance = SceneMesh::new(&self.engine, Arc::clone(asset), transform, name, true)?;
+        self.append_placement(destination, vec![Affine3A::IDENTITY], vec![instance])
+    }
+
+    /// Move the whole placement relative to the transforms saved when it was created.
+    pub fn set_placement_transform(&mut self, placement: PlacementId, transform: Affine3A) -> VulkanResult<()> {
+        let (scene, placements) = self.scene_with_placements_mut(placement.scene)?;
+        let placement = placements.get(placement.id)?;
+        let transforms = placement.transforms(transform)?;
+        for (mesh, world) in scene.meshes[placement.range()].iter_mut().zip(transforms) {
+            mesh.renderer.model = world;
+        }
+        Ok(())
+    }
+
+    /// Remove the placed instances. The source package remains available for future placements.
+    pub fn remove_placement(&mut self, placement: PlacementId) -> VulkanResult<()> {
+        let (scene, placements) = self.scene_with_placements_mut(placement.scene)?;
+        let range = placements.remove(placement.id)?;
+        // Instance renderers wait for GPU work using their command buffers before dropping.
+        drop(scene.meshes.drain(range));
+        Ok(())
+    }
+
+    fn append_placement(
+        &mut self, destination: SceneId, local_transforms: Vec<Affine3A>, meshes: Vec<SceneMesh>,
+    ) -> VulkanResult<PlacementId> {
+        let (scene, placements) = self.scene_with_placements_mut(destination)?;
+        let id = placements.append(scene.meshes.len(), local_transforms)?;
+        scene.meshes.extend(meshes);
+        Ok(PlacementId { scene: destination, id })
     }
 
     /// Use the first camera in the scene when available, with a default view otherwise.
@@ -264,22 +345,25 @@ impl SceneRenderer {
     }
 
     pub fn scene_meshes_mut(&mut self, scene: SceneId) -> VulkanResult<impl ExactSizeIterator<Item = SceneMeshMut<'_>>> {
-        self.model(scene.model)?;
-        Ok(self.models[scene.model.index].rendered.scenes[scene.index]
-            .meshes
-            .iter_mut()
-            .map(|mesh| SceneMeshMut {
-                name: &mesh.name,
-                visible: &mut mesh.enabled,
-                transform: &mut mesh.renderer.model,
-            }))
+        let (scene, _) = self.scene_with_placements_mut(scene)?;
+        Ok(scene.meshes.iter_mut().map(|mesh| SceneMeshMut {
+            name: &mesh.name,
+            visible: &mut mesh.enabled,
+            transform: &mut mesh.renderer.model,
+        }))
     }
 
-    fn model(&self, model: ModelId) -> VulkanResult<&SceneModel> {
+    fn scene_with_placements_mut(&mut self, scene: SceneId) -> VulkanResult<(&mut Scene, &mut Placements)> {
+        self.scene(scene)?;
+        let model = &mut self.models[scene.model.index];
+        Ok((&mut model.rendered.scenes[scene.index], &mut model.placements[scene.index]))
+    }
+
+    fn model(&self, model: ModelId) -> VulkanResult<&RegisteredModel> {
         if model.renderer != self.id {
             return Err(VkError::InvalidArgument("model belongs to another renderer"));
         }
-        Ok(&self.models[model.index].rendered)
+        self.models.get(model.index).ok_or(VkError::InvalidArgument("unknown model index"))
     }
 
     pub fn load_environment(&mut self, path: impl AsRef<Path>, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
@@ -367,7 +451,7 @@ impl SceneRenderer {
     }
 
     pub fn render(&mut self, frame: Frame<'_>) -> VulkanResult<FrameOutcome> {
-        self.model(frame.scene.model)?;
+        self.scene(frame.scene)?;
         let environment = match frame.environment {
             Some(id) if id.renderer != self.id => return Err(VkError::InvalidArgument("environment belongs to another renderer")),
             Some(id) => Some(&self.environments[id.index]),

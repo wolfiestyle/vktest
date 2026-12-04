@@ -36,6 +36,7 @@ pub struct SceneMesh {
 }
 
 pub(crate) struct UploadedMesh {
+    pub(super) name: Option<String>,
     geometry: Arc<MeshGeometry<Vertex>>,
     opaque: Vec<BoundedPrimitive>,
     blended: Vec<BoundedPrimitive>,
@@ -49,7 +50,7 @@ struct BoundedPrimitive {
 
 impl UploadedMesh {
     pub(crate) fn new(
-        geometry: Arc<MeshGeometry<Vertex>>, primitives: impl IntoIterator<Item = (MeshRenderData, Option<Aabb>)>,
+        name: Option<String>, geometry: Arc<MeshGeometry<Vertex>>, primitives: impl IntoIterator<Item = (MeshRenderData, Option<Aabb>)>,
         resources: Arc<ModelResources>,
     ) -> Self {
         let (opaque, blended): (Vec<_>, Vec<_>) = primitives
@@ -60,6 +61,7 @@ impl UploadedMesh {
             })
             .partition(|primitive| primitive.draw.alpha_mode != MeshAlphaMode::Blend);
         Self {
+            name,
             geometry,
             opaque,
             blended,
@@ -93,6 +95,10 @@ impl SceneMesh {
             name,
             enabled,
         })
+    }
+
+    pub(super) fn instantiate(&self, engine: &VulkanEngine, transform: Affine3A) -> VulkanResult<Self> {
+        Self::new(engine, Arc::clone(&self.mesh), transform, self.name.clone(), self.enabled)
     }
 
     pub(crate) fn primitive_count(&self) -> usize {

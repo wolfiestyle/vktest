@@ -32,11 +32,16 @@ to exit after 600 successful presentations. See `vktest --help` for all options.
 
 The default `scene` feature supports uploading in-memory `vkengine::model::ModelData` with
 `SceneRenderer::upload_model`. The procedural example places two instances of
-one mesh in a scene.
+one mesh from a separate package. Press **Space** to move the right triangle or
+**Delete** to remove or restore it.
 
 ```sh
 cargo run -p vkengine --example native_scene --features winit
 ```
+
+Use `place_scene` to place the mesh instances from another uploaded scene, or
+`place_mesh` to place a single mesh by its package-local ID. Use the returned
+placement ID to move or remove those instances.
 
 Enable the `gltf` feature to load `.gltf` and `.glb` assets directly into the renderer.
 

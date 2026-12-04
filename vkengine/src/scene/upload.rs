@@ -12,7 +12,7 @@ use glam::Affine2;
 use std::sync::Arc;
 
 pub(super) struct ModelAssets {
-    _meshes: Vec<Arc<UploadedMesh>>,
+    pub(super) meshes: Vec<Arc<UploadedMesh>>,
     _resources: Arc<ModelResources>,
 }
 
@@ -43,13 +43,13 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
                 .iter()
                 .enumerate()
                 .map(|(index, instance)| {
-                    let id = instance.mesh.0;
+                    let mesh = &meshes[instance.mesh.0];
                     let name = instance
                         .name
                         .clone()
-                        .or_else(|| data.meshes[id].name.clone())
+                        .or_else(|| mesh.name.clone())
                         .unwrap_or_else(|| format!("Mesh instance {index}"));
-                    SceneMesh::new(engine, Arc::clone(&meshes[id]), instance.transform, name, instance.enabled)
+                    SceneMesh::new(engine, Arc::clone(mesh), instance.transform, name, instance.enabled)
                 })
                 .collect::<VulkanResult<Vec<_>>>()?;
             Ok(Scene {
@@ -67,7 +67,7 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
             default_scene: data.default_scene,
         },
         ModelAssets {
-            _meshes: meshes,
+            meshes,
             _resources: resources,
         },
     ))
@@ -98,7 +98,12 @@ fn upload_mesh(
         Indices::U16(indices) => MeshGeometry::upload(device, vertices, if indices.is_empty() { &[0] } else { indices }, &mesh.extra_uvs)?,
         Indices::U32(indices) => MeshGeometry::upload(device, vertices, if indices.is_empty() { &[0] } else { indices }, &mesh.extra_uvs)?,
     };
-    Ok(Arc::new(UploadedMesh::new(geometry, primitives, Arc::clone(resources))))
+    Ok(Arc::new(UploadedMesh::new(
+        mesh.name.clone(),
+        geometry,
+        primitives,
+        Arc::clone(resources),
+    )))
 }
 
 pub(crate) fn resolve_draw(
