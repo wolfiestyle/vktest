@@ -24,6 +24,15 @@ shown in the GUI. Pose overrides also work with the fallback camera in models
 that have no authored cameras. The app prints the actual framebuffer size and
 present mode after swapchain creation.
 
+Repeat `--place FILE X,Y,Z` to place additional glTF or GLB files in the initial
+scene selected by `-m` and `--scene`. Each placement adds the source file's
+default scene, or its first scene, as a mesh group. The root scene supplies the cameras and lights.
+
+```sh
+cargo run -p vktest -- -m /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf \
+  --place /path/to/teapot.glb 0,0,0 --place /path/to/another-model.glb 3,0,-2
+```
+
 Use `--skybox` to pin the HDR file and `--skybox-size` to fix its maximum IBL
 resolution. `--no-environment` disables HDR lighting. Add `--frame-limit 600`
 to exit after 600 successful presentations. See `vktest --help` for all options.

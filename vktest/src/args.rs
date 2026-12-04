@@ -1,6 +1,7 @@
-use clap::{Parser, ValueEnum, value_parser};
+use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind, value_parser};
 use glam::Vec3;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use vkengine::scene::RenderSettings;
 use vkengine::{Camera, CameraProjection, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
@@ -9,6 +10,8 @@ use winit::dpi::PhysicalSize;
 pub(crate) struct Arguments {
     #[arg(short, long, help = "glTF model file")]
     pub model: Option<PathBuf>,
+    #[arg(long, num_args = 2, value_names = ["FILE", "X,Y,Z"], allow_hyphen_values = true, help = "Place a glTF model at a translation in the initial scene (repeatable)")]
+    place: Vec<OsString>,
     #[arg(short, long, help = "File with the HDR panorama skybox")]
     pub skybox: Option<PathBuf>,
     #[arg(long, help = "Max skybox size for IBL (default: 1024, 0 = unlimited)")]
@@ -43,7 +46,35 @@ pub(crate) struct Arguments {
     pub frame_limit: Option<u64>,
 }
 
+#[derive(Debug)]
+pub(crate) struct Placement<'a> {
+    pub path: &'a Path,
+    pub translation: Vec3,
+}
+
 impl Arguments {
+    pub fn placements(&self) -> Result<Vec<Placement<'_>>, clap::Error> {
+        // Clap guarantees exactly two values for each occurrence of --place.
+        let (pairs, remainder) = self.place.as_chunks::<2>();
+        debug_assert!(remainder.is_empty());
+        pairs
+            .iter()
+            .map(|[file, xyz]| {
+                let path = Path::new(file);
+                let translation = xyz.to_str().and_then(|value| parse_vec3(value).ok()).ok_or_else(|| {
+                    Self::command().error(
+                        ErrorKind::ValueValidation,
+                        format!(
+                            "invalid --place translation {:?} for {:?} (expected three finite numbers separated by commas)",
+                            xyz, file
+                        ),
+                    )
+                })?;
+                Ok(Placement { path, translation })
+            })
+            .collect()
+    }
+
     pub fn render_settings(&self) -> RenderSettings {
         let mut settings = RenderSettings::default();
         if let Some(msaa) = self.msaa {
@@ -135,7 +166,43 @@ fn parse_fov(value: &str) -> Result<f32, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::error::ErrorKind;
+
+    #[test]
+    fn parses_repeatable_placements_with_signed_translations() {
+        let args = Arguments::try_parse_from([
+            "vktest",
+            "-m",
+            "Sponza.gltf",
+            "--place",
+            "teapot model.glb",
+            "-1, 0.5, 2",
+            "--place",
+            "box.gltf",
+            "3,0,-2",
+            "--scene",
+            "1",
+        ])
+        .unwrap();
+        let placements = args.placements().unwrap();
+        assert_eq!(args.model.as_deref(), Some(Path::new("Sponza.gltf")));
+        assert_eq!(args.scene, Some(1));
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].path, Path::new("teapot model.glb"));
+        assert_eq!(placements[0].translation, Vec3::new(-1.0, 0.5, 2.0));
+        assert_eq!(placements[1].path, Path::new("box.gltf"));
+        assert_eq!(placements[1].translation, Vec3::new(3.0, 0.0, -2.0));
+    }
+
+    #[test]
+    fn rejects_incomplete_and_invalid_placement_pairs() {
+        assert!(Arguments::try_parse_from(["vktest", "--place", "teapot.glb"]).is_err());
+        for position in ["1,2", "1,2,3,4", "1,NaN,3", "1,2,-inf"] {
+            let args = Arguments::try_parse_from(["vktest", "--place", "teapot.glb", position]).unwrap();
+            let error = args.placements().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("teapot.glb"));
+        }
+    }
 
     #[test]
     fn applies_benchmark_settings_and_aims_from_the_overridden_position() {

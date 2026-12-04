@@ -2,14 +2,16 @@ mod args;
 
 use args::Arguments;
 use clap::Parser;
+use glam::Affine3A;
 use std::error::Error;
+use std::fmt::Display;
 use std::path::Path;
 use std::time::Duration;
 use vkengine::gltf::import::GltfData;
 use vkengine::gui::egui;
 use vkengine::model::ModelData;
 use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, SceneRenderer, SkyboxView};
-use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightType, VkError};
+use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightType, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::EventLoop;
@@ -18,20 +20,9 @@ use winit::window::{Fullscreen, Window};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Arguments::parse();
+    let placements = args.placements().unwrap_or_else(|error| error.exit());
 
-    let gltf = GltfData::from_file(args.model.as_deref().unwrap_or(Path::new("data/model.glb")))?;
-    if gltf.scenes.is_empty() {
-        return Err(VkError::EngineError("glTF model has no scenes").into());
-    }
-    println!(
-        "loaded model: meshes: {} images: {}, materials: {} cameras: {}, lights: {}",
-        gltf.meshes.len(),
-        gltf.images.len(),
-        gltf.materials.len(),
-        gltf.cameras.len(),
-        gltf.lights.len(),
-    );
-    let data = ModelData::try_from(gltf)?;
+    let data = load_model(args.model.as_deref().unwrap_or(Path::new("data/model.glb")), "loaded model")?;
 
     let event_loop = EventLoop::new()?;
     #[allow(deprecated)]
@@ -45,13 +36,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut settings = args.render_settings();
     let mut renderer = SceneRenderer::new_with_settings(&window, "vulkan test", Default::default(), settings)?;
     let model = renderer.upload_model(&data)?;
-    println!("mesh pipeline variants: {}", renderer.cached_mesh_pipeline_count());
     drop(data);
 
     let mut cur_scene = match args.scene {
         Some(index) => renderer.scene_id(model, index)?,
         None => renderer.default_scene(model)?,
     };
+    for placement in placements {
+        let result = load_model(placement.path, format_args!("loaded placed model {}", placement.path.display()))
+            .and_then(|data| renderer.upload_model(&data))
+            .and_then(|model| renderer.default_scene(model))
+            .and_then(|source| renderer.place_scene(cur_scene, source, Affine3A::from_translation(placement.translation)));
+        result.map_err(|error| format!("Failed to place {} ({error})", placement.path.display()))?;
+    }
+    println!("mesh pipeline variants: {}", renderer.cached_mesh_pipeline_count());
+
     let scene = renderer.scene(cur_scene)?;
     let mut camera_index = args.camera.map_or(0, |number| (number - 1) as usize);
     let initial_camera = if args.camera.is_some() {
@@ -371,6 +370,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(err.into());
     }
     Ok(())
+}
+
+fn load_model(path: &Path, label: impl Display) -> VulkanResult<ModelData> {
+    let gltf = GltfData::from_file(path)?;
+    if gltf.scenes.is_empty() {
+        return Err(VkError::EngineError("glTF model has no scenes"));
+    }
+    println!(
+        "{label}: meshes: {} images: {}, materials: {} cameras: {}, lights: {}",
+        gltf.meshes.len(),
+        gltf.images.len(),
+        gltf.materials.len(),
+        gltf.cameras.len(),
+        gltf.lights.len(),
+    );
+    ModelData::try_from(gltf)
 }
 
 fn camera_picker(ui: &mut egui::Ui, cameras: &[Camera], index: usize) -> Option<usize> {
