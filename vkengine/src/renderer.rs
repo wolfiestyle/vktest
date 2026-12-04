@@ -749,6 +749,19 @@ pub struct PackedUvSets {
     __: u8,
 }
 
+#[cfg(feature = "scene")]
+impl PackedUvSets {
+    pub(crate) fn from_selectors([base_color, metallic_roughness, normal, emissive, occlusion]: [u8; 5]) -> VulkanResult<Self> {
+        Self::new()
+            .with_base_color_checked(base_color)
+            .and_then(|packed| packed.with_metallic_roughness_checked(metallic_roughness))
+            .and_then(|packed| packed.with_normal_checked(normal))
+            .and_then(|packed| packed.with_emissive_checked(emissive))
+            .and_then(|packed| packed.with_occlusion_checked(occlusion))
+            .map_err(|_| VkError::InvalidArgument("local UV selector exceeds 63"))
+    }
+}
+
 /// Material flags packed into the shader's `uint shading_flags` word.
 #[bitfield_struct::bitfield(u32, order = Lsb)]
 #[derive(Pod, Zeroable)]
@@ -821,12 +834,8 @@ impl UvTransform {
         v: Vec4::new(0.0, 1.0, 0.0, 0.0),
     };
 
-    #[cfg(feature = "gltf")]
-    fn from_gltf(texture: Option<gltf_import::TextureInfo>) -> Self {
-        let Some(texture) = texture else {
-            return Self::IDENTITY;
-        };
-        let transform = texture.transform.affine();
+    #[cfg(feature = "scene")]
+    fn from_affine(transform: glam::Affine2) -> Self {
         let [ux, vx] = transform.matrix2.x_axis.to_array();
         let [uy, vy] = transform.matrix2.y_axis.to_array();
         let [tx, ty] = transform.translation.to_array();
@@ -856,15 +865,29 @@ impl MaterialUvTransforms {
         occlusion: UvTransform::IDENTITY,
     };
 
+    #[cfg(feature = "scene")]
+    pub(crate) fn from_affines([base_color, metallic_roughness, normal, emissive, occlusion]: [glam::Affine2; 5]) -> Self {
+        Self {
+            base_color: UvTransform::from_affine(base_color),
+            metallic_roughness: UvTransform::from_affine(metallic_roughness),
+            normal: UvTransform::from_affine(normal),
+            emissive: UvTransform::from_affine(emissive),
+            occlusion: UvTransform::from_affine(occlusion),
+        }
+    }
+
     #[cfg(feature = "gltf")]
     pub(crate) fn from_gltf(material: &gltf_import::Material) -> Self {
-        Self {
-            base_color: UvTransform::from_gltf(material.color_tex),
-            metallic_roughness: UvTransform::from_gltf(material.metallic_roughness_tex),
-            normal: UvTransform::from_gltf(material.normal_tex),
-            emissive: UvTransform::from_gltf(material.emissive_tex),
-            occlusion: UvTransform::from_gltf(material.occlusion_tex),
-        }
+        Self::from_affines(
+            [
+                material.color_tex,
+                material.metallic_roughness_tex,
+                material.normal_tex,
+                material.emissive_tex,
+                material.occlusion_tex,
+            ]
+            .map(|binding| binding.map_or(glam::Affine2::IDENTITY, |texture| texture.transform.affine())),
+        )
     }
 }
 

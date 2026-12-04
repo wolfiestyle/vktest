@@ -44,13 +44,21 @@ pub enum VkError {
     #[cfg(feature = "gltf")]
     #[error("glTF import failed: {0}")]
     GltfImport(#[from] gltf_import::ImportError),
-    #[cfg(feature = "gltf")]
+    #[cfg(feature = "scene")]
     #[error("Failed to load environment {path}: {source}")]
     EnvironmentImage {
         path: std::path::PathBuf,
         #[source]
         source: image::ImageError,
     },
+
+    #[cfg(feature = "scene")]
+    #[error("Invalid model data: {0}")]
+    Model(#[from] crate::model::ModelError),
+
+    #[cfg(feature = "scene")]
+    #[error("Failed to prepare model texture {texture:?}: {reason}")]
+    ModelTexture { texture: crate::model::TextureId, reason: String },
 
     #[cfg(feature = "gltf")]
     #[error("glTF image {image}: {reason}")]

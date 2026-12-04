@@ -188,6 +188,18 @@ pub struct MaterialDesc {
     pub occlusion_texture: Option<TextureBinding>,
 }
 
+impl MaterialDesc {
+    pub(crate) fn texture_bindings(&self) -> [Option<TextureBinding>; 5] {
+        [
+            self.base_color_texture,
+            self.metallic_roughness_texture,
+            self.normal_texture,
+            self.emissive_texture,
+            self.occlusion_texture,
+        ]
+    }
+}
+
 impl Default for MaterialDesc {
     fn default() -> Self {
         Self {

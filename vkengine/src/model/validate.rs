@@ -69,16 +69,7 @@ impl ModelData {
         }
         for (index, data) in self.materials.iter().enumerate() {
             let material = MaterialId(index);
-            for binding in [
-                data.base_color_texture,
-                data.metallic_roughness_texture,
-                data.normal_texture,
-                data.emissive_texture,
-                data.occlusion_texture,
-            ]
-            .into_iter()
-            .flatten()
-            {
+            for binding in data.texture_bindings().into_iter().flatten() {
                 if binding.texture.0 >= self.textures.len() {
                     return Err(ModelError::TextureReference {
                         material,

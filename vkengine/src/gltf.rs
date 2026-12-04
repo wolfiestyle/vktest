@@ -1,12 +1,10 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
-mod basis_texture;
-
-use self::basis_texture::BasisTexture;
-use crate::create::CreateFromInfo;
 use crate::model::{Aabb, Vertex as ModelVertex};
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
-use crate::scene::{ModelId, Scene, SceneMesh, SceneModel, SceneRenderer};
+use crate::scene::basis_texture::BasisUpload;
+use crate::scene::material::MaterialBindings;
+use crate::scene::{ModelId, Scene, SceneMesh, SceneModel, SceneRenderer, UploadedMesh};
 use crate::{
     Camera, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, PackedUvSets, SamplerOptions, Texture,
     VertexInput, VkError, VulkanEngine, VulkanResult,
@@ -34,7 +32,7 @@ impl SceneRenderer {
             return Err(VkError::InvalidArgument("glTF model has no scenes"));
         }
         let model = SceneModel::from_gltf(self.engine(), data)?;
-        Ok(self.register_model(model))
+        Ok(self.register_gltf_model(model))
     }
 }
 
@@ -64,38 +62,39 @@ impl SceneModel {
             for node in scene.nodes(gltf) {
                 if let Some(id) = node.mesh {
                     let mesh = &gltf[id];
-                    let primitives = mesh
-                        .primitives
-                        .iter()
-                        .map(|primitive| {
-                            let material = primitive.material.map(|id| &gltf[id]).unwrap_or(&Material::DEFAULT);
-                            let descriptor = resources.material_desc[primitive.material.map_or(0, |id| id.0 + 1)];
-                            let draw = MeshRenderData::from_gltf(primitive, material, descriptor)?;
-                            let bounds = &primitive.position_bounds;
-                            Ok((
-                                draw,
-                                Some(Aabb {
-                                    min: bounds.min.into(),
-                                    max: bounds.max.into(),
-                                }),
-                            ))
-                        })
-                        .collect::<VulkanResult<Vec<_>>>()?;
-                    let geometry = match geometry_cache.entry(id) {
+                    let uploaded = match geometry_cache.entry(id) {
                         Entry::Occupied(entry) => Arc::clone(entry.get()),
                         Entry::Vacant(entry) => {
+                            let primitives = mesh
+                                .primitives
+                                .iter()
+                                .map(|primitive| {
+                                    let material = primitive.material.map(|id| &gltf[id]).unwrap_or(&Material::DEFAULT);
+                                    let descriptor = resources.material_desc[primitive.material.map_or(0, |id| id.0 + 1)];
+                                    let draw = MeshRenderData::from_gltf(primitive, material, descriptor)?;
+                                    let bounds = &primitive.position_bounds;
+                                    Ok((
+                                        draw,
+                                        Some(Aabb {
+                                            min: bounds.min.into(),
+                                            max: bounds.max.into(),
+                                        }),
+                                    ))
+                                })
+                                .collect::<VulkanResult<Vec<_>>>()?;
                             // Both packed vertex layouts match, including the field offsets.
                             let vertices = bytemuck::cast_slice::<Vertex, ModelVertex>(&mesh.vertices);
-                            Arc::clone(entry.insert(upload_gltf_geometry(engine, mesh, vertices)?))
+                            let geometry = upload_gltf_geometry(engine, mesh, vertices)?;
+                            let uploaded = UploadedMesh::new(geometry, primitives, Arc::clone(&resources));
+                            Arc::clone(entry.insert(Arc::new(uploaded)))
                         }
                     };
                     loaded.meshes.push(SceneMesh::new(
                         engine,
-                        geometry,
+                        uploaded,
                         node.transform,
                         mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0)),
-                        primitives,
-                        Arc::clone(&resources),
+                        true,
                     )?);
                 }
                 if let Some(id) = node.camera {
@@ -142,16 +141,13 @@ impl VulkanEngine {
     ) -> VulkanResult<Texture> {
         let sampler = self.get_sampler(SamplerOptions::from_gltf(tex_data))?;
         if let Some(id) = tex_data.basis_image {
-            let basis = BasisTexture::read(&gltf[id].data, expected_srgb).and_then(|texture| {
-                let (target, format) = texture.target(&self.device)?;
-                let levels = texture.transcode(target)?;
-                Ok((texture.size, format, levels, texture.swizzle(target)))
-            });
+            let basis = match &gltf[id].data {
+                gltf_import::ImageData::Ktx2(bytes) => BasisUpload::prepare(&self.device, bytes, expected_srgb),
+                gltf_import::ImageData::Missing(error) => Err(error.to_string()),
+                _ => Err("KHR_texture_basisu expects a KTX2 image".into()),
+            };
             match basis {
-                Ok((size, format, levels, swizzle)) => {
-                    let levels: Vec<_> = levels.iter().map(Vec::as_slice).collect();
-                    return Texture::from_mip_levels_with_swizzle(&self.device, size, format, &levels, sampler, swizzle);
-                }
+                Ok(upload) => return upload.upload(&self.device, sampler),
                 Err(reason) => {
                     let error = VkError::GltfImage { image: id.0, reason };
                     if (tex_data.image.is_none() && tex_data.webp_image.is_none())
@@ -193,77 +189,25 @@ impl VulkanEngine {
             }
         }
 
-        let count = gltf.materials.len() as u32 + 1;
-        let pool_sizes = [
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: count * 5,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: count,
-            },
-        ];
-        let desc_pool = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(count)
-            .pool_sizes(&pool_sizes)
-            .create_owned(&self.device)?;
-        self.device.debug(|d| d.set_object_name(*desc_pool, "glTF materials pool"));
-        let material_desc = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(*desc_pool)
-            .set_layouts(&vec![self.pbr_desc_layout(); count as usize])
-            .create(&self.device)?;
-
-        let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
-        let stride = transform_size.next_multiple_of(self.device.dev_info.min_uniform_buffer_offset_alignment);
-        let mut uv_transforms = self
-            .device
-            .allocate_cpu_buffer(stride * u64::from(count), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        {
-            let mut mapped = uv_transforms.map()?;
-            for (index, material) in std::iter::once(&gltf_import::Material::DEFAULT).chain(&gltf.materials).enumerate() {
-                let transforms = MaterialUvTransforms::from_gltf(material);
-                mapped.write_bytes(bytemuck::bytes_of(&transforms), index * stride as usize);
-            }
-        }
-        for (index, (material, &descriptor)) in std::iter::once(&gltf_import::Material::DEFAULT)
+        let bindings: Vec<_> = std::iter::once(&Material::DEFAULT)
             .chain(&gltf.materials)
-            .zip(&material_desc)
             .enumerate()
-        {
-            let images = material_texture_bindings(material).map(|(binding, srgb)| {
-                binding.map(|tex| {
-                    let texture = if srgb {
-                        &textures[tex.id]
-                    } else {
-                        linear_textures.get(&tex.id).unwrap_or(&textures[tex.id])
-                    };
-                    &texture.info
-                })
-            });
-            let transform_info = vk::DescriptorBufferInfo {
-                buffer: uv_transforms.handle,
-                offset: index as u64 * stride,
-                range: transform_size,
-            };
-            self.write_pbr_descriptors(descriptor, images, &transform_info);
-            self.device.debug(|d| {
-                d.set_object_name(
-                    descriptor,
-                    &format!(
-                        "Descriptor material {}",
-                        material.name.as_deref().unwrap_or(if index == 0 { "default" } else { "" })
-                    ),
-                )
-            });
-        }
-        Ok(ModelResources {
-            textures,
-            _linear_textures: linear_textures,
-            desc_pool,
-            _uv_transforms: uv_transforms,
-            material_desc,
-        })
+            .map(|(index, material)| MaterialBindings {
+                name: material.name.as_deref().unwrap_or(if index == 0 { "default" } else { "" }),
+                uv_transforms: MaterialUvTransforms::from_gltf(material),
+                images: material_texture_bindings(material).map(|(binding, srgb)| {
+                    binding.map(|tex| {
+                        let texture = if srgb {
+                            &textures[tex.id]
+                        } else {
+                            linear_textures.get(&tex.id).unwrap_or(&textures[tex.id])
+                        };
+                        texture.info
+                    })
+                }),
+            })
+            .collect();
+        ModelResources::new(self, textures, linear_textures.into_values().collect(), &bindings)
     }
 }
 
@@ -448,13 +392,13 @@ fn primitive_topology(mode: PrimitiveMode) -> vk::PrimitiveTopology {
 impl MaterialData {
     /// Build draw constants from a shared glTF material and the primitive's local UV selectors.
     pub fn from_gltf(material: &gltf_import::Material, uv_sets: TextureUvSets) -> VulkanResult<Self> {
-        let packed_uvs = PackedUvSets::new()
-            .with_base_color_checked(uv_sets.base_color)
-            .and_then(|packed| packed.with_metallic_roughness_checked(uv_sets.metallic_roughness))
-            .and_then(|packed| packed.with_normal_checked(uv_sets.normal))
-            .and_then(|packed| packed.with_emissive_checked(uv_sets.emissive))
-            .and_then(|packed| packed.with_occlusion_checked(uv_sets.occlusion))
-            .map_err(|_| VkError::InvalidArgument("local UV selector exceeds 63"))?;
+        let packed_uvs = PackedUvSets::from_selectors([
+            uv_sets.base_color,
+            uv_sets.metallic_roughness,
+            uv_sets.normal,
+            uv_sets.emissive,
+            uv_sets.occlusion,
+        ])?;
         let mut data = Self {
             base_color: material.base_color.into(),
             base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),

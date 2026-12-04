@@ -3,8 +3,8 @@ use super::frustum::Frustum;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::MeshGeometry;
 use crate::{
-    Camera, CmdBufferRing, DrawPayload, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, Texture, VulkanDevice, VulkanEngine,
-    VulkanResult,
+    Camera, CmdBufferRing, DrawPayload, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, Texture, VulkanDevice,
+    VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -27,14 +27,19 @@ pub struct Scene {
 /// A mesh instance that keeps its material descriptors and textures alive.
 pub struct SceneMesh {
     pub renderer: MeshRenderer<Vertex>,
-    opaque: Vec<BoundedPrimitive>,
-    blended: Vec<BoundedPrimitive>,
+    mesh: Arc<UploadedMesh>,
     visible_opaque: Vec<usize>,
     visible_blended: Vec<usize>,
-    _resources: Arc<ModelResources>,
     pub name: String,
     /// Visibility flag for callers to check when scheduling draws.
     pub enabled: bool,
+}
+
+pub(crate) struct UploadedMesh {
+    geometry: Arc<MeshGeometry<Vertex>>,
+    opaque: Vec<BoundedPrimitive>,
+    blended: Vec<BoundedPrimitive>,
+    _resources: Arc<ModelResources>,
 }
 
 struct BoundedPrimitive {
@@ -42,12 +47,11 @@ struct BoundedPrimitive {
     bounds: Option<Aabb>,
 }
 
-impl SceneMesh {
+impl UploadedMesh {
     pub(crate) fn new(
-        engine: &VulkanEngine, geometry: Arc<MeshGeometry<Vertex>>, transform: Affine3A, name: String,
-        primitives: Vec<(MeshRenderData, Option<Aabb>)>, resources: Arc<ModelResources>,
-    ) -> VulkanResult<Self> {
-        let renderer = MeshRenderer::from_geometry(engine, geometry, transform, primitives.iter().map(|(draw, _)| draw.pipeline_key()))?;
+        geometry: Arc<MeshGeometry<Vertex>>, primitives: impl IntoIterator<Item = (MeshRenderData, Option<Aabb>)>,
+        resources: Arc<ModelResources>,
+    ) -> Self {
         let (opaque, blended): (Vec<_>, Vec<_>) = primitives
             .into_iter()
             .map(|(draw, bounds)| BoundedPrimitive {
@@ -55,20 +59,44 @@ impl SceneMesh {
                 bounds: bounds.filter(Aabb::is_valid),
             })
             .partition(|primitive| primitive.draw.alpha_mode != MeshAlphaMode::Blend);
-        Ok(Self {
-            renderer,
-            visible_opaque: Vec::with_capacity(opaque.len()),
-            visible_blended: Vec::with_capacity(blended.len()),
+        Self {
+            geometry,
             opaque,
             blended,
             _resources: resources,
+        }
+    }
+}
+
+impl SceneMesh {
+    pub(crate) fn new(
+        engine: &VulkanEngine, mesh: Arc<UploadedMesh>, transform: Affine3A, name: String, enabled: bool,
+    ) -> VulkanResult<Self> {
+        // Empty meshes can still be placed in a scene. MeshRenderer requires a pipeline.
+        let empty_mesh_pipeline = (mesh.opaque.is_empty() && mesh.blended.is_empty()).then_some((
+            vk::PrimitiveTopology::TRIANGLE_LIST,
+            MeshShading::Pbr,
+            MeshAlphaMode::Opaque,
+        ));
+        let pipeline_keys = mesh
+            .opaque
+            .iter()
+            .chain(&mesh.blended)
+            .map(|primitive| primitive.draw.pipeline_key())
+            .chain(empty_mesh_pipeline);
+        let renderer = MeshRenderer::from_geometry(engine, Arc::clone(&mesh.geometry), transform, pipeline_keys)?;
+        Ok(Self {
+            renderer,
+            visible_opaque: Vec::with_capacity(mesh.opaque.len()),
+            visible_blended: Vec::with_capacity(mesh.blended.len()),
+            mesh,
             name,
-            enabled: true,
+            enabled,
         })
     }
 
     pub(crate) fn primitive_count(&self) -> usize {
-        self.opaque.len() + self.blended.len()
+        self.mesh.opaque.len() + self.mesh.blended.len()
     }
 
     pub(crate) fn visible_primitive_count(&self) -> usize {
@@ -87,7 +115,10 @@ impl SceneMesh {
         &mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
         let frustum = Frustum::new(engine.view_proj * self.renderer.model);
-        for (primitives, visible) in [(&self.opaque, &mut self.visible_opaque), (&self.blended, &mut self.visible_blended)] {
+        for (primitives, visible) in [
+            (&self.mesh.opaque, &mut self.visible_opaque),
+            (&self.mesh.blended, &mut self.visible_blended),
+        ] {
             visible.clear();
             visible.extend(primitives.iter().enumerate().filter_map(|(index, primitive)| {
                 primitive
@@ -105,7 +136,7 @@ impl SceneMesh {
             }
             return Ok(None);
         }
-        let draws = self.visible_opaque.iter().map(|&index| &self.opaque[index].draw);
+        let draws = self.visible_opaque.iter().map(|&index| &self.mesh.opaque[index].draw);
         self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut).map(Some)
     }
 }
@@ -134,7 +165,7 @@ impl BlendRenderer {
         for mesh in meshes.into_iter().filter(|mesh| !mesh.visible_blended.is_empty()) {
             let model_view = view * mesh.renderer.model;
             draws.extend(mesh.visible_blended.iter().map(|&index| {
-                let primitive = &mesh.blended[index];
+                let primitive = &mesh.mesh.blended[index];
                 let center = primitive
                     .bounds
                     .as_ref()

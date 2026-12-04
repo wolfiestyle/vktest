@@ -1,15 +1,40 @@
 use crate::device::VulkanDevice;
+use crate::{Texture, VulkanResult};
 use ash::vk;
 use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
 use glam::UVec2;
-use gltf_import::ImageData;
 use ktx2::{ColorModel, Reader, SupercompressionScheme, TransferFunction};
 
-pub(crate) struct BasisTexture<'a> {
+struct BasisTexture<'a> {
     transcoder: Transcoder<'a>,
-    pub size: UVec2,
+    size: UVec2,
     srgb: bool,
     channels: Channels,
+}
+
+pub(crate) struct BasisUpload {
+    size: UVec2,
+    format: vk::Format,
+    levels: Vec<Vec<u8>>,
+    swizzle: Option<vk::ComponentMapping>,
+}
+
+impl BasisUpload {
+    pub(crate) fn prepare(device: &VulkanDevice, bytes: &[u8], expected_srgb: Option<bool>) -> Result<Self, String> {
+        let texture = BasisTexture::read(bytes, expected_srgb)?;
+        let (target, format) = texture.target(device)?;
+        Ok(Self {
+            size: texture.size,
+            format,
+            levels: texture.transcode(target)?,
+            swizzle: texture.swizzle(target),
+        })
+    }
+
+    pub(crate) fn upload(&self, device: &std::sync::Arc<VulkanDevice>, sampler: vk::Sampler) -> VulkanResult<Texture> {
+        let levels: Vec<_> = self.levels.iter().map(Vec::as_slice).collect();
+        Texture::from_mip_levels_with_swizzle(device, self.size, self.format, &levels, sampler, self.swizzle)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,13 +66,8 @@ impl Channels {
 }
 
 impl<'a> BasisTexture<'a> {
-    pub fn read(image: &'a ImageData, expected_srgb: Option<bool>) -> Result<Self, String> {
-        let bytes = match image {
-            ImageData::Ktx2(bytes) => bytes,
-            ImageData::Missing(error) => return Err(error.to_string()),
-            _ => return Err("KHR_texture_basisu expects a KTX2 image".into()),
-        };
-        let reader = Reader::new(bytes.as_slice()).map_err(|error| format!("invalid KTX2: {error:?}"))?;
+    fn read(bytes: &'a [u8], expected_srgb: Option<bool>) -> Result<Self, String> {
+        let reader = Reader::new(bytes).map_err(|error| format!("invalid KTX2: {error:?}"))?;
         let header = reader.header();
         let size = UVec2::new(header.pixel_width, header.pixel_height);
         if header.format.is_some()
@@ -60,7 +80,7 @@ impl<'a> BasisTexture<'a> {
             || !size.y.is_multiple_of(4)
             || !(1..=size.max_element().ilog2() + 1).contains(&header.level_count)
         {
-            return Err("KHR_texture_basisu expects a 2D Basis texture with valid dimensions and mip count".into());
+            return Err("expected a 2D Basis texture with valid dimensions and mip count".into());
         }
 
         let dfd = reader
@@ -69,7 +89,7 @@ impl<'a> BasisTexture<'a> {
         let model = match (dfd.color_model, header.supercompression_scheme) {
             (Some(model @ ColorModel::ETC1S), Some(SupercompressionScheme::BasisLZ))
             | (Some(model @ ColorModel::UASTC), None | Some(SupercompressionScheme::Zstandard)) => model,
-            _ => return Err("KHR_texture_basisu expects ETC1S/BasisLZ or UASTC with optional Zstandard".into()),
+            _ => return Err("expected ETC1S/BasisLZ or UASTC with optional Zstandard".into()),
         };
         let channels = Channels::from_dfd(model, &dfd.sample_information).ok_or("unsupported KHR_texture_basisu channel layout")?;
         let srgb = match dfd.transfer_function {
@@ -78,19 +98,19 @@ impl<'a> BasisTexture<'a> {
             _ => return Err("KTX2 texture must use the sRGB or linear transfer function".into()),
         };
         if srgb && channels == Channels::Rg {
-            return Err("KHR_texture_basisu red-green textures require a linear transfer function".into());
+            return Err("Basis red-green textures require a linear transfer function".into());
         }
         if expected_srgb.is_some_and(|expected| expected != srgb) {
-            return Err("KTX2 transfer function does not match the glTF material slot".into());
+            return Err("KTX2 transfer function does not match the expected transfer function".into());
         }
         if reader.is_alpha_premultiplied() == Some(true) {
-            return Err("glTF material textures require straight alpha".into());
+            return Err("material textures require straight alpha".into());
         }
         for (key, bytes) in reader.key_value_data() {
             let value = bytes.strip_suffix(&[0]).unwrap_or(bytes);
             match key {
-                "KTXorientation" if value != b"rd" => return Err("glTF KTX2 orientation must be rd".into()),
-                "KTXswizzle" if value != b"rgba" => return Err("glTF KTX2 swizzle must be rgba".into()),
+                "KTXorientation" if value != b"rd" => return Err("KTX2 orientation must be rd".into()),
+                "KTXswizzle" if value != b"rgba" => return Err("KTX2 swizzle must be rgba".into()),
                 _ => (),
             }
         }

@@ -37,7 +37,7 @@ pub mod gltf;
 
 pub mod model;
 
-#[cfg(feature = "gltf")]
+#[cfg(feature = "scene")]
 pub mod scene;
 
 #[cfg(feature = "egui")]

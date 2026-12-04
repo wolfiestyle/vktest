@@ -1,9 +1,11 @@
 //! Scene rendering for uploaded models. The caller owns the window and event loop.
 
+pub(crate) mod basis_texture;
 mod frustum;
+pub(crate) mod material;
 mod mesh;
+mod upload;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,12 +15,16 @@ use glam::Affine3A;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
+use crate::model::ModelData;
 use crate::{
-    Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkBuffer, VkError, VkOwned,
-    VulkanEngine, VulkanResult, WindowSize,
+    Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanEngine,
+    VulkanResult, WindowSize,
 };
 
+pub use material::ModelResources;
+pub(crate) use mesh::UploadedMesh;
 pub use mesh::{BlendRenderer, Scene, SceneMesh, SceneModel};
+use upload::ModelAssets;
 
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -133,19 +139,9 @@ pub struct SceneMeshMut<'a> {
     pub transform: &'a mut Affine3A,
 }
 
-/// GPU resources backing an uploaded model's material bindings.
-pub struct ModelResources {
-    pub(crate) desc_pool: VkOwned<vk::DescriptorPool>,
-    pub(crate) _uv_transforms: VkBuffer,
-    pub(crate) _linear_textures: HashMap<usize, Texture>,
-    pub textures: Vec<Texture>,
-    pub material_desc: Vec<vk::DescriptorSet>,
-}
-
-impl ModelResources {
-    pub fn desc_pool(&self) -> vk::DescriptorPool {
-        *self.desc_pool
-    }
+struct RegisteredModel {
+    rendered: SceneModel,
+    _assets: Option<ModelAssets>,
 }
 
 struct Environment {
@@ -158,7 +154,7 @@ struct Environment {
 /// window alive until after the renderer and any overlays have been dropped.
 pub struct SceneRenderer {
     id: u64,
-    models: Vec<SceneModel>,
+    models: Vec<RegisteredModel>,
     environments: Vec<Environment>,
     brdf_lut: Option<Texture>,
     black_cubemap: Texture,
@@ -220,7 +216,21 @@ impl SceneRenderer {
         })
     }
 
-    pub(crate) fn register_model(&mut self, model: SceneModel) -> ModelId {
+    /// Validate and upload a native asset package and its scenes.
+    pub fn upload_model(&mut self, data: &ModelData) -> VulkanResult<ModelId> {
+        let (rendered, assets) = upload::upload_model(&self.engine, data)?;
+        Ok(self.register_model(RegisteredModel {
+            rendered,
+            _assets: Some(assets),
+        }))
+    }
+
+    #[cfg(feature = "gltf")]
+    pub(crate) fn register_gltf_model(&mut self, rendered: SceneModel) -> ModelId {
+        self.register_model(RegisteredModel { rendered, _assets: None })
+    }
+
+    fn register_model(&mut self, model: RegisteredModel) -> ModelId {
         let id = ModelId {
             renderer: self.id,
             index: self.models.len(),
@@ -229,6 +239,7 @@ impl SceneRenderer {
         id
     }
 
+    #[cfg(feature = "gltf")]
     pub(crate) fn engine(&self) -> &VulkanEngine {
         &self.engine
     }
@@ -267,7 +278,7 @@ impl SceneRenderer {
 
     pub fn scene_meshes_mut(&mut self, scene: SceneId) -> VulkanResult<impl ExactSizeIterator<Item = SceneMeshMut<'_>>> {
         self.model(scene.model)?;
-        Ok(self.models[scene.model.index].scenes[scene.index]
+        Ok(self.models[scene.model.index].rendered.scenes[scene.index]
             .meshes
             .iter_mut()
             .map(|mesh| SceneMeshMut {
@@ -281,7 +292,7 @@ impl SceneRenderer {
         if model.renderer != self.id {
             return Err(VkError::InvalidArgument("model belongs to another renderer"));
         }
-        Ok(&self.models[model.index])
+        Ok(&self.models[model.index].rendered)
     }
 
     pub fn load_environment(&mut self, path: impl AsRef<Path>, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
@@ -424,7 +435,7 @@ impl SceneRenderer {
         let (irradiance, prefiltered, brdf) = environment.map_or((&self.black_cubemap, &self.black_cubemap, &self.neutral_brdf), |env| {
             (&env.irradiance, &env.prefiltered, self.brdf_lut.as_ref().unwrap())
         });
-        let meshes = &mut self.models[frame.scene.model.index].scenes[frame.scene.index].meshes;
+        let meshes = &mut self.models[frame.scene.model.index].rendered.scenes[frame.scene.index].meshes;
         self.mesh_draws.resize_with(meshes.len(), || None);
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {
