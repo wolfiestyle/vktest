@@ -326,6 +326,12 @@ impl VulkanEngine {
         self.current_frame
     }
 
+    /// Identifies a frame even if the swapchain is recreated before submission.
+    #[cfg(feature = "scene")]
+    pub(crate) fn frame_id(&self) -> (u64, u64) {
+        (self.swapchain_generation, self.current_frame)
+    }
+
     #[inline]
     pub fn get_cpu_time(&self) -> Duration {
         self.cpu_time
@@ -894,8 +900,8 @@ impl UploadBuffer {
         Ok(Self { buffers })
     }
 
-    pub(crate) fn retain(&self, frame: u64) -> Arc<VkBuffer> {
-        self.buffers[(frame % self.buffers.len() as u64) as usize].clone()
+    pub(crate) fn shared_buffer(&self, frame: u64) -> &Arc<VkBuffer> {
+        &self.buffers[(frame % self.buffers.len() as u64) as usize]
     }
 
     /// Internal full-buffer writers can discard old contents when a draw still owns this slot.
@@ -1011,7 +1017,8 @@ impl DrawPayload {
         Ok(self)
     }
 
-    pub(crate) fn retain(&mut self, resource: Arc<dyn Send + Sync>) {
+    /// Holds a resource for the lifetime of the recorded or submitted draw.
+    pub(crate) fn keep_alive(&mut self, resource: Arc<dyn Send + Sync>) {
         self.resources.push(resource);
     }
 }

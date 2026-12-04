@@ -252,8 +252,8 @@ impl UiRenderer {
 
     fn build_draw_commands(&mut self, payload: &mut DrawPayload, engine: &VulkanEngine) {
         let cmd_buffer = payload.cmd_buffer;
-        payload.retain(self.pipeline.clone());
-        payload.retain(self.buffers.retain(self.local_frame));
+        payload.keep_alive(self.pipeline.clone());
+        payload.keep_alive(self.buffers.shared_buffer(self.local_frame).clone());
         let device = &*self.device;
         let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
         let buffer = self.buffers[self.local_frame].handle();
@@ -289,7 +289,7 @@ impl UiRenderer {
                     let n_idx = mesh.indices.len() as u32;
                     if let Some(scissor) = scissor_rect(prim.clip_rect, scale, extent) {
                         let texture = self.textures.get(&mesh.texture_id).unwrap_or(&engine.default_texture);
-                        payload.retain(texture.storage.clone());
+                        payload.keep_alive(texture.storage.clone());
                         let desc_writes = vk::WriteDescriptorSet::default()
                             .dst_binding(0)
                             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)

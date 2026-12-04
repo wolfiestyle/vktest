@@ -450,7 +450,7 @@ impl<V: VertexInput> MeshRenderer<V> {
     {
         // SAFETY: The caller guarantees the draw ranges and material descriptors.
         let mut payload = unsafe { self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut) }?;
-        payload.retain(material_owner);
+        payload.keep_alive(material_owner);
         Ok(payload)
     }
 
@@ -505,8 +505,13 @@ impl<V: VertexInput> MeshRenderer<V> {
         Ok(())
     }
 
+    pub(crate) fn object_uniforms(&self, engine: &VulkanEngine) -> &Arc<VkBuffer> {
+        self.obj_uniforms.shared_buffer(engine.get_current_frame())
+    }
+
     /// # Safety
     /// Draw ranges and material descriptors must satisfy [Self::render]'s safety contract.
+    /// This renderer's object uniforms and pipelines must be prepared for the current frame.
     /// The payload must be recording on this engine with exclusive access to its command pool,
     /// and it must retain the material resources before submission.
     pub(crate) unsafe fn record_draws<'a>(
@@ -528,11 +533,11 @@ impl<V: VertexInput> MeshRenderer<V> {
             return Err(VkError::InvalidArgument("mesh draw resources belong to another device"));
         }
         let cmd_buffer = payload.cmd_buffer;
-        payload.retain(self.geometry.clone());
-        payload.retain(self.obj_uniforms.retain(engine.get_current_frame()));
-        payload.retain(engine.light_buffer.retain(engine.get_current_frame()));
+        payload.keep_alive(self.geometry.clone());
+        payload.keep_alive(self.object_uniforms(engine).clone());
+        payload.keep_alive(engine.light_buffer.shared_buffer(engine.get_current_frame()).clone());
         for texture in [irrmap, prefmap, brdf_lut] {
-            payload.retain(texture.storage.clone());
+            payload.keep_alive(texture.storage.clone());
         }
         // All mesh pipelines use identical descriptor layouts and push constant ranges.
         let layout = *self.pipelines[&first.pipeline_key()].layout;
@@ -599,7 +604,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 let key = submesh.pipeline_key();
                 if current_pipeline != Some(key) {
                     let pipeline = &self.pipelines[&key];
-                    payload.retain(pipeline.clone());
+                    payload.keep_alive(pipeline.clone());
                     self.device
                         .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, ***pipeline);
                     current_pipeline = Some(key);
@@ -1029,8 +1034,8 @@ impl SkyboxRenderer {
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
         cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE)?;
         let mut payload = self.cmd_buffers.begin_draw(engine)?;
-        payload.retain(cubemap.storage.clone());
-        payload.retain(self.pipeline.clone());
+        payload.keep_alive(cubemap.storage.clone());
+        payload.keep_alive(self.pipeline.clone());
         let cmd_buffer = payload.cmd_buffer;
 
         let far_depth = if engine.reverse_depth { 0.0 } else { 1.0 };

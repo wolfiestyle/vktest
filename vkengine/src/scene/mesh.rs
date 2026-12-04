@@ -3,8 +3,8 @@ use super::frustum::Frustum;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::MeshGeometry;
 use crate::{
-    Camera, CmdBufferRing, DrawPayload, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, Texture, VulkanDevice,
-    VulkanEngine, VulkanResult,
+    Camera, CmdBufferRing, DrawPayload, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, Texture, VkBuffer, VkError,
+    VulkanDevice, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -30,9 +30,15 @@ pub struct SceneMesh {
     mesh: Arc<UploadedMesh>,
     visible_opaque: Vec<usize>,
     visible_blended: Vec<usize>,
+    prepared_blend: Option<PreparedBlend>,
     pub name: String,
     /// Visibility flag for callers to check when scheduling draws.
     pub enabled: bool,
+}
+
+struct PreparedBlend {
+    frame: (u64, u64),
+    uniforms: Arc<VkBuffer>,
 }
 
 pub(crate) struct UploadedMesh {
@@ -94,6 +100,7 @@ impl SceneMesh {
             renderer,
             visible_opaque: Vec::with_capacity(mesh.opaque.len()),
             visible_blended: Vec::with_capacity(mesh.blended.len()),
+            prepared_blend: None,
             mesh,
             name,
             enabled,
@@ -116,8 +123,14 @@ impl SceneMesh {
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
         match self.render_visible(engine, irrmap, prefmap, brdf_lut)? {
             Some(draw) => Ok(draw),
-            // SAFETY: There are no draw ranges or material descriptors in this payload.
-            None => unsafe { self.renderer.render_draws(engine, std::iter::empty(), irrmap, prefmap, brdf_lut) },
+            None => {
+                // SAFETY: There are no draw ranges or material descriptors in this payload.
+                let result = unsafe { self.renderer.render_draws(engine, std::iter::empty(), irrmap, prefmap, brdf_lut) };
+                if result.is_err() {
+                    self.prepared_blend = None;
+                }
+                result
+            }
         }
     }
 
@@ -135,6 +148,7 @@ impl SceneMesh {
     pub(crate) fn render_visible(
         &mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
+        self.prepared_blend = None;
         self.validate_draw_source(engine)?;
         let frustum = Frustum::new(engine.view_proj * self.renderer.model);
         for (primitives, visible) in [
@@ -151,19 +165,27 @@ impl SceneMesh {
             }));
         }
 
-        if self.visible_opaque.is_empty() {
+        let payload = if self.visible_opaque.is_empty() {
             if !self.visible_blended.is_empty() {
                 // The blended pass shares this instance's pipeline and object uniforms.
                 self.renderer.prepare_draws(engine)?;
             }
-            return Ok(None);
+            None
+        } else {
+            let draws = self.visible_opaque.iter().map(|&index| &self.mesh.opaque[index].draw);
+            // SAFETY: These immutable draws were validated at upload for this geometry and materials.
+            // The source check above ties them to the current renderer and device.
+            let mut payload = unsafe { self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut) }?;
+            payload.keep_alive(self.mesh.clone());
+            Some(payload)
+        };
+        if !self.visible_blended.is_empty() {
+            self.prepared_blend = Some(PreparedBlend {
+                frame: engine.frame_id(),
+                uniforms: Arc::clone(self.renderer.object_uniforms(engine)),
+            });
         }
-        let draws = self.visible_opaque.iter().map(|&index| &self.mesh.opaque[index].draw);
-        // SAFETY: These immutable draws were validated at upload for this geometry and materials.
-        // The source check above ties them to the current renderer and device.
-        let mut payload = unsafe { self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut) }?;
-        payload.retain(self.mesh.clone());
-        Ok(Some(payload))
+        Ok(payload)
     }
 }
 
@@ -182,14 +204,23 @@ impl BlendRenderer {
     }
 
     /// Record the blended pass for visible meshes whose `SceneMesh::render` succeeded this frame.
+    /// Returns an error if a mesh with visible blended draws has stale preparation.
     pub fn render<'a>(
         &mut self, engine: &VulkanEngine, meshes: impl IntoIterator<Item = &'a SceneMesh>, irrmap: &Texture, prefmap: &Texture,
         brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
+        let frame = engine.frame_id();
         for mesh in meshes.into_iter().filter(|mesh| !mesh.visible_blended.is_empty()) {
             mesh.validate_draw_source(engine)?;
+            if !mesh
+                .prepared_blend
+                .as_ref()
+                .is_some_and(|prepared| prepared.frame == frame && Arc::ptr_eq(&prepared.uniforms, mesh.renderer.object_uniforms(engine)))
+            {
+                return Err(VkError::InvalidArgument("blended mesh was not prepared for the current frame"));
+            }
             let model_view = view * mesh.renderer.model;
             draws.extend(mesh.visible_blended.iter().map(|&index| {
                 let primitive = &mesh.mesh.blended[index];
@@ -214,9 +245,10 @@ impl BlendRenderer {
                 .device
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
             for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
-                payload.retain(run[0].1.mesh.clone());
+                payload.keep_alive(run[0].1.mesh.clone());
                 // SAFETY: These draws were validated at upload and each mesh passed the source
-                // check. The payload retains the materials and is recording on this engine.
+                // and frame preparation checks. The payload retains the materials and is
+                // recording on this engine.
                 unsafe {
                     run[0]
                         .1
