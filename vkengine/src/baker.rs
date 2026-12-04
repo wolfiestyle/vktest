@@ -251,33 +251,27 @@ impl Baker {
             vk::Sampler::null(),
             Some("Prefiltered map"),
         )?;
+        let mip_views = (0..PREFILTERED_MIP_LEVELS)
+            .map(|level| {
+                let info = prefmap.image().view_info(
+                    vk::ImageViewType::CUBE,
+                    vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: level,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 6,
+                    },
+                );
+                // SAFETY: The cube belongs to this device and the range fits its six layers and mip chain.
+                unsafe { info.create_owned(&self.device) }
+            })
+            .collect::<VulkanResult<Vec<_>>>()?;
         let commands = self.device.begin_one_time_commands()?;
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
-        let mip_infos = (0..PREFILTERED_MIP_LEVELS)
-            .map(|level| {
-                // SAFETY: The newly allocated cube has six layers and the loop stays within its mip chain.
-                let image_view = unsafe {
-                    prefmap.image().create_view_subresource(
-                        &self.device,
-                        vk::ImageViewType::CUBE,
-                        vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: level,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 6,
-                        },
-                    )
-                }?;
-                Ok(vk::DescriptorImageInfo {
-                    image_view,
-                    ..prefmap.info
-                })
-            })
-            .collect::<Result<Vec<_>, VkError>>()?;
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.prefilter_pipeline);
@@ -292,7 +286,11 @@ impl Baker {
                     .image_info(slice::from_ref(&cubemap.info))],
             );
             let mut wg_size = PREFILTERED_WG;
-            for level in 0..PREFILTERED_MIP_LEVELS {
+            for (level, view) in (0..PREFILTERED_MIP_LEVELS).zip(&mip_views) {
+                let mip_info = vk::DescriptorImageInfo {
+                    image_view: **view,
+                    ..prefmap.info
+                };
                 self.device.cmd_push_constants(
                     cmd_buffer,
                     *self.prefilter_pipeline.layout,
@@ -308,7 +306,7 @@ impl Baker {
                     &[vk::WriteDescriptorSet::default()
                         .dst_binding(1)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(slice::from_ref(&mip_infos[level as usize]))],
+                        .image_info(slice::from_ref(&mip_info))],
                 );
                 self.device.cmd_dispatch(cmd_buffer, wg_size, wg_size, 6);
                 wg_size = 1.max(wg_size / 2);
@@ -318,9 +316,6 @@ impl Baker {
         unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
         commands.submit_and_wait()?;
-        for info in mip_infos {
-            unsafe { self.device.destroy_image_view(info.image_view, None) };
-        }
         Ok(prefmap)
     }
 
