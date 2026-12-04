@@ -174,13 +174,22 @@ impl Texture {
         if self.uploaded_mip_chain {
             return VkError::InvalidArgument("Cannot replace base-level pixels on a texture with supplied mip data").into();
         }
-        self.device()
-            .update_image_from_data(&self.storage.image, pos, size, 0, ImageData::Single(data))
+        // SAFETY: This texture tracks the layout of its full image. Engine work on it uses
+        // the graphics queue, and the update synchronizes prior uses there before returning
+        // the image to shader-read layout.
+        unsafe {
+            self.device()
+                .update_image_from_data(&self.storage.image, self.info.image_layout, pos, size, 0, ImageData::Single(data))
+        }?;
+        self.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        Ok(())
     }
 
     /// # Safety
     /// The command buffer and its pool must be exclusively accessed and the buffer must be recording
     /// on this texture's device. The tracked layout and requested transition must be valid.
+    /// This records the new tracked layout immediately. The caller must submit the transition
+    /// in order on the graphics queue before any later use of this texture.
     pub unsafe fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, new_layout: vk::ImageLayout) {
         // SAFETY: The caller controls the recording and this texture owns the image and range.
         unsafe {

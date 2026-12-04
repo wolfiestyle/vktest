@@ -20,8 +20,9 @@ const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
 
 pub struct VulkanDevice {
     pub(crate) instance: Arc<VulkanInstance>,
-    pub dev_info: DeviceInfo,
+    dev_info: DeviceInfo,
     pub device: ash::Device,
+    format_properties: Mutex<HashMap<vk::Format, vk::FormatProperties>>,
     // The two roles can identify the same Vulkan queue.
     queues: Mutex<(vk::Queue, vk::Queue)>,
     // Immutable samplers must survive their layouts, including layouts held after engine drop.
@@ -74,6 +75,7 @@ impl VulkanDevice {
             #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
             debug_utils: instance.debug_utils_enabled.then(|| DebugUtils::new(&instance, &device)),
             instance,
+            format_properties: Default::default(),
             dev_info,
             device,
             queues: Mutex::new((graphics_queue, present_queue)),
@@ -93,6 +95,11 @@ impl VulkanDevice {
         Ok(this)
     }
 
+    /// Returns the selected device's properties and queue families.
+    pub fn dev_info(&self) -> &DeviceInfo {
+        &self.dev_info
+    }
+
     /// Runs a host operation with exclusive access to the graphics and presentation queues, in that order.
     /// Use the handles only during the callback. The callback must not reenter queue access or
     /// call engine operations that acquire the transfer pool (the transfer pool is locked first).
@@ -109,7 +116,7 @@ impl VulkanDevice {
     pub(crate) fn get_sampler(&self, mut params: SamplerOptions) -> VulkanResult<vk::Sampler> {
         use std::collections::hash_map::Entry;
         if let Some(aniso) = &mut params.anisotropy {
-            *aniso = (*aniso).clamp(1, self.dev_info.max_aniso as u8);
+            *aniso = (*aniso).clamp(1, self.dev_info().max_aniso as u8);
         }
         match self.samplers.lock().unwrap().entry(params) {
             Entry::Occupied(entry) => Ok(*entry.get()),
@@ -208,6 +215,7 @@ impl VulkanDevice {
             memory: ManuallyDrop::new(allocation),
             size,
             props: params,
+            usage: (),
         };
 
         unsafe {
@@ -348,6 +356,7 @@ impl VulkanDevice {
             memory: ManuallyDrop::new(allocation),
             size: requirements.size,
             props: params,
+            usage: img_usage,
         };
 
         unsafe {
@@ -390,15 +399,18 @@ impl VulkanDevice {
         &self, cmd_buffer: vk::CommandBuffer, image: vk::Image, subresource: vk::ImageSubresourceRange, old_layout: vk::ImageLayout,
         new_layout: vk::ImageLayout,
     ) {
-        self.transition_image_layout_with_src_stage(cmd_buffer, image, subresource, old_layout, new_layout, None);
+        let src_scope = Self::layout_to_access_and_stage(old_layout, false);
+        // SAFETY: The caller guarantees the transition and its synchronization are valid.
+        unsafe { self.transition_image_layout_with_src_scope(cmd_buffer, image, subresource, old_layout, new_layout, src_scope) };
     }
 
-    /// The source stage override must support the access mask implied by the old layout.
-    pub(crate) fn transition_image_layout_with_src_stage(
+    /// # Safety
+    /// The requirements of `transition_image_layout` apply. The source stages must support
+    /// the supplied access mask, and the source scope must cover the prior uses being synchronized.
+    pub(crate) unsafe fn transition_image_layout_with_src_scope(
         &self, cmd_buffer: vk::CommandBuffer, image: vk::Image, subresource: vk::ImageSubresourceRange, old_layout: vk::ImageLayout,
-        new_layout: vk::ImageLayout, src_stage_override: Option<vk::PipelineStageFlags>,
+        new_layout: vk::ImageLayout, (src_access, src_stage): (vk::AccessFlags, vk::PipelineStageFlags),
     ) {
-        let (src_access, src_stage) = Self::layout_to_access_and_stage(old_layout, false);
         let (dst_access, dst_stage) = Self::layout_to_access_and_stage(new_layout, true);
 
         let barrier = vk::ImageMemoryBarrier::default()
@@ -413,7 +425,7 @@ impl VulkanDevice {
         unsafe {
             self.device.cmd_pipeline_barrier(
                 cmd_buffer,
-                src_stage_override.unwrap_or(src_stage),
+                src_stage,
                 dst_stage,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -547,7 +559,7 @@ impl VulkanDevice {
                 self.device.cmd_pipeline_barrier(
                     cmd_buffer,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -566,7 +578,7 @@ impl VulkanDevice {
             self.device.cmd_pipeline_barrier(
                 cmd_buffer,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -646,7 +658,7 @@ impl VulkanDevice {
     pub(crate) fn supports_sampled_mips(&self, size: UVec2, format: vk::Format, levels: u32) -> bool {
         let supported = unsafe {
             self.instance.get_physical_device_image_format_properties(
-                self.dev_info.phys_dev,
+                self.dev_info().phys_dev,
                 format,
                 vk::ImageType::TYPE_2D,
                 vk::ImageTiling::OPTIMAL,
@@ -667,20 +679,10 @@ impl VulkanDevice {
         if params.samples != vk::SampleCountFlags::TYPE_1 {
             return VkError::InvalidArgument("Creating multisampled texture is not supported").into();
         }
-        // check if this image format supports linear filtering (for mipmap generation)
-        if params.mip_levels > 1 {
-            let linear_filter_supp = unsafe {
-                self.instance
-                    .get_physical_device_format_properties(self.dev_info.phys_dev, params.format)
-                    .optimal_tiling_features
-                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
-            };
-            if !linear_filter_supp {
-                //FIXME: fallback to another method
-                return VkError::EngineError("Image linear filter not supported").into();
-            }
-        }
         let fmt_info = FormatInfo::try_from(params.format)?;
+        if params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
+            return VkError::EngineError("Image format does not support linear mipmap blits").into();
+        }
         let layer_size = params.width as usize * params.height as usize * fmt_info.size;
         let size = layer_size as vk::DeviceSize * params.layers as vk::DeviceSize;
         if !data.check_size(layer_size) {
@@ -741,56 +743,56 @@ impl VulkanDevice {
         Ok(tex_image)
     }
 
-    pub fn update_image_from_data(&self, image: &VkImage, pos: UVec2, dims: UVec2, base_layer: u32, data: ImageData) -> VulkanResult<()> {
-        let layers = data.layer_count();
-        if base_layer + layers > image.props().layers {
-            return VkError::InvalidArgument("Data layer count out of bounds").into();
+    /// Updates the base level, regenerates mipmaps, and leaves the image shader-readable.
+    ///
+    /// # Safety
+    /// `current_layout` must describe every subresource when the update executes on this
+    /// device's graphics queue. Use `UNDEFINED` only when the entire image may be discarded.
+    /// The image must be owned by that queue family. Synchronize access from other queues
+    /// and the host, and ensure later uses expect `SHADER_READ_ONLY_OPTIMAL`.
+    pub unsafe fn update_image_from_data(
+        &self, image: &VkImage, current_layout: vk::ImageLayout, pos: UVec2, dims: UVec2, base_layer: u32, data: ImageData,
+    ) -> VulkanResult<()> {
+        if !std::ptr::eq(self, image.device().as_ref()) {
+            return Err(VkError::InvalidArgument("Image belongs to another device"));
         }
-        if !image.props().contains_update_rect(pos, dims) {
-            return VkError::InvalidArgument("Image update rect out of bounds").into();
+        let params = *image.props();
+        let mut required_usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+        if params.mip_levels > 1 {
+            required_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
         }
-        let fmt_info = FormatInfo::try_from(image.props().format)?;
-        let layer_size = dims.x as usize * dims.y as usize * fmt_info.size;
-        let size = layer_size as vk::DeviceSize * layers as vk::DeviceSize;
-        if !data.check_size(layer_size) {
-            return VkError::InvalidArgument("Image data size doesn't match the expected size").into();
+        if !image.usage().contains(required_usage) {
+            return Err(VkError::InvalidArgument("Image is missing usage flags required for the update"));
+        }
+        let (size, region) = image_update_region(params, pos, dims, base_layer, data)?;
+        if params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
+            return Err(VkError::InvalidArgument("Image format does not support mipmap regeneration"));
         }
 
-        let mut src_buffer = image.device().allocate_cpu_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let mut src_buffer = image
+            .device()
+            .allocate_cpu_buffer(size as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC)?;
         data.write_to_buffer(&mut src_buffer.map()?);
 
         let (pool, cmd_buffer) = self.begin_one_time_commands()?;
         let label = self.command_label(cmd_buffer, c"Update texture", TRANSFER_LABEL_COLOR);
-        // transition everything because we're gonna recreate mipmaps after
-        // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
+        // Synchronize prior graphics or compute uses on this queue, including sampled reads.
+        let src_access = if current_layout == vk::ImageLayout::UNDEFINED {
+            vk::AccessFlags::empty()
+        } else {
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
+        };
+        // SAFETY: The caller supplies layout and ownership. The pool lock covers recording,
+        // and validation established the usage, format, copy bounds, and staging size.
         unsafe {
-            self.transition_image_layout(
+            self.transition_image_layout_with_src_scope(
                 cmd_buffer,
                 image.handle(),
-                image.props().subresource_range(),
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                params.subresource_range(),
+                current_layout,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            )
-        };
-        unsafe {
-            // update base mip
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: image.props().aspect_flags(),
-                    mip_level: 0,
-                    base_array_layer: base_layer,
-                    layer_count: layers,
-                })
-                .image_offset(vk::Offset3D {
-                    x: pos.x as _,
-                    y: pos.y as _,
-                    z: 0,
-                })
-                .image_extent(vk::Extent3D {
-                    width: dims.x,
-                    height: dims.y,
-                    depth: 1,
-                });
+                (src_access, vk::PipelineStageFlags::ALL_COMMANDS),
+            );
             self.device.cmd_copy_buffer_to_image(
                 cmd_buffer,
                 *src_buffer,
@@ -798,13 +800,26 @@ impl VulkanDevice {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 slice::from_ref(&region),
             );
-            // re-generate mips and put image back in shader read layout
-            self.generate_mipmaps(cmd_buffer, image.handle(), *image.props());
+            self.generate_mipmaps(cmd_buffer, image.handle(), params);
         }
         drop(label);
-        self.end_one_time_commands(pool, cmd_buffer)?;
+        self.end_one_time_commands(pool, cmd_buffer)
+    }
 
-        Ok(())
+    fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
+        *self.format_properties.lock().unwrap().entry(format).or_insert_with(|| {
+            // SAFETY: This physical device was selected from the instance retained here.
+            unsafe {
+                self.instance
+                    .get_physical_device_format_properties(self.dev_info().phys_dev, format)
+            }
+        })
+    }
+
+    fn supports_mipmap_blits(&self, format: vk::Format) -> bool {
+        let required =
+            vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        self.format_properties(format).optimal_tiling_features.contains(required)
     }
 
     pub fn find_supported_format(
@@ -814,7 +829,7 @@ impl VulkanDevice {
             .iter()
             .cloned()
             .find(|&fmt| {
-                let props = unsafe { self.instance.get_physical_device_format_properties(self.dev_info.phys_dev, fmt) };
+                let props = self.format_properties(fmt);
                 match tiling {
                     vk::ImageTiling::LINEAR => props.linear_tiling_features.contains(features),
                     vk::ImageTiling::OPTIMAL => props.optimal_tiling_features.contains(features),
@@ -897,7 +912,7 @@ impl std::fmt::Debug for VulkanDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VulkanDevice")
             .field("instance", &self.instance)
-            .field("dev_info", &self.dev_info)
+            .field("dev_info", self.dev_info())
             .field("transfer_pool", &self.onetime_pool)
             .field("transfer_fence", &self.onetime_fence)
             .finish_non_exhaustive()
@@ -919,7 +934,7 @@ pub type VkBuffer = MemoryObject<vk::Buffer, BufferParams>;
 ///     image.props().layers = 1;
 /// }
 /// ```
-pub type VkImage = MemoryObject<vk::Image, ImageParams>;
+pub type VkImage = MemoryObject<vk::Image, ImageParams, vk::ImageUsageFlags>;
 
 /// Trait for Vulkan handles that can be destroyed
 pub trait VulkanHandle: Copy {
@@ -956,15 +971,16 @@ impl_vulkan_handle! {
     vk::ShaderModule => destroy_shader_module,
 }
 
-pub struct MemoryObject<T: VulkanHandle, P> {
+pub struct MemoryObject<T: VulkanHandle, P, U = ()> {
     device: Arc<VulkanDevice>,
     handle: T,
     memory: ManuallyDrop<Allocation>,
     size: u64,
     props: P,
+    usage: U,
 }
 
-impl<T: VulkanHandle, P> MemoryObject<T, P> {
+impl<T: VulkanHandle, P, U> MemoryObject<T, P, U> {
     /// Names this allocation on its owning device when Vulkan debug utilities are enabled.
     pub fn set_debug_name(&mut self, name: &str)
     where
@@ -1003,14 +1019,14 @@ impl<T: VulkanHandle, P> MemoryObject<T, P> {
     }
 }
 
-impl<T: VulkanHandle, P> std::ops::Deref for MemoryObject<T, P> {
+impl<T: VulkanHandle, P, U> std::ops::Deref for MemoryObject<T, P, U> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
         &self.handle
     }
 }
 
-impl<T: VulkanHandle, P> Drop for MemoryObject<T, P> {
+impl<T: VulkanHandle, P, U> Drop for MemoryObject<T, P, U> {
     fn drop(&mut self) {
         unsafe {
             self.handle.destroy(&self.device);
@@ -1024,7 +1040,7 @@ impl<T: VulkanHandle, P> Drop for MemoryObject<T, P> {
     }
 }
 
-impl<T: VulkanHandle + std::fmt::Debug, P: std::fmt::Debug> std::fmt::Debug for MemoryObject<T, P> {
+impl<T: VulkanHandle + std::fmt::Debug, P: std::fmt::Debug, U> std::fmt::Debug for MemoryObject<T, P, U> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryObject")
             .field("handle", &self.handle)
@@ -1094,7 +1110,12 @@ impl MemoryObject<vk::Buffer, BufferParams> {
     }
 }
 
-impl MemoryObject<vk::Image, ImageParams> {
+impl VkImage {
+    /// Returns the usage flags the image was created with.
+    pub fn usage(&self) -> vk::ImageUsageFlags {
+        self.usage
+    }
+
     #[inline]
     /// # Safety
     /// The image handle and metadata must describe a live image owned by `device`. The view type,
@@ -1307,9 +1328,7 @@ impl ImageParams {
     }
 
     fn contains_update_rect(&self, pos: UVec2, dims: UVec2) -> bool {
-        let size = self.size();
-        // The update rectangle is half-open, so it may end at the image edge.
-        pos.cmplt(size).all() && (pos + dims).cmple(size).all()
+        dims.min_element() != 0 && pos.checked_add(dims).is_some_and(|end| end.cmple(self.size()).all())
     }
 
     #[inline]
@@ -1343,6 +1362,68 @@ fn buffer_copy_region(src_size: u64, dst_size: u64, dst_offset: u64) -> VulkanRe
         return Err(VkError::InvalidArgument("buffer copy is empty or exceeds the destination"));
     }
     Ok(vk::BufferCopy::default().dst_offset(dst_offset).size(src_size))
+}
+
+fn image_update_region(
+    params: ImageParams, pos: UVec2, dims: UVec2, base_layer: u32, data: ImageData,
+) -> VulkanResult<(usize, vk::BufferImageCopy)> {
+    let layers = match data {
+        ImageData::Array(slices) => u32::try_from(slices.len()).map_err(|_| VkError::InvalidArgument("Data layer count out of bounds"))?,
+        _ => data.layer_count(),
+    };
+    if layers == 0 || base_layer.checked_add(layers).is_none_or(|end| end > params.layers) {
+        return Err(VkError::InvalidArgument("Data layer count out of bounds"));
+    }
+    if !params.contains_update_rect(pos, dims) || pos.max_element() > i32::MAX as u32 {
+        return Err(VkError::InvalidArgument("Image update rect out of bounds"));
+    }
+    if params.samples != vk::SampleCountFlags::TYPE_1
+        || params.aspect_flags() != vk::ImageAspectFlags::COLOR
+        || is_ycbcr_format(params.format)
+    {
+        return Err(VkError::InvalidArgument(
+            "Image update requires a single-sampled, single-plane color image",
+        ));
+    }
+    let info = FormatInfo::try_from(params.format)?;
+    let block = UVec2::new(info.block_extent.width, info.block_extent.height);
+    let end = pos + dims;
+    if !pos.x.is_multiple_of(block.x)
+        || !pos.y.is_multiple_of(block.y)
+        || (!dims.x.is_multiple_of(block.x) && end.x != params.width)
+        || (!dims.y.is_multiple_of(block.y) && end.y != params.height)
+    {
+        return Err(VkError::InvalidArgument("Image update rect is not aligned to texel blocks"));
+    }
+
+    const OVERFLOW: VkError = VkError::InvalidArgument("Image update byte size overflows");
+    let layer_size = (dims.x.div_ceil(block.x) as usize)
+        .checked_mul(dims.y.div_ceil(block.y) as usize)
+        .and_then(|n| n.checked_mul(info.size))
+        .ok_or(OVERFLOW)?;
+    let size = layer_size.checked_mul(layers as usize).ok_or(OVERFLOW)?;
+    if !data.check_size(layer_size) {
+        return Err(VkError::InvalidArgument("Image data size doesn't match the expected size"));
+    }
+
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: base_layer,
+            layer_count: layers,
+        })
+        .image_offset(vk::Offset3D {
+            x: pos.x as i32,
+            y: pos.y as i32,
+            z: 0,
+        })
+        .image_extent(vk::Extent3D {
+            width: dims.x,
+            height: dims.y,
+            depth: 1,
+        });
+    Ok((size, region))
 }
 
 fn mip_upload_layout(
@@ -1436,6 +1517,48 @@ mod tests {
         assert!(mip_upload_layout(size, rgba, [15, 4].into_iter()).is_err());
         assert!(mip_upload_layout(size, vk::Format::G8_B8R8_2PLANE_420_UNORM, [12].into_iter()).is_err());
         assert!(mip_upload_layout(size, vk::Format::D24_UNORM_S8_UINT, [16].into_iter()).is_err());
+    }
+
+    #[test]
+    fn image_update_checks_layer_ranges_and_rectangle_overflow() {
+        let params = ImageParams {
+            layers: 3,
+            format: vk::Format::R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        let layer = &[0; 4];
+        let data = ImageData::Array(&[layer, layer]);
+        let (size, region) = image_update_region(params, UVec2::ZERO, UVec2::ONE, 1, data).unwrap();
+        assert_eq!(size, 8);
+        assert_eq!(region.image_subresource.base_array_layer, 1);
+        assert_eq!(region.image_subresource.layer_count, 2);
+        assert!(image_update_region(params, UVec2::ZERO, UVec2::ONE, 2, data).is_err());
+        assert!(image_update_region(params, UVec2::ZERO, UVec2::ONE, u32::MAX, data).is_err());
+        assert!(image_update_region(params, UVec2::ONE, UVec2::splat(u32::MAX), 0, data).is_err());
+        assert!(image_update_region(params, UVec2::ZERO, UVec2::ONE, 0, ImageData::Array(&[])).is_err());
+    }
+
+    #[test]
+    fn image_update_sizes_compressed_blocks_and_allows_partial_blocks_at_edges() {
+        let params = ImageParams {
+            width: 7,
+            height: 5,
+            format: vk::Format::BC1_RGB_UNORM_BLOCK,
+            ..Default::default()
+        };
+        let data = ImageData::Single(&[0; 8]);
+        let (size, region) = image_update_region(params, UVec2::new(4, 4), UVec2::new(3, 1), 0, data).unwrap();
+        assert_eq!(size, 8);
+        assert_eq!(
+            region.image_extent,
+            vk::Extent3D {
+                width: 3,
+                height: 1,
+                depth: 1
+            }
+        );
+        assert!(image_update_region(params, UVec2::new(3, 4), UVec2::new(4, 1), 0, data).is_err());
+        assert!(image_update_region(params, UVec2::ZERO, UVec2::new(3, 1), 0, data).is_err());
     }
 
     #[test]

@@ -76,7 +76,7 @@ impl VulkanEngine {
         let surface = Surface::new(window, app_name)?;
         let device = Arc::new(VulkanDevice::new(&surface, device_selection)?);
         let depth_format = device.find_depth_format(false)?;
-        let msaa_samples = Self::checked_msaa_samples(msaa_samples, device.dev_info.msaa_support)?;
+        let msaa_samples = Self::checked_msaa_samples(msaa_samples, device.dev_info().msaa_support)?;
         let swapchain = Swapchain::new(
             &device,
             surface,
@@ -270,7 +270,7 @@ impl VulkanEngine {
     }
 
     pub(crate) fn validate_msaa_samples(&self, samples: u32) -> VulkanResult<vk::SampleCountFlags> {
-        Self::checked_msaa_samples(samples, self.device.dev_info.msaa_support)
+        Self::checked_msaa_samples(samples, self.device.dev_info().msaa_support)
     }
 
     fn checked_msaa_samples(samples: u32, supported: vk::SampleCountFlags) -> VulkanResult<vk::SampleCountFlags> {
@@ -329,7 +329,7 @@ impl VulkanEngine {
     }
 
     pub fn get_gpu_time(&self) -> Duration {
-        Duration::from_nanos((self.gpu_time as f64 * self.device.dev_info.timestamp_period as f64) as u64)
+        Duration::from_nanos((self.gpu_time as f64 * self.device.dev_info().timestamp_period as f64) as u64)
     }
 
     pub fn get_sampler(&self, params: SamplerOptions) -> VulkanResult<vk::Sampler> {
@@ -419,15 +419,18 @@ impl VulkanEngine {
             self.device.cmd_reset_query_pool(cmd_buffer, *frame.time_query, 0, 2);
         }
 
-        // Match the acquire semaphore's wait stage so the transition waits for the image.
-        self.device.transition_image_layout_with_src_stage(
-            cmd_buffer,
-            self.swapchain.images[image_idx],
-            Swapchain::SUBRESOURCE_RANGE,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            Some(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT),
-        );
+        // SAFETY: The primary command buffer is exclusively recording on this device,
+        // and the source stage matches the acquire semaphore's wait stage for this image.
+        unsafe {
+            self.device.transition_image_layout_with_src_scope(
+                cmd_buffer,
+                self.swapchain.images[image_idx],
+                Swapchain::SUBRESOURCE_RANGE,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                (vk::AccessFlags::empty(), vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT),
+            );
+        }
         self.device.image_reuse_barrier(
             cmd_buffer,
             self.swapchain.depth_image.as_ref().expect("missing depth image").handle(),
@@ -753,7 +756,7 @@ impl CmdBufferRing {
     fn new_with_level(device: &Arc<VulkanDevice>, level: vk::CommandBufferLevel) -> VulkanResult<Self> {
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-            .queue_family_index(device.dev_info.graphics_idx);
+            .queue_family_index(device.dev_info().graphics_idx);
         // SAFETY: The pool uses the graphics family selected at device creation.
         let mut pool = unsafe { info.create_owned(device) }?;
         pool.set_debug_name("CmdBufferRing pool");

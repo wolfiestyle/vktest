@@ -87,13 +87,13 @@ impl SwapchainState {
         if old_handle != vk::SwapchainKHR::null() {
             device.device_wait_idle()?;
         }
-        let surface_info = device.instance.query_surface_info(device.dev_info.phys_dev, surface.handle())?;
+        let surface_info = device.instance.query_surface_info(device.dev_info().phys_dev, surface.handle())?;
         let extent = surface_info.calc_extent(width, height).ok_or(VkError::SurfaceNotDrawable)?;
         let surface_format = surface_info.find_surface_format();
         let present_mode = surface_info.find_present_mode(vsync);
         eprintln!("present mode: {present_mode:?}, framebuffer: {}x{}", extent.width, extent.height);
         let img_count = surface_info.calc_image_count(image_count);
-        let img_sharing_mode = if device.dev_info.unique_families.len() > 1 {
+        let img_sharing_mode = if device.dev_info().unique_families.len() > 1 {
             vk::SharingMode::CONCURRENT
         } else {
             vk::SharingMode::EXCLUSIVE
@@ -108,7 +108,7 @@ impl SwapchainState {
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(img_sharing_mode)
-            .queue_family_indices(&device.dev_info.unique_families)
+            .queue_family_indices(&device.dev_info().unique_families)
             .pre_transform(surface_info.capabilities.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
             .present_mode(present_mode)
@@ -122,7 +122,7 @@ impl SwapchainState {
         }
         if result == Err(vk::Result::ERROR_INITIALIZATION_FAILED) {
             // The window may have been minimized between the capability query and creation.
-            let surface = device.instance.query_surface_info(device.dev_info.phys_dev, surface.handle())?;
+            let surface = device.instance.query_surface_info(device.dev_info().phys_dev, surface.handle())?;
             if surface.calc_extent(width, height).is_none() {
                 return Err(VkError::SurfaceNotDrawable);
             }

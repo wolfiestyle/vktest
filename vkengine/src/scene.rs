@@ -411,7 +411,7 @@ impl SceneRenderer {
     }
 
     pub fn supported_msaa_samples(&self) -> impl Iterator<Item = u32> + use<> {
-        let mask = self.engine.device().dev_info.msaa_support.as_raw();
+        let mask = self.engine.device().dev_info().msaa_support.as_raw();
         (0..=6).map(|i| 1 << i).filter(move |samples| samples & mask != 0)
     }
 

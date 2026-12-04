@@ -131,7 +131,7 @@ impl MeshPipelineCache {
             | vk::PrimitiveTopology::LINE_STRIP
             | vk::PrimitiveTopology::TRIANGLE_LIST
             | vk::PrimitiveTopology::TRIANGLE_STRIP => true,
-            vk::PrimitiveTopology::TRIANGLE_FAN => !engine.device.dev_info.extensions.contains(ash::khr::portability_subset::NAME),
+            vk::PrimitiveTopology::TRIANGLE_FAN => !engine.device.dev_info().extensions.contains(ash::khr::portability_subset::NAME),
             _ => false,
         };
         if !supported {
@@ -283,7 +283,7 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
     where
         I: IndexInput + bytemuck::NoUninit,
     {
-        if size_of_val(extra_uvs) > device.dev_info.max_storage_buffer_range as usize {
+        if size_of_val(extra_uvs) > device.dev_info().max_storage_buffer_range as usize {
             return Err(VkError::InvalidArgument("mesh extra UVs exceed maxStorageBufferRange"));
         }
 

@@ -141,7 +141,7 @@ impl<'a> BasisTexture<'a> {
 
     pub fn target(&self, device: &VulkanDevice) -> Result<(TargetFormat, vk::Format), String> {
         let features = vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
-        let info = &device.dev_info;
+        let info = device.dev_info();
         select_target(self.transcoder.source_format(), self.channels, self.srgb, |target, format| {
             let enabled = match target {
                 TargetFormat::Etc1Rgb | TargetFormat::Etc2Rgba | TargetFormat::EacR11 | TargetFormat::EacRg11 => {

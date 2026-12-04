@@ -1,8 +1,10 @@
 #![cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
 
 use ash::vk;
+use glam::UVec2;
+use gpu_allocator::MemoryLocation;
 use std::sync::{Arc, Barrier};
-use vkengine::{CubeData, SkyboxRenderer, VulkanEngine, VulkanResult};
+use vkengine::{CubeData, ImageData, SkyboxRenderer, Texture, VkError, VulkanEngine, VulkanResult};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::EventLoopBuilderExtWindows as _;
 #[cfg(target_os = "linux")]
@@ -18,6 +20,29 @@ fn concurrent_uploads_and_presentation() -> Result<(), Box<dyn std::error::Error
     let retained_window = Arc::downgrade(&window);
     let mut engine = VulkanEngine::new(window, "Concurrent upload test", Default::default())?;
     let cube = engine.create_cubemap(1, 1, CubeData::from_array([&[255; 4]; 6]))?;
+    let mut params = *cube.image().props();
+    params.layers = 1;
+    params.format = vk::Format::R8G8B8A8_UNORM;
+    let mut texture = Texture::new_empty(engine.device(), params, vk::ImageCreateFlags::empty(), vk::Sampler::null())?;
+    assert_eq!(texture.info().image_layout, vk::ImageLayout::UNDEFINED);
+    let sampled_only = engine.device().allocate_image(
+        params,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageUsageFlags::SAMPLED,
+        MemoryLocation::GpuOnly,
+    )?;
+    // SAFETY: The image is fresh, has no pending use, and is in UNDEFINED layout.
+    let update = unsafe {
+        engine.device().update_image_from_data(
+            &sampled_only,
+            vk::ImageLayout::UNDEFINED,
+            UVec2::ZERO,
+            UVec2::ONE,
+            0,
+            ImageData::Single(&[0; 4]),
+        )
+    };
+    assert!(matches!(update, Err(VkError::InvalidArgument(_))));
     let mut renderer = SkyboxRenderer::new(&engine)?;
     let start = Barrier::new(4);
 
@@ -37,6 +62,8 @@ fn concurrent_uploads_and_presentation() -> Result<(), Box<dyn std::error::Error
         }
         start.wait();
         for frame in 0..16 {
+            texture.update(UVec2::ZERO, UVec2::ONE, &[frame; 4])?;
+            assert_eq!(texture.info().image_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             if frame == 4 {
                 engine.set_vsync(!engine.is_vsync_on())?;
             }

@@ -48,7 +48,7 @@ impl ModelResources {
         let material_desc = unsafe { info.create(device) }?;
 
         let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
-        let stride = transform_size.next_multiple_of(device.dev_info.min_uniform_buffer_offset_alignment);
+        let stride = transform_size.next_multiple_of(device.dev_info().min_uniform_buffer_offset_alignment);
         let buffer_size = stride
             .checked_mul(u64::from(count))
             .ok_or(VkError::InvalidArgument("model material UV buffer is too large"))?;
