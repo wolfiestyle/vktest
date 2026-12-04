@@ -224,10 +224,6 @@ impl VulkanInstance {
             eprintln!("Device '{name}' doesn't support timeline semaphore");
             return Err(VkError::UnsuitableDevice);
         }
-        if features12.host_query_reset == vk::FALSE {
-            eprintln!("Device '{name}' doesn't support host query reset");
-            return Err(VkError::UnsuitableDevice);
-        }
         if features13.dynamic_rendering == vk::FALSE {
             eprintln!("Device '{name}' doesn't support dynamic rendering");
             return Err(VkError::UnsuitableDevice);
@@ -256,11 +252,12 @@ impl VulkanInstance {
                 break;
             }
         }
-        if graphics_idx.is_none() || present_idx.is_none() {
+        let (Some(graphics_idx), Some(present_idx)) = (graphics_idx, present_idx) else {
             eprintln!("Device '{name}' has incomplete queues (graphics: {graphics_idx:?}, present: {present_idx:?})",);
             return Err(VkError::UnsuitableDevice);
-        }
-        let mut unique_families = vec![graphics_idx.unwrap(), present_idx.unwrap()];
+        };
+        let timestamp_valid_bits = queue_families[graphics_idx as usize].timestamp_valid_bits;
+        let mut unique_families = vec![graphics_idx, present_idx];
         unique_families.sort_unstable();
         unique_families.dedup();
 
@@ -295,8 +292,8 @@ impl VulkanInstance {
             dev_type,
             name,
             driver,
-            graphics_idx: graphics_idx.unwrap(),
-            present_idx: present_idx.unwrap(),
+            graphics_idx,
+            present_idx,
             unique_families,
             extensions,
             msaa_support,
@@ -304,6 +301,7 @@ impl VulkanInstance {
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             max_storage_buffer_range: limits.max_storage_buffer_range,
             timestamp_period: limits.timestamp_period,
+            timestamp_valid_bits,
             texture_compression_bc,
             texture_compression_astc_ldr,
             texture_compression_etc2,
@@ -356,9 +354,7 @@ impl VulkanInstance {
             .texture_compression_etc2(dev_info.texture_compression_etc2)
             .shader_storage_image_write_without_format(true);
 
-        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
-            .timeline_semaphore(true)
-            .host_query_reset(true);
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
 
         let extensions: Vec<_> = DEVICE_EXTENSIONS
@@ -434,6 +430,8 @@ pub struct DeviceInfo {
     pub min_uniform_buffer_offset_alignment: vk::DeviceSize,
     pub max_storage_buffer_range: u32,
     pub timestamp_period: f32,
+    /// Valid bits in a graphics queue timestamp, or zero when unsupported.
+    pub timestamp_valid_bits: u32,
     pub texture_compression_bc: bool,
     pub texture_compression_astc_ldr: bool,
     pub texture_compression_etc2: bool,

@@ -93,7 +93,10 @@ impl VulkanEngine {
         );
 
         let main_cmd_buffers = CmdBufferRing::new_with_level(&device, vk::CommandBufferLevel::PRIMARY)?;
-        let frame_state = (0..QUEUE_DEPTH).map(|_| FrameState::new(&device)).collect::<Result<Vec<_>, _>>()?;
+        let gpu_timing = device.dev_info().timestamp_valid_bits != 0;
+        let frame_state = (0..QUEUE_DEPTH)
+            .map(|_| FrameState::new(&device, gpu_timing))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let default_texture = Texture::new(
             &device,
@@ -328,6 +331,8 @@ impl VulkanEngine {
         self.cpu_time
     }
 
+    /// Returns the last measured GPU duration, or zero until a sample is available
+    /// or when the graphics queue does not support timestamps.
     pub fn get_gpu_time(&self) -> Duration {
         Duration::from_nanos((self.gpu_time as f64 * self.device.dev_info().timestamp_period as f64) as u64)
     }
@@ -415,8 +420,10 @@ impl VulkanEngine {
                 .describe_err("Failed to begin recording command buffer")?;
         }
         let frame_label = self.device.command_label(cmd_buffer, c"Frame", [0.20, 0.35, 0.60, 1.0]);
-        unsafe {
-            self.device.cmd_reset_query_pool(cmd_buffer, *frame.time_query, 0, 2);
+        let time_query = frame.time_query.as_deref().copied();
+        if let Some(pool) = time_query {
+            // SAFETY: This frame slot has completed its previous submission.
+            unsafe { self.device.cmd_reset_query_pool(cmd_buffer, pool, 0, 2) };
         }
 
         // SAFETY: The primary command buffer is exclusively recording on this device,
@@ -457,8 +464,10 @@ impl VulkanEngine {
             .depth_attachment(&depth_attach);
 
         unsafe {
-            self.device
-                .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *frame.time_query, 0);
+            if let Some(pool) = time_query {
+                self.device
+                    .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 0);
+            }
             {
                 let _rendering = self.device.command_label(cmd_buffer, c"Scene rendering", [0.25, 0.50, 0.65, 1.0]);
                 self.device.cmd_begin_rendering(cmd_buffer, &render_info);
@@ -467,8 +476,10 @@ impl VulkanEngine {
                 }
                 self.device.cmd_end_rendering(cmd_buffer);
             }
-            self.device
-                .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *frame.time_query, 1);
+            if let Some(pool) = time_query {
+                self.device
+                    .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
+            }
             self.device.transition_image_layout(
                 cmd_buffer,
                 self.swapchain.images[image_idx],
@@ -605,14 +616,18 @@ impl VulkanEngine {
         let frame = &mut self.frame_state[frame_idx];
         frame.execute_on_finish();
 
-        // get timestamp data
-        let mut query_data = [0u64; 2];
-        let query_res = unsafe {
-            self.device
-                .get_query_pool_results(*frame.time_query, 0, &mut query_data, vk::QueryResultFlags::TYPE_64)
-        };
-        if query_res.is_ok() {
-            self.gpu_time = query_data[1].saturating_sub(query_data[0]);
+        if frame.wait_frame != 0
+            && let Some(pool) = frame.time_query.as_deref()
+        {
+            let mut query_data = [0u64; 2];
+            // SAFETY: This slot's previous submission completed and wrote both queries.
+            let query_res = unsafe {
+                self.device
+                    .get_query_pool_results(*pool, 0, &mut query_data, vk::QueryResultFlags::TYPE_64)
+            };
+            if query_res.is_ok() {
+                self.gpu_time = elapsed_timestamp_ticks(query_data, self.device.dev_info().timestamp_valid_bits);
+            }
         }
         self.prev_frame_time = self.last_frame_time;
         self.last_frame_time = Instant::now();
@@ -658,6 +673,19 @@ impl VulkanEngine {
             Err(err) => Err(VkError::VulkanMsg("Failed to present queue", err)),
         }
     }
+}
+
+fn elapsed_timestamp_ticks([start, end]: [u64; 2], valid_bits: u32) -> u64 {
+    let mask = u64::MAX.checked_shr(u64::BITS - valid_bits).unwrap_or(0);
+    end.wrapping_sub(start) & mask
+}
+
+#[cfg(test)]
+#[test]
+fn elapsed_gpu_timestamps_wrap_at_the_queue_counter_width() {
+    assert_eq!(elapsed_timestamp_ticks([5, 9], 36), 4);
+    assert_eq!(elapsed_timestamp_ticks([(1 << 36) - 2, 3], 36), 5);
+    assert_eq!(elapsed_timestamp_ticks([u64::MAX - 1, 3], 64), 5);
 }
 
 fn fit_scene_rect(extent: vk::Extent2D, aspect: Option<f32>) -> vk::Rect2D {
@@ -735,6 +763,18 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
         assert!(engine.submit_draw_commands([])?);
     }
     assert!(storage.upgrade().is_none());
+
+    // Exercise the timestamp-disabled frame path on the same device, even if it supports timing.
+    engine.device.device_wait_idle()?;
+    engine.frame_state = (0..QUEUE_DEPTH)
+        .map(|_| FrameState::new(engine.device(), false))
+        .collect::<VulkanResult<_>>()?;
+    engine.gpu_time = 0;
+    assert!(engine.frame_state.iter().all(|frame| frame.time_query.is_none()));
+    for _ in 0..=QUEUE_DEPTH {
+        assert!(engine.submit_draw_commands([])?);
+    }
+    assert_eq!(engine.get_gpu_time(), Duration::ZERO);
     Ok(())
 }
 
@@ -980,13 +1020,13 @@ struct FrameState {
     device: Arc<VulkanDevice>,
     image_avail_sem: VkOwned<vk::Semaphore>, // present -> image acquired
     in_flight_sem: VkOwned<vk::Semaphore>,   // queue submit -> frame finished
-    time_query: VkOwned<vk::QueryPool>,
+    time_query: Option<VkOwned<vk::QueryPool>>,
     wait_frame: u64,
     payload: Vec<DrawPayload>,
 }
 
 impl FrameState {
-    fn new(device: &Arc<VulkanDevice>) -> VulkanResult<Self> {
+    fn new(device: &Arc<VulkanDevice>, gpu_timing: bool) -> VulkanResult<Self> {
         let info = vk::SemaphoreCreateInfo::default();
         // SAFETY: The default info creates a binary semaphore with no dependencies.
         let mut image_avail_sem = unsafe { info.create_owned(device) }?;
@@ -994,17 +1034,19 @@ impl FrameState {
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_info);
         // SAFETY: Timeline semaphores are enabled and the chained type info is live.
         let mut in_flight_sem = unsafe { info.create_owned(device) }?;
-        let info = vk::QueryPoolCreateInfo::default()
-            .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(2);
-        // SAFETY: The timestamp pool requests two slots and has no external dependencies.
-        let mut time_query = unsafe { info.create_owned(device) }?;
-        unsafe {
-            device.reset_query_pool(*time_query, 0, 2);
-        }
+        let time_query = if gpu_timing {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
+            // SAFETY: This graphics queue supports timestamps, and the pool requests two slots.
+            let mut pool = unsafe { info.create_owned(device) }?;
+            pool.set_debug_name("Timestamp QueryPool");
+            Some(pool)
+        } else {
+            None
+        };
         image_avail_sem.set_debug_name("Image available semaphore");
         in_flight_sem.set_debug_name("In-flight semaphore");
-        time_query.set_debug_name("Timestamp QueryPool");
         Ok(Self {
             device: Arc::clone(device),
             image_avail_sem,

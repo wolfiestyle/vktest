@@ -115,6 +115,7 @@ pub struct FrameStats {
     pub timestamp: Instant,
     pub frame_time: Duration,
     pub cpu_time: Duration,
+    /// Zero until a GPU timing sample is available or when timestamps are unsupported.
     pub gpu_time: Duration,
 }
 
