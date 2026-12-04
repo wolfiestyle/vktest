@@ -1034,13 +1034,8 @@ struct FrameState {
 
 impl FrameState {
     fn new(device: &Arc<VulkanDevice>, gpu_timing: bool) -> VulkanResult<Self> {
-        let info = vk::SemaphoreCreateInfo::default();
-        // SAFETY: The default info creates a binary semaphore with no dependencies.
-        let mut image_avail_sem = unsafe { info.create_owned(device) }?;
-        let mut timeline_info = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-        let info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_info);
-        // SAFETY: Timeline semaphores are enabled and the chained type info is live.
-        let mut in_flight_sem = unsafe { info.create_owned(device) }?;
+        let mut image_avail_sem = device.make_semaphore(vk::SemaphoreType::BINARY)?;
+        let mut in_flight_sem = device.make_semaphore(vk::SemaphoreType::TIMELINE)?;
         let time_query = if gpu_timing {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)

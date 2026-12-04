@@ -1,4 +1,4 @@
-use crate::create::{CreateFromInfo, CreationGuard, guard_device_handle};
+use crate::create::{CreateFromInfo, CreationGuard, VkOwned, guard_device_handle};
 use crate::debug::{CommandLabel, DebugUtils};
 use crate::engine::SamplerOptions;
 use crate::format::{FormatInfo, image_aspect_flags, image_format_extension, is_ycbcr_format};
@@ -168,14 +168,15 @@ impl VulkanDevice {
         }
     }
 
-    pub fn make_semaphore(&self, sem_type: vk::SemaphoreType) -> VulkanResult<vk::Semaphore> {
+    /// Creates an owned binary semaphore or a timeline semaphore with initial value zero.
+    pub fn make_semaphore(self: &Arc<Self>, sem_type: vk::SemaphoreType) -> VulkanResult<VkOwned<vk::Semaphore>> {
         if !matches!(sem_type, vk::SemaphoreType::BINARY | vk::SemaphoreType::TIMELINE) {
             return Err(VkError::InvalidArgument("unsupported semaphore type"));
         }
         let mut sem_type_ci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(sem_type);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type_ci);
-        // SAFETY: The type is supported, the initial value is zero and the chained info is live.
-        unsafe { info.create(&self.device) }
+        // SAFETY: Both semaphore types are enabled, the initial value is zero and the chained info is live.
+        unsafe { info.create_owned(self) }
     }
 
     pub(crate) fn begin_one_time_commands(&self) -> VulkanResult<TransferCommands<'_>> {

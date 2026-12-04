@@ -164,9 +164,7 @@ impl SwapchainState {
             swapchain.image_views.push(view);
 
             // Waiting on this image's next acquire signal makes its present wait semaphore reusable.
-            let info = vk::SemaphoreCreateInfo::default();
-            // SAFETY: The default info creates a binary semaphore with no dependencies.
-            let mut sem = unsafe { info.create_owned(device) }?;
+            let mut sem = device.make_semaphore(vk::SemaphoreType::BINARY)?;
             sem.set_debug_name(&format!("Render finished semaphore {index}"));
             swapchain.render_finished_sems.push(sem);
         }
