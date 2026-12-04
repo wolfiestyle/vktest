@@ -556,7 +556,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 .extra_uv_buffer
                 .as_ref()
                 .map_or(light_buffer_info, VkBuffer::descriptor);
-            self.device.pushdesc_fn.cmd_push_descriptor_set(
+            self.device.pushdesc_fn().cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 layout,
@@ -1050,7 +1050,7 @@ impl SkyboxRenderer {
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **self.pipeline);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
-            self.device.pushdesc_fn.cmd_push_descriptor_set(
+            self.device.pushdesc_fn().cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 *self.pipeline.layout,

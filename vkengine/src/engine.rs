@@ -591,7 +591,7 @@ impl VulkanEngine {
         let (image_idx, acquire_suboptimal) = unsafe {
             let acquire_res =
                 self.device
-                    .swapchain_fn
+                    .swapchain_fn()
                     .acquire_next_image(self.swapchain.handle, u64::MAX, image_avail_sem, vk::Fence::null());
             match acquire_res {
                 Ok(image) => image,
@@ -660,7 +660,7 @@ impl VulkanEngine {
             .image_indices(slice::from_ref(&image_idx));
         let present_result = self
             .device
-            .with_queues(|_, present| unsafe { self.device.swapchain_fn.queue_present(present, &present_info) });
+            .with_queues(|_, present| unsafe { self.device.swapchain_fn().queue_present(present, &present_info) });
         match present_result {
             Ok(suboptimal) => {
                 self.swapchain_needs_recreate = suboptimal || acquire_suboptimal;

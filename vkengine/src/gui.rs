@@ -296,7 +296,7 @@ impl UiRenderer {
                             .image_info(slice::from_ref(&texture.info));
                         unsafe {
                             device.cmd_set_scissor(cmd_buffer, 0, &[scissor]);
-                            device.pushdesc_fn.cmd_push_descriptor_set(
+                            device.pushdesc_fn().cmd_push_descriptor_set(
                                 cmd_buffer,
                                 vk::PipelineBindPoint::GRAPHICS,
                                 *self.pipeline.layout,

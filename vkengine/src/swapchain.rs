@@ -115,7 +115,7 @@ impl SwapchainState {
             .clipped(true)
             .old_swapchain(old_handle);
 
-        let result = unsafe { device.swapchain_fn.create_swapchain(&swapchain_ci, None) };
+        let result = unsafe { device.swapchain_fn().create_swapchain(&swapchain_ci, None) };
         // Vulkan retires the old handle even when creation fails.
         if let Some(old) = old_swapchain {
             old.destroy_handle();
@@ -148,7 +148,7 @@ impl SwapchainState {
 
         swapchain.images = unsafe {
             device
-                .swapchain_fn
+                .swapchain_fn()
                 .get_swapchain_images(swapchain.handle)
                 .describe_err("Failed to get swapchain images")?
         };
@@ -179,7 +179,7 @@ impl SwapchainState {
         self.image_views.clear();
         let handle = std::mem::replace(&mut self.handle, vk::SwapchainKHR::null());
         if handle != vk::SwapchainKHR::null() {
-            unsafe { self.device.swapchain_fn.destroy_swapchain(handle, None) };
+            unsafe { self.device.swapchain_fn().destroy_swapchain(handle, None) };
         }
     }
 

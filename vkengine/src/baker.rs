@@ -206,7 +206,7 @@ impl Baker {
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.irrmap_pipeline);
-            self.device.pushdesc_fn.cmd_push_descriptor_set(
+            self.device.pushdesc_fn().cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
                 *self.irrmap_pipeline.layout,
@@ -277,7 +277,7 @@ impl Baker {
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.prefilter_pipeline);
-            self.device.pushdesc_fn.cmd_push_descriptor_set(
+            self.device.pushdesc_fn().cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
                 *self.prefilter_pipeline.layout,
@@ -296,7 +296,7 @@ impl Baker {
                     0,
                     bytemuck::bytes_of(&level),
                 );
-                self.device.pushdesc_fn.cmd_push_descriptor_set(
+                self.device.pushdesc_fn().cmd_push_descriptor_set(
                     cmd_buffer,
                     vk::PipelineBindPoint::COMPUTE,
                     *self.prefilter_pipeline.layout,
@@ -342,7 +342,7 @@ impl Baker {
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.brdf_pipeline);
-            self.device.pushdesc_fn.cmd_push_descriptor_set(
+            self.device.pushdesc_fn().cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
                 *self.brdf_pipeline.layout,
@@ -394,7 +394,7 @@ impl Baker {
         unsafe {
             self.device
                 .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.eq2cube_pipeline);
-            self.device.pushdesc_fn.cmd_push_descriptor_set(
+            self.device.pushdesc_fn().cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
                 *self.eq2cube_pipeline.layout,

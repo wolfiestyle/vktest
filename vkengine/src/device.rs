@@ -21,7 +21,7 @@ const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
 pub struct VulkanDevice {
     pub(crate) instance: Arc<VulkanInstance>,
     dev_info: DeviceInfo,
-    pub device: ash::Device,
+    device: ash::Device,
     format_properties: Mutex<HashMap<vk::Format, vk::FormatProperties>>,
     // The two roles can identify the same Vulkan queue.
     queues: Mutex<(vk::Queue, vk::Queue)>,
@@ -31,8 +31,8 @@ pub struct VulkanDevice {
     // This guard also serializes all uses of onetime_fence.
     onetime_pool: Mutex<vk::CommandPool>,
     onetime_fence: vk::Fence,
-    pub swapchain_fn: khr::swapchain::Device,
-    pub pushdesc_fn: khr::push_descriptor::Device,
+    swapchain_fn: khr::swapchain::Device,
+    pushdesc_fn: khr::push_descriptor::Device,
     allocator: ManuallyDrop<Mutex<Allocator>>,
     #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
     debug_utils: Option<DebugUtils>,
@@ -98,6 +98,42 @@ impl VulkanDevice {
     /// Returns the selected device's properties and queue families.
     pub fn dev_info(&self) -> &DeviceInfo {
         &self.dev_info
+    }
+
+    /// Borrows the logical device and its Vulkan dispatch table.
+    ///
+    /// ```compile_fail,E0616
+    /// fn access_mutably(device: &mut vkengine::VulkanDevice) {
+    ///     let _ = &mut device.device;
+    /// }
+    /// ```
+    #[inline]
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+
+    /// Borrows this device's swapchain dispatch table.
+    ///
+    /// ```compile_fail,E0616
+    /// fn access_mutably(device: &mut vkengine::VulkanDevice) {
+    ///     let _ = &mut device.swapchain_fn;
+    /// }
+    /// ```
+    #[inline]
+    pub fn swapchain_fn(&self) -> &khr::swapchain::Device {
+        &self.swapchain_fn
+    }
+
+    /// Borrows this device's push-descriptor dispatch table.
+    ///
+    /// ```compile_fail,E0616
+    /// fn access_mutably(device: &mut vkengine::VulkanDevice) {
+    ///     let _ = &mut device.pushdesc_fn;
+    /// }
+    /// ```
+    #[inline]
+    pub fn pushdesc_fn(&self) -> &khr::push_descriptor::Device {
+        &self.pushdesc_fn
     }
 
     /// Runs a host operation with exclusive access to the graphics and presentation queues, in that order.
