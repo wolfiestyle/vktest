@@ -44,6 +44,10 @@ pub struct VkOwned<H: VulkanHandle> {
 }
 
 impl<H: VulkanHandle> VkOwned<H> {
+    pub(crate) fn device(&self) -> &Arc<VulkanDevice> {
+        &self.device
+    }
+
     /// # Safety
     ///
     /// The handle must be live, uniquely owned, and created on this device.

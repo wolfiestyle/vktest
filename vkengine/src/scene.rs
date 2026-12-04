@@ -564,13 +564,6 @@ impl SceneRenderer {
     }
 }
 
-impl Drop for SceneRenderer {
-    fn drop(&mut self) {
-        // Scene textures and command buffers are referenced by submitted frames.
-        unsafe { self.engine.device().device_wait_idle().unwrap() };
-    }
-}
-
 /// An egui layer presented after the scene. Build widgets and forward window
 /// events on the event-loop thread.
 #[cfg(feature = "egui")]

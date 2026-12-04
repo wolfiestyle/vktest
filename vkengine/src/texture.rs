@@ -11,15 +11,27 @@ pub struct TextureOptions {
     pub swizzle: Option<vk::ComponentMapping>,
 }
 
-pub struct Texture {
+pub(crate) struct TextureStorage {
     // The view must drop before the image it references.
     _image_view: VkOwned<vk::ImageView>,
-    pub image: VkImage,
-    pub info: vk::DescriptorImageInfo,
+    image: VkImage,
+}
+
+pub struct Texture {
+    pub(crate) storage: Arc<TextureStorage>,
+    pub(crate) info: vk::DescriptorImageInfo,
     uploaded_mip_chain: bool,
 }
 
 impl Texture {
+    pub fn image(&self) -> &VkImage {
+        &self.storage.image
+    }
+
+    pub fn info(&self) -> vk::DescriptorImageInfo {
+        self.info
+    }
+
     pub fn new(
         device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, data: ImageData, sampler: vk::Sampler, options: TextureOptions,
     ) -> VulkanResult<Self> {
@@ -79,8 +91,10 @@ impl Texture {
                 image_view: *image_view,
                 image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             },
-            _image_view: image_view,
-            image,
+            storage: Arc::new(TextureStorage {
+                _image_view: image_view,
+                image,
+            }),
             uploaded_mip_chain: false,
         })
     }
@@ -116,15 +130,17 @@ impl Texture {
                 image_view: *image_view,
                 image_layout: vk::ImageLayout::UNDEFINED,
             },
-            _image_view: image_view,
-            image,
+            storage: Arc::new(TextureStorage {
+                _image_view: image_view,
+                image,
+            }),
             uploaded_mip_chain: false,
         })
     }
 
     #[inline]
     pub fn device(&self) -> &Arc<VulkanDevice> {
-        self.image.device()
+        self.storage.image.device()
     }
 
     #[cfg(feature = "image")]
@@ -150,14 +166,14 @@ impl Texture {
             return VkError::InvalidArgument("Cannot replace base-level pixels on a texture with supplied mip data").into();
         }
         self.device()
-            .update_image_from_data(&self.image, pos, size, 0, ImageData::Single(data))
+            .update_image_from_data(&self.storage.image, pos, size, 0, ImageData::Single(data))
     }
 
     pub fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, new_layout: vk::ImageLayout) {
         self.device().transition_image_layout(
             cmd_buffer,
-            *self.image,
-            self.image.props().subresource_range(),
+            *self.storage.image,
+            self.storage.image.props().subresource_range(),
             self.info.image_layout,
             new_layout,
         );
@@ -168,7 +184,7 @@ impl Texture {
 impl std::fmt::Debug for Texture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Texture")
-            .field("image", &self.image)
+            .field("image", &self.storage.image)
             .field("info", &self.info)
             .finish()
     }

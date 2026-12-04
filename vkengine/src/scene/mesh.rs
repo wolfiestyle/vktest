@@ -40,7 +40,7 @@ pub(crate) struct UploadedMesh {
     geometry: Arc<MeshGeometry<Vertex>>,
     opaque: Vec<BoundedPrimitive>,
     blended: Vec<BoundedPrimitive>,
-    _resources: Arc<ModelResources>,
+    materials: Arc<ModelResources>,
 }
 
 struct BoundedPrimitive {
@@ -65,7 +65,7 @@ impl UploadedMesh {
             geometry,
             opaque,
             blended,
-            _resources: resources,
+            materials: resources,
         }
     }
 }
@@ -113,13 +113,16 @@ impl SceneMesh {
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
         match self.render_visible(engine, irrmap, prefmap, brdf_lut)? {
             Some(draw) => Ok(draw),
-            None => self.renderer.render(engine, &[], irrmap, prefmap, brdf_lut),
+            None => self.renderer.render_draws(engine, std::iter::empty(), irrmap, prefmap, brdf_lut),
         }
     }
 
     pub(crate) fn render_visible(
         &mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
+        if !self.mesh.materials.belongs_to(engine) {
+            return Err(crate::VkError::InvalidArgument("mesh materials belong to another device"));
+        }
         let frustum = Frustum::new(engine.view_proj * self.renderer.model);
         for (primitives, visible) in [
             (&self.mesh.opaque, &mut self.visible_opaque),
@@ -143,7 +146,9 @@ impl SceneMesh {
             return Ok(None);
         }
         let draws = self.visible_opaque.iter().map(|&index| &self.mesh.opaque[index].draw);
-        self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut).map(Some)
+        let mut payload = self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut)?;
+        payload.retain(self.mesh.clone());
+        Ok(Some(payload))
     }
 }
 
@@ -163,12 +168,15 @@ impl BlendRenderer {
 
     /// Record the blended pass for visible meshes whose `SceneMesh::render` succeeded this frame.
     pub fn render<'a>(
-        &self, engine: &VulkanEngine, meshes: impl IntoIterator<Item = &'a SceneMesh>, irrmap: &Texture, prefmap: &Texture,
+        &mut self, engine: &VulkanEngine, meshes: impl IntoIterator<Item = &'a SceneMesh>, irrmap: &Texture, prefmap: &Texture,
         brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
         for mesh in meshes.into_iter().filter(|mesh| !mesh.visible_blended.is_empty()) {
+            if !mesh.mesh.materials.belongs_to(engine) {
+                return Err(crate::VkError::InvalidArgument("mesh materials belong to another device"));
+            }
             let model_view = view * mesh.renderer.model;
             draws.extend(mesh.visible_blended.iter().map(|&index| {
                 let primitive = &mesh.mesh.blended[index];
@@ -186,27 +194,22 @@ impl BlendRenderer {
         // Stable sorting preserves scene and primitive order for equal depths.
         draws.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
+        let mut payload = self.cmd_buffers.draw_payload(engine)?;
+        let cmd_buffer = payload.cmd_buffer;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         {
             let _label = self
                 .device
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
             for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
+                payload.retain(run[0].1.mesh.clone());
                 run[0]
                     .1
                     .renderer
-                    .record_draws(engine, cmd_buffer, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut);
+                    .record_draws(engine, &mut payload, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut)?;
             }
         }
-        Ok(Some(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?)))
-    }
-}
-
-impl Drop for BlendRenderer {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.device_wait_idle().unwrap();
-        }
+        engine.end_secondary_draw_commands(cmd_buffer)?;
+        Ok(Some(payload))
     }
 }

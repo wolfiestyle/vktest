@@ -6,6 +6,7 @@ use ash::vk;
 pub struct ModelResources {
     desc_pool: VkOwned<vk::DescriptorPool>,
     _uv_transforms: VkBuffer,
+    _default_textures: [std::sync::Arc<crate::texture::TextureStorage>; 2],
     _additional_textures: Vec<Texture>,
     pub textures: Vec<Texture>,
     pub material_desc: Vec<vk::DescriptorSet>,
@@ -73,6 +74,7 @@ impl ModelResources {
         Ok(Self {
             desc_pool,
             _uv_transforms: uv_transforms,
+            _default_textures: [engine.default_texture.storage.clone(), engine.default_normalmap.storage.clone()],
             _additional_textures: Vec::new(),
             textures,
             material_desc,
@@ -82,6 +84,10 @@ impl ModelResources {
     #[cfg(feature = "gltf")]
     pub(crate) fn hide_additional_textures(&mut self, count: usize) {
         self._additional_textures = self.textures.split_off(count);
+    }
+
+    pub(super) fn belongs_to(&self, engine: &VulkanEngine) -> bool {
+        std::sync::Arc::ptr_eq(self.desc_pool.device(), engine.device())
     }
 
     pub fn desc_pool(&self) -> vk::DescriptorPool {

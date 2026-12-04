@@ -193,7 +193,7 @@ impl Baker {
             ..Default::default()
         };
         let mut irrmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(*irrmap.image, "Irradiance map"));
+        self.device.debug(|d| d.set_object_name(**irrmap.image(), "Irradiance map"));
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
         irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
@@ -235,7 +235,7 @@ impl Baker {
             ..Default::default()
         };
         let mut prefmap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(*prefmap.image, "Prefiltered map"));
+        self.device.debug(|d| d.set_object_name(**prefmap.image(), "Prefiltered map"));
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
         prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
@@ -243,7 +243,7 @@ impl Baker {
             .map(|level| {
                 // SAFETY: The newly allocated cube has six layers and the loop stays within its mip chain.
                 let image_view = unsafe {
-                    prefmap.image.create_view_subresource(
+                    prefmap.image().create_view_subresource(
                         &self.device,
                         vk::ImageViewType::CUBE,
                         vk::ImageSubresourceRange {
@@ -315,7 +315,7 @@ impl Baker {
             ..Default::default()
         };
         let mut brdf_lut = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::empty(), vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(*brdf_lut.image, "BRDF lut"));
+        self.device.debug(|d| d.set_object_name(**brdf_lut.image(), "BRDF lut"));
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
         brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
@@ -341,7 +341,7 @@ impl Baker {
     }
 
     pub fn equirect_to_cubemap(&self, equirect: &Texture, gen_mipmaps: bool, max_size: Option<u32>) -> VulkanResult<Texture> {
-        let mut size = equirect.image.props().size().min_element();
+        let mut size = equirect.image().props().size().min_element();
         if let Some(max) = max_size {
             size = size.min(max);
         }
@@ -358,7 +358,7 @@ impl Baker {
             ..Default::default()
         };
         let mut cubemap = Texture::new_empty(&self.device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, vk::Sampler::null())?;
-        self.device.debug(|d| d.set_object_name(*cubemap.image, "Cubemap image"));
+        self.device.debug(|d| d.set_object_name(**cubemap.image(), "Cubemap image"));
         let (pool, cmd_buffer) = self.device.begin_one_time_commands()?;
         let label = self
             .device
@@ -389,7 +389,7 @@ impl Baker {
         if gen_mipmaps {
             cubemap.transition_layout(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             unsafe {
-                self.device.generate_mipmaps(cmd_buffer, *cubemap.image, params);
+                self.device.generate_mipmaps(cmd_buffer, **cubemap.image(), params);
             }
             cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         } else {

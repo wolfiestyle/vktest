@@ -35,7 +35,7 @@ pub struct UiRenderer {
     textures: HashMap<TextureId, Texture>,
     textures_to_free: HashSet<TextureId>,
     shader: Shader,
-    pipeline: Pipeline,
+    pipeline: Arc<Pipeline>,
     set_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
     buffers: UploadBuffer,
@@ -98,7 +98,7 @@ impl UiRenderer {
             textures: Default::default(),
             textures_to_free: HashSet::new(),
             shader,
-            pipeline,
+            pipeline: Arc::new(pipeline),
             set_layout,
             push_constants,
             buffers,
@@ -130,6 +130,9 @@ impl UiRenderer {
     }
 
     pub fn draw(&mut self, engine: &VulkanEngine) -> VulkanResult<DrawPayload> {
+        if !Arc::ptr_eq(&self.device, engine.device()) {
+            return Err(crate::VkError::InvalidArgument("UI renderer belongs to another device"));
+        }
         if let Some(output) = &mut self.frame_output {
             let device = &self.device;
             let textures = &mut self.textures;
@@ -149,10 +152,10 @@ impl UiRenderer {
             self.buffers_dirty = false;
         }
 
-        let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
-        self.build_draw_commands(cmd_buffer, engine)?;
+        let mut payload = self.cmd_buffers.draw_payload(engine)?;
+        self.build_draw_commands(&mut payload, engine)?;
         if self.textures_to_free.is_empty() {
-            return Ok(DrawPayload::new(cmd_buffer));
+            return Ok(payload);
         }
 
         // Draws between egui frames reuse these primitives, so keep their textures available.
@@ -164,19 +167,14 @@ impl UiRenderer {
                 Primitive::Callback(_) => None,
             })
             .collect();
-        let mut drop_textures = Vec::new();
         self.textures_to_free.retain(|id| {
             let referenced = referenced_textures.contains(id);
             if !referenced {
-                drop_textures.extend(self.textures.remove(id));
+                self.textures.remove(id);
             }
             referenced
         });
-        if drop_textures.is_empty() {
-            Ok(DrawPayload::new(cmd_buffer))
-        } else {
-            Ok(DrawPayload::new_with_callback(cmd_buffer, move |_dev| drop(drop_textures)))
-        }
+        Ok(payload)
     }
 
     pub fn event_output(&mut self, window: &Window) {
@@ -228,7 +226,7 @@ impl UiRenderer {
         let total_bytes = total_vert_size + total_idx * size_of::<u32>();
         self.total_vert_size = total_vert_size as _;
         // allocate more buffer space if necessary
-        let buffer = &mut self.buffers[self.local_frame];
+        let buffer = self.buffers.for_overwrite(self.local_frame)?;
         let resized = buffer.ensure_capacity(total_bytes as _, false)?;
         if resized {
             self.device.debug(|d| d.set_object_name(buffer.handle(), "UiRenderer buffer"))
@@ -251,13 +249,16 @@ impl UiRenderer {
         Ok(())
     }
 
-    fn build_draw_commands(&mut self, cmd_buffer: vk::CommandBuffer, engine: &VulkanEngine) -> VulkanResult<()> {
+    fn build_draw_commands(&mut self, payload: &mut DrawPayload, engine: &VulkanEngine) -> VulkanResult<()> {
+        let cmd_buffer = payload.cmd_buffer;
+        payload.retain(self.pipeline.clone());
+        payload.retain(self.buffers.retain(self.local_frame));
         let device = &*self.device;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
         let buffer = self.buffers[self.local_frame].handle();
         unsafe {
-            device.cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
+            device.cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **self.pipeline);
             device.cmd_bind_vertex_buffers(cmd_buffer, 0, &[buffer], &[0]);
             device.cmd_bind_index_buffer(cmd_buffer, buffer, self.total_vert_size, vk::IndexType::UINT32);
             device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
@@ -288,6 +289,7 @@ impl UiRenderer {
                     let n_idx = mesh.indices.len() as u32;
                     if let Some(scissor) = scissor_rect(prim.clip_rect, scale, extent) {
                         let texture = self.textures.get(&mesh.texture_id).unwrap_or(&engine.default_texture);
+                        payload.retain(texture.storage.clone());
                         let desc_writes = vk::WriteDescriptorSet::default()
                             .dst_binding(0)
                             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -322,7 +324,7 @@ impl UiRenderer {
         if !Arc::ptr_eq(&self.device, engine.device()) {
             return Err(crate::VkError::InvalidArgument("pipeline belongs to another device"));
         }
-        self.pipeline = Self::create_pipeline(engine, &self.shader, &self.set_layout, &self.push_constants)?;
+        self.pipeline = Arc::new(Self::create_pipeline(engine, &self.shader, &self.set_layout, &self.push_constants)?);
         Ok(())
     }
 
@@ -351,9 +353,6 @@ impl Drop for UiRenderer {
     fn drop(&mut self) {
         if let Some(output) = self.frame_output.take() {
             output.drop_without_applying_deltas();
-        }
-        unsafe {
-            self.device.device_wait_idle().unwrap();
         }
     }
 }

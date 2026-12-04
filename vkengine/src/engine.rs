@@ -11,6 +11,7 @@ use glam::{Mat4, UVec2};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::mem::ManuallyDrop;
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,11 +21,20 @@ pub(crate) const DEFAULT_VSYNC: bool = true;
 pub const QUEUE_DEPTH: usize = 3;
 pub const MAX_LIGHTS: usize = 16;
 
+fn next_swapchain_generation() -> u64 {
+    // Payloads can cross engine boundaries, so all engines share the counter.
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    NEXT_GENERATION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("swapchain generation counter exhausted")
+}
+
 #[derive(Debug)]
 pub struct VulkanEngine {
     pub(crate) device: Arc<VulkanDevice>,
     window_size: UVec2,
     swapchain_needs_recreate: bool,
+    swapchain_generation: u64,
     pub(crate) swapchain: ManuallyDrop<Swapchain>,
     pub(crate) reverse_depth: bool,
     main_cmd_buffers: CmdBufferRing,
@@ -35,7 +45,7 @@ pub struct VulkanEngine {
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
     pub(crate) mesh_pipelines: Mutex<MeshPipelineCache>,
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
-    default_uv_transforms: VkBuffer,
+    pub(crate) default_uv_transforms: Arc<VkBuffer>,
     prev_frame_time: Instant,
     last_frame_time: Instant,
     cpu_time_start: Instant,
@@ -117,6 +127,7 @@ impl VulkanEngine {
             device,
             window_size,
             swapchain_needs_recreate: false,
+            swapchain_generation: next_swapchain_generation(),
             swapchain: ManuallyDrop::new(swapchain),
             reverse_depth,
             main_cmd_buffers,
@@ -127,7 +138,7 @@ impl VulkanEngine {
             pipeline_cache,
             mesh_pipelines: Default::default(),
             pbr_desc_layout: image_desc_layout,
-            default_uv_transforms,
+            default_uv_transforms: Arc::new(default_uv_transforms),
             prev_frame_time: now,
             last_frame_time: now,
             cpu_time_start: now,
@@ -235,6 +246,7 @@ impl VulkanEngine {
     fn recreate_swapchain(&mut self, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<()> {
         self.swapchain_needs_recreate = true;
         self.swapchain.recreate(self.window_size, samples, vsync)?;
+        self.swapchain_generation = next_swapchain_generation();
         self.swapchain_needs_recreate = false;
         Ok(())
     }
@@ -508,7 +520,12 @@ impl VulkanEngine {
         self.projection = self.camera.get_projection(self.swapchain.aspect(), self.reverse_depth);
         self.view_proj = self.projection * view;
         let lights = &self.lights[..self.lights.len().min(MAX_LIGHTS)];
-        self.light_buffer[self.current_frame].map().unwrap().write_slice(lights, 0);
+        self.light_buffer
+            .for_overwrite(self.current_frame)
+            .unwrap()
+            .map()
+            .unwrap()
+            .write_slice(lights, 0);
         self.uploaded_light_count = lights.len() as u32;
     }
 
@@ -523,8 +540,11 @@ impl VulkanEngine {
         if self.swapchain_needs_recreate {
             // Callers that skipped prepare_frame may have recorded with the old extent.
             self.prepare_frame()?;
-            self.discard_draw_commands(draw_commands)?;
             return Ok(false);
+        }
+        let draw_cmds: Vec<_> = draw_commands.into_iter().collect();
+        if draw_cmds.iter().any(|draw| draw.swapchain_generation != self.swapchain_generation) {
+            return Err(VkError::InvalidArgument("draw was recorded for a different engine or swapchain"));
         }
         let frame_idx = (self.current_frame % self.frame_state.len() as u64) as usize;
         let frame = &self.frame_state[frame_idx];
@@ -548,7 +568,6 @@ impl VulkanEngine {
                 Ok(image) => image,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.swapchain_needs_recreate = true;
-                    self.discard_draw_commands(draw_commands)?;
                     return Ok(false);
                 }
                 Err(e) => return Err(VkError::VulkanMsg("Failed to acquire swapchain image", e)),
@@ -562,7 +581,6 @@ impl VulkanEngine {
                 .reset_command_buffer(command_buffer, Default::default())
                 .describe_err("Failed to reset command buffer")?;
         }
-        let draw_cmds: Vec<_> = draw_commands.into_iter().collect();
         self.record_primary_command_buffer(command_buffer, &draw_cmds, image_idx as _, frame, clear_color)?;
 
         // cleanup previous frame resources
@@ -583,8 +601,6 @@ impl VulkanEngine {
 
         // submit work for the next frame
         let next_frame = self.current_frame + 1;
-        frame.wait_frame = next_frame;
-        frame.payload.extend(draw_cmds);
         let signal_values = [0, next_frame];
         let signal_sems = [render_finish_sem, in_flight_sem];
         let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
@@ -600,6 +616,8 @@ impl VulkanEngine {
                 .describe_err("Failed to submit draw command buffer")?
         }
 
+        frame.wait_frame = next_frame;
+        frame.payload = draw_cmds;
         self.current_frame += 1;
         self.uploaded_light_count = 0;
 
@@ -619,16 +637,6 @@ impl VulkanEngine {
             }
             Err(err) => Err(VkError::VulkanMsg("Failed to present queue", err)),
         }
-    }
-
-    fn discard_draw_commands(&self, draw_commands: impl IntoIterator<Item = DrawPayload>) -> VulkanResult<()> {
-        // Dropping an unsubmitted payload also drops its captures. Earlier graphics
-        // submissions may still be using resources owned by those captures.
-        if let Some(last_frame) = self.current_frame.checked_sub(1) {
-            self.frame_state[(last_frame % self.frame_state.len() as u64) as usize].wait_for_completion()?;
-        }
-        drop(draw_commands);
-        Ok(())
     }
 }
 
@@ -669,6 +677,9 @@ impl Drop for VulkanEngine {
     fn drop(&mut self) {
         unsafe {
             self.device.device_wait_idle().unwrap();
+            for frame in &mut self.frame_state {
+                frame.execute_on_finish();
+            }
             // swapchain must be destroyed before surface
             ManuallyDrop::drop(&mut self.swapchain);
         }
@@ -677,9 +688,49 @@ impl Drop for VulkanEngine {
     }
 }
 
+#[cfg(all(test, feature = "winit", any(target_os = "windows", target_os = "linux")))]
+#[test]
+#[ignore = "requires a Vulkan device, validation layers and a window system"]
+#[allow(deprecated)]
+fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "windows")]
+    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+    #[cfg(target_os = "linux")]
+    use winit::platform::x11::EventLoopBuilderExtX11 as _;
+    use winit::{event_loop::EventLoop, window::Window};
+
+    let events = EventLoop::builder().with_any_thread(true).build()?;
+    let window = events.create_window(Window::default_attributes().with_visible(false))?;
+    let mut engine = VulkanEngine::new(&window, "Draw lifetime test", Default::default())?;
+    let cube = engine.create_cubemap(1, 1, CubeData::from_array([&[255; 4]; 6]))?;
+    let storage = Arc::downgrade(&cube.storage);
+    let mut renderer = crate::SkyboxRenderer::new(&engine)?;
+    let delayed = renderer.render(&engine, &cube)?;
+    let next = renderer.render(&engine, &cube)?;
+    assert_ne!(delayed.cmd_buffer, next.cmd_buffer);
+    assert!(engine.submit_draw_commands([next])?);
+    for _ in 0..QUEUE_DEPTH + 1 {
+        let draw = renderer.render(&engine, &cube)?;
+        assert!(engine.submit_draw_commands([draw])?);
+    }
+    drop(renderer);
+    drop(cube);
+    assert!(engine.submit_draw_commands([delayed])?);
+    assert!(storage.upgrade().is_some());
+    for _ in 0..QUEUE_DEPTH {
+        assert!(engine.submit_draw_commands([])?);
+    }
+    assert!(storage.upgrade().is_none());
+    Ok(())
+}
+
+struct CommandSlot {
+    pool: Arc<VkOwned<vk::CommandPool>>,
+    buffer: vk::CommandBuffer,
+}
+
 pub struct CmdBufferRing {
-    pool: VkOwned<vk::CommandPool>,
-    buffers: [vk::CommandBuffer; QUEUE_DEPTH + 1],
+    slots: [Arc<CommandSlot>; QUEUE_DEPTH + 1],
 }
 
 impl CmdBufferRing {
@@ -702,8 +753,34 @@ impl CmdBufferRing {
             .command_buffer_count(QUEUE_DEPTH as u32 + 1);
         // SAFETY: The freshly created pool belongs to this device and is exclusively accessed.
         let buffers = unsafe { info.create(device) }?;
-        let buffers = buffers.try_into().unwrap();
-        Ok(Self { pool, buffers })
+        let buffers: [_; QUEUE_DEPTH + 1] = buffers.try_into().unwrap();
+        let pool = Arc::new(pool);
+        Ok(Self {
+            slots: buffers.map(|buffer| {
+                Arc::new(CommandSlot {
+                    pool: pool.clone(),
+                    buffer,
+                })
+            }),
+        })
+    }
+
+    pub(crate) fn draw_payload(&mut self, engine: &VulkanEngine) -> VulkanResult<DrawPayload> {
+        let index = (engine.current_frame % self.slots.len() as u64) as usize;
+        if !Arc::ptr_eq(self.slots[index].pool.device(), engine.device()) {
+            return Err(VkError::InvalidArgument("command pool belongs to another device"));
+        }
+        // A caller can hold an unsubmitted draw across ring wrap, or record twice in one frame.
+        if Arc::strong_count(&self.slots[index]) != 1 {
+            *self = Self::new(engine.device())?;
+        }
+        let cmd_buffer = self.get_current_buffer(engine)?;
+        Ok(DrawPayload {
+            cmd_buffer,
+            swapchain_generation: engine.swapchain_generation,
+            resources: vec![self.slots[index].clone()],
+            on_frame_finish: None,
+        })
     }
 
     pub fn get_current_buffer(&self, engine: &VulkanEngine) -> VulkanResult<vk::CommandBuffer> {
@@ -718,34 +795,46 @@ impl std::ops::Index<u64> for CmdBufferRing {
 
     #[inline]
     fn index(&self, index: u64) -> &Self::Output {
-        &self.buffers[(index % (QUEUE_DEPTH as u64 + 1)) as usize]
+        &self.slots[(index % (QUEUE_DEPTH as u64 + 1)) as usize].buffer
     }
 }
 
 impl std::fmt::Debug for CmdBufferRing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CmdBufferRing")
-            .field("pool", &self.pool)
-            .field("buffers", &self.buffers)
+            .field("pool", &self.slots[0].pool)
             .finish_non_exhaustive()
     }
 }
 
 #[derive(Debug)]
 pub struct UploadBuffer {
-    buffers: [VkBuffer; QUEUE_DEPTH + 1],
+    buffers: [Arc<VkBuffer>; QUEUE_DEPTH + 1],
 }
 
 impl UploadBuffer {
     pub fn new(device: &Arc<VulkanDevice>, size: vk::DeviceSize, usage: vk::BufferUsageFlags, name: &str) -> VulkanResult<Self> {
         let buffers = (0..QUEUE_DEPTH + 1)
-            .map(|_| device.allocate_cpu_buffer(size, usage))
+            .map(|_| device.allocate_cpu_buffer(size, usage).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?
             .try_into()
             .unwrap();
         let this = Self { buffers };
         device.debug(|d| this.buffers.iter().for_each(|b| d.set_object_name(b.handle(), name)));
         Ok(this)
+    }
+
+    pub(crate) fn retain(&self, frame: u64) -> Arc<VkBuffer> {
+        self.buffers[(frame % self.buffers.len() as u64) as usize].clone()
+    }
+
+    /// Internal full-buffer writers can discard old contents when a draw still owns this slot.
+    pub(crate) fn for_overwrite(&mut self, frame: u64) -> VulkanResult<&mut VkBuffer> {
+        let slot = &mut self.buffers[(frame % (QUEUE_DEPTH as u64 + 1)) as usize];
+        if Arc::strong_count(slot) != 1 {
+            *slot = Arc::new(slot.device().allocate_buffer(slot.size(), *slot.props())?);
+        }
+        Ok(Arc::get_mut(slot).unwrap())
     }
 
     #[inline]
@@ -783,14 +872,16 @@ impl std::ops::Index<u64> for UploadBuffer {
 impl std::ops::IndexMut<u64> for UploadBuffer {
     #[inline]
     fn index_mut(&mut self, index: u64) -> &mut Self::Output {
-        &mut self.buffers[(index % (QUEUE_DEPTH as u64 + 1)) as usize]
+        Arc::get_mut(&mut self.buffers[(index % (QUEUE_DEPTH as u64 + 1)) as usize]).expect("upload slot retained by a draw")
     }
 }
 
 #[allow(clippy::type_complexity)]
 pub struct DrawPayload {
-    pub cmd_buffer: vk::CommandBuffer,
-    pub on_frame_finish: Option<Box<dyn FnOnce(&VulkanDevice) + Send + Sync>>,
+    pub(crate) cmd_buffer: vk::CommandBuffer,
+    swapchain_generation: u64,
+    resources: Vec<Arc<dyn Send + Sync>>,
+    on_frame_finish: Option<Box<dyn FnOnce(&VulkanDevice) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for DrawPayload {
@@ -803,23 +894,48 @@ impl std::fmt::Debug for DrawPayload {
 }
 
 impl DrawPayload {
-    #[inline]
-    pub fn new(cmd_buffer: vk::CommandBuffer) -> Self {
+    /// Wrap an externally recorded secondary command buffer for this engine's current render target.
+    ///
+    /// # Safety
+    /// The buffer must be executable and compatible with the engine's rendering inheritance.
+    /// The supplied owner must retain its pool and all referenced Vulkan objects and memory.
+    /// Do not reset, re-record, resubmit, destroy, or incompatibly modify them while the payload
+    /// is outstanding, including after submission until GPU completion.
+    ///
+    /// ```compile_fail,E0133
+    /// use std::sync::Arc;
+    /// use vkengine::{DrawPayload, VulkanEngine};
+    /// fn unchecked(engine: &VulkanEngine, buffer: ash::vk::CommandBuffer) {
+    ///     let _ = DrawPayload::new(engine, buffer, Arc::new(()));
+    /// }
+    /// ```
+    pub unsafe fn new(engine: &VulkanEngine, cmd_buffer: vk::CommandBuffer, owner: Arc<dyn Send + Sync>) -> Self {
         Self {
             cmd_buffer,
+            swapchain_generation: engine.swapchain_generation,
+            resources: vec![owner],
             on_frame_finish: None,
         }
     }
 
-    #[inline]
-    pub fn new_with_callback<F>(cmd_buffer: vk::CommandBuffer, on_frame_finish: F) -> Self
+    /// Run a callback after a submitted draw completes. Dropping an unsubmitted draw drops its captures.
+    ///
+    /// # Safety
+    /// The requirements of [`Self::new`] apply.
+    pub unsafe fn new_with_callback<F>(
+        engine: &VulkanEngine, cmd_buffer: vk::CommandBuffer, owner: Arc<dyn Send + Sync>, on_frame_finish: F,
+    ) -> Self
     where
         F: FnOnce(&VulkanDevice) + Send + Sync + 'static,
     {
-        Self {
-            cmd_buffer,
-            on_frame_finish: Some(Box::new(on_frame_finish)),
-        }
+        // SAFETY: The caller supplies the same recording and ownership guarantees as for new.
+        let mut payload = unsafe { Self::new(engine, cmd_buffer, owner) };
+        payload.on_frame_finish = Some(Box::new(on_frame_finish));
+        payload
+    }
+
+    pub(crate) fn retain(&mut self, resource: Arc<dyn Send + Sync>) {
+        self.resources.push(resource);
     }
 }
 

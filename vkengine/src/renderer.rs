@@ -427,16 +427,34 @@ impl<V: VertexInput> MeshRenderer<V> {
         })
     }
 
-    pub fn render(
+    /// Record draws that use externally supplied material descriptor sets.
+    ///
+    /// # Safety
+    /// Every material descriptor set must be valid for its draw on this engine. The supplied
+    /// owner must keep the sets, their pools and bound resources valid through GPU completion.
+    pub unsafe fn render(
         &mut self, engine: &VulkanEngine, submeshes: &[MeshRenderData], irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
-    ) -> VulkanResult<DrawPayload> {
-        self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut)
+        material_owner: Arc<dyn Send + Sync>,
+    ) -> VulkanResult<DrawPayload>
+    where
+        V: 'static,
+    {
+        let mut payload = self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut)?;
+        payload.retain(material_owner);
+        // write_pbr_descriptor_set fills omitted bindings from the engine defaults.
+        payload.retain(engine.default_texture.storage.clone());
+        payload.retain(engine.default_normalmap.storage.clone());
+        payload.retain(engine.default_uv_transforms.clone());
+        Ok(payload)
     }
 
     pub(crate) fn render_draws<'a>(
         &mut self, engine: &VulkanEngine, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone, irrmap: &Texture, prefmap: &Texture,
         brdf_lut: &Texture,
-    ) -> VulkanResult<DrawPayload> {
+    ) -> VulkanResult<DrawPayload>
+    where
+        V: 'static,
+    {
         if submeshes
             .clone()
             .any(|primitive| !self.pipelines.contains_key(&primitive.pipeline_key()))
@@ -453,7 +471,8 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.prepare_draws(engine)?;
         }
 
-        let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
+        let mut payload = self.cmd_buffers.draw_payload(engine)?;
+        let cmd_buffer = payload.cmd_buffer;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         if has_draws {
             let name = if submeshes.clone().any(|draw| draw.alpha_mode == MeshAlphaMode::Blend) {
@@ -462,26 +481,47 @@ impl<V: VertexInput> MeshRenderer<V> {
                 c"Opaque and masked geometry"
             };
             let _label = self.device.command_label(cmd_buffer, name, [0.2, 0.6, 0.4, 1.0]);
-            self.record_draws(engine, cmd_buffer, submeshes, irrmap, prefmap, brdf_lut);
+            self.record_draws(engine, &mut payload, submeshes, irrmap, prefmap, brdf_lut)?;
         }
-        Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?))
+        engine.end_secondary_draw_commands(cmd_buffer)?;
+        Ok(payload)
     }
 
     pub(crate) fn prepare_draws(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         self.rebuild_pipeline(engine)?;
         let ubo = self.calc_uniforms(engine);
-        self.obj_uniforms.map(engine)?.write_object(&ubo, 0);
+        self.obj_uniforms
+            .for_overwrite(engine.get_current_frame())?
+            .map()?
+            .write_object(&ubo, 0);
         Ok(())
     }
 
     pub(crate) fn record_draws<'a>(
-        &self, engine: &VulkanEngine, cmd_buffer: vk::CommandBuffer, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
-        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
-    ) {
+        &self, engine: &VulkanEngine, payload: &mut DrawPayload, submeshes: impl IntoIterator<Item = &'a MeshRenderData>, irrmap: &Texture,
+        prefmap: &Texture, brdf_lut: &Texture,
+    ) -> VulkanResult<()>
+    where
+        V: 'static,
+    {
         let mut submeshes = submeshes.into_iter().peekable();
         let Some(first) = submeshes.peek() else {
-            return;
+            return Ok(());
         };
+        if !Arc::ptr_eq(&self.device, engine.device())
+            || [irrmap, prefmap, brdf_lut]
+                .iter()
+                .any(|texture| !Arc::ptr_eq(texture.device(), engine.device()))
+        {
+            return Err(VkError::InvalidArgument("mesh draw resources belong to another device"));
+        }
+        let cmd_buffer = payload.cmd_buffer;
+        payload.retain(self.geometry.clone());
+        payload.retain(self.obj_uniforms.retain(engine.get_current_frame()));
+        payload.retain(engine.light_buffer.retain(engine.get_current_frame()));
+        for texture in [irrmap, prefmap, brdf_lut] {
+            payload.retain(texture.storage.clone());
+        }
         // All mesh pipelines use identical descriptor layouts and push constant ranges.
         let layout = *self.pipelines[&first.pipeline_key()].layout;
         let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
@@ -546,9 +586,10 @@ impl<V: VertexInput> MeshRenderer<V> {
             for submesh in submeshes {
                 let key = submesh.pipeline_key();
                 if current_pipeline != Some(key) {
-                    let pipeline = self.pipelines[&key].as_ref();
+                    let pipeline = &self.pipelines[&key];
+                    payload.retain(pipeline.clone());
                     self.device
-                        .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **pipeline);
+                        .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, ***pipeline);
                     current_pipeline = Some(key);
                 }
                 let cull_mode = submesh.material_data.cull_mode();
@@ -581,6 +622,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 );
             }
         }
+        Ok(())
     }
 
     fn calc_uniforms(&self, engine: &VulkanEngine) -> ObjectUniforms {
@@ -620,14 +662,6 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.pipeline_target = target;
         }
         Ok(())
-    }
-}
-
-impl<V> Drop for MeshRenderer<V> {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.device_wait_idle().unwrap();
-        }
     }
 }
 
@@ -936,7 +970,7 @@ pub struct SkyboxRenderer {
     desc_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
     shader: Shader,
-    pipeline: Pipeline,
+    pipeline: Arc<Pipeline>,
     cmd_buffers: CmdBufferRing,
     pub lod: f32,
 }
@@ -984,14 +1018,20 @@ impl SkyboxRenderer {
             desc_layout,
             push_constants,
             shader,
-            pipeline,
+            pipeline: Arc::new(pipeline),
             cmd_buffers,
             lod: 0.0,
         })
     }
 
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
-        let cmd_buffer = self.cmd_buffers.get_current_buffer(engine)?;
+        if !Arc::ptr_eq(cubemap.device(), engine.device()) {
+            return Err(VkError::InvalidArgument("skybox texture belongs to another device"));
+        }
+        let mut payload = self.cmd_buffers.draw_payload(engine)?;
+        payload.retain(cubemap.storage.clone());
+        payload.retain(self.pipeline.clone());
+        let cmd_buffer = payload.cmd_buffer;
         engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
 
         let far_depth = if engine.reverse_depth { 0.0 } else { 1.0 };
@@ -1006,7 +1046,7 @@ impl SkyboxRenderer {
         unsafe {
             let _label = self.device.command_label(cmd_buffer, c"Skybox", [0.2, 0.4, 0.6, 1.0]);
             self.device
-                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, *self.pipeline);
+                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **self.pipeline);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
             self.device.pushdesc_fn.cmd_push_descriptor_set(
@@ -1029,7 +1069,8 @@ impl SkyboxRenderer {
             self.device.cmd_draw(cmd_buffer, 3, 1, 0, 0);
         }
 
-        Ok(DrawPayload::new(engine.end_secondary_draw_commands(cmd_buffer)?))
+        engine.end_secondary_draw_commands(cmd_buffer)?;
+        Ok(payload)
     }
 
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
@@ -1043,16 +1084,8 @@ impl SkyboxRenderer {
             .mode(PipelineMode::Background);
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         let pipeline = unsafe { builder.build(engine) }?;
-        self.pipeline = pipeline;
+        self.pipeline = Arc::new(pipeline);
         Ok(())
-    }
-}
-
-impl Drop for SkyboxRenderer {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.device_wait_idle().unwrap();
-        }
     }
 }
 
