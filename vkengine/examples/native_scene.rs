@@ -103,7 +103,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let window =
         event_loop.create_window(Window::default_attributes().with_title("vkengine native scene (Space: move, Delete: toggle)"))?;
-    let mut renderer = SceneRenderer::new(&window, "vkengine native scene", Default::default())?;
+    let window = std::sync::Arc::new(window);
+    let mut renderer = SceneRenderer::new(window.clone(), "vkengine native scene", Default::default())?;
     let root = renderer.upload_model(&root_scene())?;
     let scene = renderer.default_scene(root)?;
     let camera = renderer.initial_camera(scene)?;

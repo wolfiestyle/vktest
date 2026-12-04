@@ -1,3 +1,71 @@
+use crate::{VulkanResult, WindowSize, instance::VulkanInstance};
+use ash::vk;
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::marker::PhantomData;
+use std::sync::{Arc, MutexGuard};
+
+/// Owns the native window and display used to create a Vulkan surface.
+///
+/// # Safety
+/// Handles returned together must describe a window and its associated display.
+/// Both must stay valid while an owner is alive, including while the owner is
+/// shared. Handle access must enforce any platform thread requirements for
+/// surface creation.
+pub unsafe trait WindowSurfaceOwner: HasDisplayHandle + HasWindowHandle + WindowSize + Send + Sync + 'static {}
+
+// SAFETY: Desktop winit windows keep their native window and associated display
+// alive, and enforce platform thread requirements when acquiring the handles.
+#[cfg(all(
+    feature = "winit",
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(any(target_os = "ios", target_os = "android")))
+    )
+))]
+unsafe impl WindowSurfaceOwner for winit::window::Window {}
+
+pub(crate) struct Surface {
+    pub(crate) instance: Arc<VulkanInstance>,
+    handle: vk::SurfaceKHR,
+    // The owner is dropped after the surface destructor runs.
+    _window: Arc<dyn WindowSurfaceOwner>,
+    // A guard is Sync but !Send. Workers can borrow the engine, while its
+    // surface stays on the creation thread for thread-owned native windows.
+    _window_thread: PhantomData<MutexGuard<'static, ()>>,
+}
+
+impl Surface {
+    pub(crate) fn new<W: WindowSurfaceOwner>(window: Arc<W>, app_name: &str) -> VulkanResult<Self> {
+        let instance = Arc::new(VulkanInstance::new(window.as_ref(), app_name)?);
+        // SAFETY: This owner supplies paired handles and is retained through destruction.
+        let handle = unsafe { instance.create_surface(window.as_ref()) }?;
+        Ok(Self {
+            instance,
+            handle,
+            _window: window,
+            _window_thread: PhantomData,
+        })
+    }
+
+    pub(crate) fn handle(&self) -> vk::SurfaceKHR {
+        self.handle
+    }
+}
+
+impl std::fmt::Debug for Surface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Surface").field("handle", &self.handle).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: The engine drops its swapchain first. The instance and window are still live.
+        unsafe { self.instance.surface_utils.destroy_surface(self.handle, None) };
+    }
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) use ash_window::{create_surface, enumerate_required_extensions};
 #[cfg(any(target_os = "macos", target_os = "ios"))]

@@ -14,13 +14,12 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use glam::Affine3A;
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::model::{MeshId, ModelData};
 use crate::{
     Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanEngine,
-    VulkanResult, WindowSize,
+    VulkanResult,
 };
 
 pub use material::ModelResources;
@@ -182,19 +181,19 @@ pub struct SceneRenderer {
 type RenderTarget = (vk::Format, vk::SampleCountFlags);
 
 impl SceneRenderer {
-    pub fn new<W>(window: &W, app_name: &str, device_selection: DeviceSelection) -> VulkanResult<Self>
+    pub fn new<W>(window: Arc<W>, app_name: &str, device_selection: DeviceSelection) -> VulkanResult<Self>
     where
-        W: HasDisplayHandle + HasWindowHandle + WindowSize,
+        W: crate::WindowSurfaceOwner,
     {
         Self::new_with_settings(window, app_name, device_selection, RenderSettings::default())
     }
 
     /// Apply render settings before creating the swapchain or any rendering pipelines.
     pub fn new_with_settings<W>(
-        window: &W, app_name: &str, device_selection: DeviceSelection, settings: RenderSettings,
+        window: Arc<W>, app_name: &str, device_selection: DeviceSelection, settings: RenderSettings,
     ) -> VulkanResult<Self>
     where
-        W: HasDisplayHandle + HasWindowHandle + WindowSize,
+        W: crate::WindowSurfaceOwner,
     {
         let engine = VulkanEngine::new_with_settings(window, app_name, device_selection, settings.msaa_samples, settings.vsync)?;
         let black_cubemap = engine.create_cubemap(1, 1, CubeData::from_array([&[0, 0, 0, 255]; 6]))?;

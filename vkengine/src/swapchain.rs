@@ -1,12 +1,19 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ImageParams, VkImage, VulkanDevice};
 use crate::types::{ErrorDescription, VkError, VulkanResult};
+use crate::window_surface::Surface;
 use ash::vk;
 use glam::UVec2;
 use gpu_allocator::MemoryLocation;
 use std::sync::Arc;
 
 pub struct Swapchain {
+    // Destroy all swapchain resources before releasing the surface.
+    state: SwapchainState,
+    surface: Surface,
+}
+
+pub struct SwapchainState {
     device: Arc<VulkanDevice>,
     pub handle: vk::SwapchainKHR,
     pub images: Vec<vk::Image>,
@@ -32,26 +39,46 @@ impl Swapchain {
         layer_count: 1,
     };
 
-    pub fn new(
-        device: &Arc<VulkanDevice>, win_size: UVec2, image_count: u32, depth_format: vk::Format, samples: vk::SampleCountFlags, vsync: bool,
+    pub(crate) fn new(
+        device: &Arc<VulkanDevice>, surface: Surface, win_size: UVec2, image_count: u32, depth_format: vk::Format,
+        samples: vk::SampleCountFlags, vsync: bool,
     ) -> VulkanResult<Self> {
-        let mut swapchain = Swapchain::create(device, win_size.x, win_size.y, image_count, vsync, None)?;
-        swapchain.create_msaa_attachment(samples)?;
-        swapchain.create_depth_attachment(depth_format)?;
-        Ok(swapchain)
+        let mut state = SwapchainState::create(device, &surface, win_size.x, win_size.y, image_count, vsync, None)?;
+        state.create_msaa_attachment(samples)?;
+        state.create_depth_attachment(depth_format)?;
+        Ok(Self { state, surface })
     }
 
     pub(crate) fn recreate(&mut self, win_size: UVec2, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<()> {
-        let device = Arc::clone(&self.device);
-        let mut swapchain = Swapchain::create(&device, win_size.x, win_size.y, self.images.len() as _, vsync, Some(self))?;
-        swapchain.create_msaa_attachment(samples)?;
-        swapchain.create_depth_attachment(self.depth_format)?;
-        *self = swapchain;
+        let device = Arc::clone(&self.state.device);
+        let mut state = SwapchainState::create(
+            &device,
+            &self.surface,
+            win_size.x,
+            win_size.y,
+            self.state.images.len() as _,
+            vsync,
+            Some(&mut self.state),
+        )?;
+        state.create_msaa_attachment(samples)?;
+        state.create_depth_attachment(self.state.depth_format)?;
+        self.state = state;
         Ok(())
     }
+}
 
+impl std::ops::Deref for Swapchain {
+    type Target = SwapchainState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl SwapchainState {
     fn create(
-        device: &Arc<VulkanDevice>, width: u32, height: u32, image_count: u32, vsync: bool, old_swapchain: Option<&mut Self>,
+        device: &Arc<VulkanDevice>, surface: &Surface, width: u32, height: u32, image_count: u32, vsync: bool,
+        old_swapchain: Option<&mut Self>,
     ) -> VulkanResult<Self> {
         if width == 0 || height == 0 {
             return Err(VkError::SurfaceNotDrawable);
@@ -60,7 +87,7 @@ impl Swapchain {
         if old_handle != vk::SwapchainKHR::null() {
             device.device_wait_idle()?;
         }
-        let surface_info = device.instance.query_surface_info(device.dev_info.phys_dev, device.surface())?;
+        let surface_info = device.instance.query_surface_info(device.dev_info.phys_dev, surface.handle())?;
         let extent = surface_info.calc_extent(width, height).ok_or(VkError::SurfaceNotDrawable)?;
         let surface_format = surface_info.find_surface_format();
         let present_mode = surface_info.find_present_mode(vsync);
@@ -73,7 +100,7 @@ impl Swapchain {
         };
 
         let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
-            .surface(device.surface())
+            .surface(surface.handle())
             .min_image_count(img_count)
             .image_format(surface_format.format)
             .image_color_space(surface_format.color_space)
@@ -95,7 +122,7 @@ impl Swapchain {
         }
         if result == Err(vk::Result::ERROR_INITIALIZATION_FAILED) {
             // The window may have been minimized between the capability query and creation.
-            let surface = device.instance.query_surface_info(device.dev_info.phys_dev, device.surface())?;
+            let surface = device.instance.query_surface_info(device.dev_info.phys_dev, surface.handle())?;
             if surface.calc_extent(width, height).is_none() {
                 return Err(VkError::SurfaceNotDrawable);
             }
@@ -131,7 +158,7 @@ impl Swapchain {
                 .image(image)
                 .format(surface_format.format)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .subresource_range(Self::SUBRESOURCE_RANGE);
+                .subresource_range(Swapchain::SUBRESOURCE_RANGE);
             // SAFETY: The swapchain owns this one-layer image in the selected surface format.
             let view = unsafe { info.create_owned(device) }?;
             swapchain.image_views.push(view);
@@ -286,16 +313,7 @@ impl Swapchain {
     }
 }
 
-impl std::ops::Deref for Swapchain {
-    type Target = vk::SwapchainKHR;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.handle
-    }
-}
-
-impl Drop for Swapchain {
+impl Drop for SwapchainState {
     fn drop(&mut self) {
         self.destroy_handle();
         // Release views before dropping their attachments.

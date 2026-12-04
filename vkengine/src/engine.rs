@@ -5,11 +5,10 @@ use crate::instance::DeviceSelection;
 use crate::renderer::{LightData, MaterialUvTransforms, MeshPipelineCache};
 use crate::swapchain::Swapchain;
 use crate::texture::Texture;
-use crate::types::{ErrorDescription, VkError, VulkanResult, WindowSize};
+use crate::types::{ErrorDescription, VkError, VulkanResult};
+use crate::window_surface::{Surface, WindowSurfaceOwner};
 use ash::vk;
 use glam::{Mat4, UVec2};
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use std::mem::ManuallyDrop;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +34,7 @@ pub struct VulkanEngine {
     window_size: UVec2,
     swapchain_needs_recreate: bool,
     swapchain_generation: u64,
-    pub(crate) swapchain: ManuallyDrop<Swapchain>,
+    pub(crate) swapchain: Swapchain,
     pub(crate) reverse_depth: bool,
     main_cmd_buffers: CmdBufferRing,
     frame_state: Vec<FrameState>,
@@ -60,24 +59,34 @@ pub struct VulkanEngine {
 }
 
 impl VulkanEngine {
-    pub fn new<W>(window: &W, app_name: &str, device_selection: DeviceSelection) -> VulkanResult<Self>
+    /// Creates an engine that retains the window and its display for the surface lifetime.
+    pub fn new<W>(window: Arc<W>, app_name: &str, device_selection: DeviceSelection) -> VulkanResult<Self>
     where
-        W: HasDisplayHandle + HasWindowHandle + WindowSize,
+        W: WindowSurfaceOwner,
     {
         Self::new_with_settings(window, app_name, device_selection, DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC)
     }
 
     pub(crate) fn new_with_settings<W>(
-        window: &W, app_name: &str, device_selection: DeviceSelection, msaa_samples: u32, vsync: bool,
+        window: Arc<W>, app_name: &str, device_selection: DeviceSelection, msaa_samples: u32, vsync: bool,
     ) -> VulkanResult<Self>
     where
-        W: HasDisplayHandle + HasWindowHandle + WindowSize,
+        W: WindowSurfaceOwner,
     {
-        let device = Arc::new(VulkanDevice::new(window, app_name, device_selection)?);
+        let window_size = window.window_size().into();
+        let surface = Surface::new(window, app_name)?;
+        let device = Arc::new(VulkanDevice::new(&surface, device_selection)?);
         let depth_format = device.find_depth_format(false)?;
         let msaa_samples = Self::checked_msaa_samples(msaa_samples, device.dev_info.msaa_support)?;
-        let window_size = window.window_size().into();
-        let swapchain = Swapchain::new(&device, window_size, SWAPCHAIN_IMAGE_COUNT, depth_format, msaa_samples, vsync)?;
+        let swapchain = Swapchain::new(
+            &device,
+            surface,
+            window_size,
+            SWAPCHAIN_IMAGE_COUNT,
+            depth_format,
+            msaa_samples,
+            vsync,
+        )?;
         let reverse_depth = swapchain.has_float_depth();
         eprintln!(
             "color_format: {:?}, depth_format: {depth_format:?}, reverse_depth: {reverse_depth}",
@@ -128,7 +137,7 @@ impl VulkanEngine {
             window_size,
             swapchain_needs_recreate: false,
             swapchain_generation: next_swapchain_generation(),
-            swapchain: ManuallyDrop::new(swapchain),
+            swapchain,
             reverse_depth,
             main_cmd_buffers,
             frame_state,
@@ -568,10 +577,10 @@ impl VulkanEngine {
         // the swapchain image id is available before it's actually ready to use, but we still
         // need to wait for a free semaphore
         let (image_idx, acquire_suboptimal) = unsafe {
-            let acquire_res = self
-                .device
-                .swapchain_fn
-                .acquire_next_image(**self.swapchain, u64::MAX, image_avail_sem, vk::Fence::null());
+            let acquire_res =
+                self.device
+                    .swapchain_fn
+                    .acquire_next_image(self.swapchain.handle, u64::MAX, image_avail_sem, vk::Fence::null());
             match acquire_res {
                 Ok(image) => image,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -631,7 +640,7 @@ impl VulkanEngine {
 
         let present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(slice::from_ref(&render_finish_sem))
-            .swapchains(slice::from_ref(&*self.swapchain))
+            .swapchains(slice::from_ref(&self.swapchain.handle))
             .image_indices(slice::from_ref(&image_idx));
         let present_result = self
             .device
@@ -689,12 +698,6 @@ impl Drop for VulkanEngine {
         for frame in &mut self.frame_state {
             frame.execute_on_finish();
         }
-        unsafe {
-            // swapchain must be destroyed before surface
-            ManuallyDrop::drop(&mut self.swapchain);
-        }
-        // destroy surface while window is still valid (before other Arc<VulkanDevice> holders drop)
-        self.device.destroy_surface();
     }
 }
 
@@ -711,7 +714,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
 
     let events = EventLoop::builder().with_any_thread(true).build()?;
     let window = events.create_window(Window::default_attributes().with_visible(false))?;
-    let mut engine = VulkanEngine::new(&window, "Draw lifetime test", Default::default())?;
+    let mut engine = VulkanEngine::new(Arc::new(window), "Draw lifetime test", Default::default())?;
     let cube = engine.create_cubemap(1, 1, CubeData::from_array([&[255; 4]; 6]))?;
     let storage = Arc::downgrade(&cube.storage);
     let mut renderer = crate::SkyboxRenderer::new(&engine)?;

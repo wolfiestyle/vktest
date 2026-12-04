@@ -14,8 +14,9 @@ use winit::{event_loop::EventLoop, window::Window};
 #[allow(deprecated)]
 fn concurrent_uploads_and_presentation() -> Result<(), Box<dyn std::error::Error>> {
     let events = EventLoop::builder().with_any_thread(true).build()?;
-    let window = events.create_window(Window::default_attributes().with_visible(false))?;
-    let mut engine = VulkanEngine::new(&window, "Concurrent upload test", Default::default())?;
+    let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    let retained_window = Arc::downgrade(&window);
+    let mut engine = VulkanEngine::new(window, "Concurrent upload test", Default::default())?;
     let cube = engine.create_cubemap(1, 1, CubeData::from_array([&[255; 4]; 6]))?;
     let mut renderer = SkyboxRenderer::new(&engine)?;
     let start = Barrier::new(4);
@@ -47,5 +48,10 @@ fn concurrent_uploads_and_presentation() -> Result<(), Box<dyn std::error::Error
         }
         Ok(())
     })?;
+    let device = Arc::clone(engine.device());
+    assert!(retained_window.upgrade().is_some());
+    drop(engine);
+    assert!(retained_window.upgrade().is_none());
+    drop(device);
     Ok(())
 }

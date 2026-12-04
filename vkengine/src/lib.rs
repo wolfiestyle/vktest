@@ -31,6 +31,7 @@ pub use renderer::{
 pub use texture::{Texture, TextureOptions};
 pub use types::{VkError, VulkanResult, WindowSize};
 pub use vertex::{IndexInput, VertexInput};
+pub use window_surface::WindowSurfaceOwner;
 
 #[cfg(feature = "gltf")]
 pub mod gltf;

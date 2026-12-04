@@ -6,6 +6,7 @@ use glam::Affine3A;
 use std::error::Error;
 use std::fmt::Display;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use vkengine::gltf::import::GltfData;
 use vkengine::gui::egui;
@@ -26,15 +27,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let event_loop = EventLoop::new()?;
     #[allow(deprecated)]
-    let window = event_loop.create_window(
-        Window::default_attributes()
-            .with_title("vulkan test")
-            .with_visible(false)
-            .with_inner_size(args.window_size.unwrap_or(PhysicalSize::new(1657, 1024))),
-    )?;
+    let window = Arc::new(
+        event_loop.create_window(
+            Window::default_attributes()
+                .with_title("vulkan test")
+                .with_visible(false)
+                .with_inner_size(args.window_size.unwrap_or(PhysicalSize::new(1657, 1024))),
+        )?,
+    );
 
     let mut settings = args.render_settings();
-    let mut renderer = SceneRenderer::new_with_settings(&window, "vulkan test", Default::default(), settings)?;
+    let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), settings)?;
     let model = renderer.upload_model(&data)?;
     drop(data);
 

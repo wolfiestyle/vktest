@@ -9,7 +9,6 @@ use ash::vk;
 use glam::UVec2;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
@@ -20,8 +19,7 @@ use std::sync::{Arc, Mutex};
 const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
 
 pub struct VulkanDevice {
-    pub(crate) instance: VulkanInstance,
-    surface: Mutex<vk::SurfaceKHR>,
+    pub(crate) instance: Arc<VulkanInstance>,
     pub dev_info: DeviceInfo,
     pub device: ash::Device,
     // The two roles can identify the same Vulkan queue.
@@ -40,15 +38,9 @@ pub struct VulkanDevice {
 }
 
 impl VulkanDevice {
-    pub(crate) fn new<W>(window: &W, app_name: &str, selection: DeviceSelection) -> VulkanResult<Self>
-    where
-        W: HasDisplayHandle + HasWindowHandle,
-    {
-        let instance = VulkanInstance::new(window, app_name)?;
-        let surface = CreationGuard::new(instance.create_surface(window)?, |surface| unsafe {
-            instance.surface_utils.destroy_surface(surface, None)
-        });
-        let dev_info = instance.pick_physical_device(*surface, selection)?;
+    pub(crate) fn new(surface: &crate::window_surface::Surface, selection: DeviceSelection) -> VulkanResult<Self> {
+        let instance = Arc::clone(&surface.instance);
+        let dev_info = instance.pick_physical_device(surface.handle(), selection)?;
         eprintln!("Selected device: {}\nDriver: {}", dev_info.name, dev_info.driver);
         let device = CreationGuard::new(instance.create_logical_device(&dev_info)?, |device| unsafe {
             device.destroy_device(None)
@@ -67,7 +59,7 @@ impl VulkanDevice {
         let transfer_fence = guard_device_handle(&device, unsafe { vk::FenceCreateInfo::default().create(&device) }?);
 
         let allocator = Allocator::new(&AllocatorCreateDesc {
-            instance: (*instance).clone(),
+            instance: (**instance).clone(),
             device: (*device).clone(),
             physical_device: dev_info.phys_dev,
             debug_settings: Default::default(),
@@ -78,12 +70,10 @@ impl VulkanDevice {
         let transfer_fence = transfer_fence.take();
         let transfer_pool = transfer_pool.take();
         let device = device.take();
-        let surface = surface.take();
         let this = Self {
             #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
             debug_utils: instance.debug_utils_enabled.then(|| DebugUtils::new(&instance, &device)),
             instance,
-            surface: Mutex::new(surface),
             dev_info,
             device,
             queues: Mutex::new((graphics_queue, present_queue)),
@@ -114,24 +104,6 @@ impl VulkanDevice {
     /// Waits for all queues while excluding concurrent host submissions and presentation.
     pub fn device_wait_idle(&self) -> ash::prelude::VkResult<()> {
         self.with_queues(|_, _| unsafe { self.device.device_wait_idle() })
-    }
-
-    pub(crate) fn surface(&self) -> vk::SurfaceKHR {
-        let surface = *self.surface.lock().unwrap();
-        assert_ne!(surface, vk::SurfaceKHR::null(), "surface already destroyed");
-        surface
-    }
-
-    /// Destroy the surface early. Must be called while the window is still valid.
-    pub(crate) fn destroy_surface(&self) {
-        let mut guard = self.surface.lock().unwrap();
-        let surface = *guard;
-        if surface != vk::SurfaceKHR::null() {
-            unsafe {
-                self.instance.surface_utils.destroy_surface(surface, None);
-            }
-            *guard = vk::SurfaceKHR::null();
-        }
     }
 
     pub(crate) fn get_sampler(&self, mut params: SamplerOptions) -> VulkanResult<vk::Sampler> {
@@ -916,8 +888,6 @@ impl Drop for VulkanDevice {
             ManuallyDrop::drop(&mut self.allocator);
             self.device.destroy_command_pool(*self.onetime_pool.get_mut().unwrap(), None);
             self.device.destroy_fence(self.onetime_fence, None);
-            // surface should already be destroyed by VulkanEngine::drop, but handle it just in case
-            self.destroy_surface();
             self.device.destroy_device(None);
         }
     }
@@ -927,7 +897,6 @@ impl std::fmt::Debug for VulkanDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VulkanDevice")
             .field("instance", &self.instance)
-            .field("surface", &self.surface)
             .field("dev_info", &self.dev_info)
             .field("transfer_pool", &self.onetime_pool)
             .field("transfer_fence", &self.onetime_fence)

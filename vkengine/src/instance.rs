@@ -129,7 +129,10 @@ impl VulkanInstance {
         Ok((instance, debug_utils_enabled))
     }
 
-    pub fn create_surface<W>(&self, window: &W) -> VulkanResult<vk::SurfaceKHR>
+    /// # Safety
+    /// The window and display must remain valid until the returned surface is destroyed.
+    /// Both handles must refer to the same connection, and platform thread rules apply.
+    pub(crate) unsafe fn create_surface<W>(&self, window: &W) -> VulkanResult<vk::SurfaceKHR>
     where
         W: HasDisplayHandle + HasWindowHandle,
     {
