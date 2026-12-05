@@ -354,12 +354,7 @@ impl UiDrawResources<'_> {
                             .image_info(slice::from_ref(&image));
                         unsafe {
                             device.cmd_set_scissor(cmd_buffer, 0, &[scissor]);
-                            self.pipeline.layout().cmd_push_descriptor_set(
-                                cmd_buffer,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                0,
-                                slice::from_ref(&desc_writes),
-                            );
+                            recording.push_descriptor_set(0, slice::from_ref(&desc_writes))?;
                             device.cmd_draw_indexed(cmd_buffer, n_idx, 1, idx_offset, vert_offset, 0);
                         }
                     }

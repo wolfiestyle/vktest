@@ -562,7 +562,10 @@ impl<V: 'static> MeshDrawResources<'_, V> {
             recording.keep_alive(texture.storage.clone());
         }
         // All mesh pipelines use identical descriptor layouts and push constant ranges.
-        let layout = &self.pipelines[&first.pipeline_key()].layout;
+        let mut current_pipeline = first.pipeline_key();
+        let pipeline = &self.pipelines[&current_pipeline];
+        recording.bind_pipeline(pipeline)?;
+        let layout = &pipeline.layout;
         let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
             vk::FrontFace::CLOCKWISE
         } else {
@@ -583,9 +586,7 @@ impl<V: 'static> MeshDrawResources<'_, V> {
                 .extra_uv_buffer
                 .as_deref()
                 .map_or(light_buffer_info, VkBuffer::descriptor);
-            layout.cmd_push_descriptor_set(
-                cmd_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
+            recording.push_descriptor_set(
                 0,
                 &[
                     vk::WriteDescriptorSet::default()
@@ -613,15 +614,14 @@ impl<V: 'static> MeshDrawResources<'_, V> {
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(slice::from_ref(&extra_uv_buffer_info)),
                 ],
-            );
-            let mut current_pipeline = None;
+            )?;
             let mut current_cull_mode = None;
             for submesh in submeshes {
                 let key = submesh.pipeline_key();
-                if current_pipeline != Some(key) {
+                if current_pipeline != key {
                     let pipeline = &self.pipelines[&key];
                     recording.bind_pipeline(pipeline)?;
-                    current_pipeline = Some(key);
+                    current_pipeline = key;
                 }
                 let cull_mode = submesh.material_data.cull_mode();
                 if current_cull_mode != Some(cull_mode) {
@@ -1062,15 +1062,13 @@ impl SkyboxRenderer {
             let _label = self.device.command_label(cmd_buffer, c"Skybox", [0.2, 0.4, 0.6, 1.0]);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
-            self.pipeline.layout.cmd_push_descriptor_set(
-                cmd_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
+            recording.push_descriptor_set(
                 0,
                 &[vk::WriteDescriptorSet::default()
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(slice::from_ref(&cubemap.info))],
-            );
+            )?;
             self.pipeline.layout.cmd_push_constants(
                 cmd_buffer,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,

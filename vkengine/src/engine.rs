@@ -783,7 +783,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let vertices = Arc::new(engine.device.allocate_cpu_buffer(16, vk::BufferUsageFlags::VERTEX_BUFFER)?);
     let indices = Arc::new(engine.device.allocate_cpu_buffer(16, vk::BufferUsageFlags::INDEX_BUFFER)?);
     // These shaders require no descriptors, vertex attributes, or push constants.
-    let pipeline = Arc::new(unsafe {
+    let (pipeline, next_pipeline) = unsafe {
         use inline_spirv::inline_spirv;
 
         let shader = crate::Shader::new(
@@ -795,13 +795,23 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
                 glsl
             ),
         )?;
-        engine.overlay_context().build_pipeline(Pipeline::builder_graphics(&shader))?
-    });
+        let context = engine.overlay_context();
+        (
+            Arc::new(context.build_pipeline(Pipeline::builder_graphics(&shader))?),
+            Arc::new(context.build_pipeline(Pipeline::builder_graphics(&shader))?),
+        )
+    };
     let retained_vertices = Arc::downgrade(&vertices);
     let retained_indices = Arc::downgrade(&indices);
     let retained_pipeline = Arc::downgrade(&pipeline);
+    let retained_next_pipeline = Arc::downgrade(&next_pipeline);
     let mut recording = ring.begin_draw(&engine)?;
     assert_eq!(recording.command_buffer(), abandoned_buffer);
+    // SAFETY: The recorder has no bound pipeline, so it rejects the call before using the writes.
+    assert!(matches!(
+        unsafe { recording.push_descriptor_set(0, &[]) },
+        Err(VkError::InvalidArgument("bind a graphics pipeline before pushing descriptors"))
+    ));
     assert!(matches!(
         recording.bind_vertex_buffer(&indices, 0, 0),
         Err(VkError::InvalidArgument(_))
@@ -815,6 +825,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
         Err(VkError::InvalidArgument(_))
     ));
     recording.bind_pipeline(&pipeline)?;
+    recording.bind_pipeline(&next_pipeline)?;
     recording.bind_vertex_buffer(&vertices, 0, 0)?;
     recording.bind_index_buffer(&indices, 0, vk::IndexType::UINT32)?;
     let retained_slot = Arc::downgrade(recording.slot);
@@ -846,7 +857,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     ));
     assert!(foreign_recording.resources.is_empty());
     drop(foreign_recording);
-    drop((other_ring, other_engine, pipeline, vertices, indices));
+    drop((other_ring, other_engine, pipeline, next_pipeline, vertices, indices));
     let next = renderer.render(&engine, &cube)?;
     assert_ne!(delayed.cmd_buffer, next.cmd_buffer);
     assert!(engine.submit_draw_commands([next])?);
@@ -863,6 +874,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     assert!(storage.upgrade().is_some());
     assert!(retained_slot.upgrade().is_some());
     assert!(retained_pipeline.upgrade().is_some());
+    assert!(retained_next_pipeline.upgrade().is_some());
     assert!(retained_vertices.upgrade().is_some());
     assert!(retained_indices.upgrade().is_some());
     for _ in 0..QUEUE_DEPTH {
@@ -871,6 +883,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     assert!(storage.upgrade().is_none());
     assert!(retained_slot.upgrade().is_none());
     assert!(retained_pipeline.upgrade().is_none());
+    assert!(retained_next_pipeline.upgrade().is_none());
     assert!(retained_vertices.upgrade().is_none());
     assert!(retained_indices.upgrade().is_none());
 
@@ -933,6 +946,7 @@ impl CmdBufferRing {
         Ok(RecordingDrawCommands {
             slot,
             swapchain_generation: engine.swapchain_generation,
+            bound_pipeline: None,
             resources: Vec::new(),
         })
     }
@@ -1104,6 +1118,7 @@ impl OverlayContext<'_> {
 pub struct RecordingDrawCommands<'ring> {
     slot: &'ring mut Arc<CommandSlot>,
     swapchain_generation: u64,
+    bound_pipeline: Option<Arc<Pipeline>>,
     resources: Vec<Arc<dyn Send + Sync>>,
 }
 
@@ -1123,10 +1138,36 @@ impl RecordingDrawCommands<'_> {
         if pipeline.bind_point != vk::PipelineBindPoint::GRAPHICS {
             return Err(VkError::InvalidArgument("secondary draws require a graphics pipeline"));
         }
-        self.keep_alive(pipeline.clone());
+        if let Some(previous) = self.bound_pipeline.replace(pipeline.clone()) {
+            self.keep_alive(previous);
+        }
         // SAFETY: The guard exclusively owns the active graphics recording. The pipeline
         // has the correct device and bind point, and the payload will retain it and its layout.
         unsafe { pipeline.handle().cmd_bind(self.slot.buffer, vk::PipelineBindPoint::GRAPHICS) };
+        Ok(())
+    }
+
+    /// Pushes descriptors using the layout of the last pipeline bound through this recorder.
+    ///
+    /// # Safety
+    /// After binding a pipeline, `set` must be its push descriptor set and `writes` must satisfy
+    /// `vkCmdPushDescriptorSetKHR`. Retain the referenced resources through GPU completion
+    /// and synchronize their use.
+    pub unsafe fn push_descriptor_set(&mut self, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> VulkanResult<()> {
+        let pipeline = self
+            .bound_pipeline
+            .as_ref()
+            .ok_or(VkError::InvalidArgument("bind a graphics pipeline before pushing descriptors"))?;
+        if writes.is_empty() {
+            return Err(VkError::InvalidArgument("push descriptor writes must not be empty"));
+        }
+        // SAFETY: The recorder owns the active recording and retains the pipeline. The caller
+        // supplies valid writes and retains the descriptor resources.
+        unsafe {
+            pipeline
+                .layout()
+                .cmd_push_descriptor_set(self.slot.buffer, vk::PipelineBindPoint::GRAPHICS, set, writes)
+        };
         Ok(())
     }
 
@@ -1187,6 +1228,9 @@ impl RecordingDrawCommands<'_> {
         // SAFETY: The ring started recording this buffer and remains exclusively borrowed.
         unsafe { self.slot.pool.device().end_command_buffer(cmd_buffer) }
             .describe_err("Failed to end recording secondary command buffer")?;
+        if let Some(pipeline) = self.bound_pipeline.take() {
+            self.keep_alive(pipeline);
+        }
         self.resources.push(self.slot.clone());
         Ok(DrawPayload {
             cmd_buffer,
