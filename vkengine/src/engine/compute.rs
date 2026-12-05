@@ -1,6 +1,7 @@
 use super::{CmdBufferRing, CommandSlot, VulkanEngine};
+use crate::device::ComputeRecording;
 use crate::types::ErrorDescription;
-use crate::{ComputePipelineBuilder, Pipeline, Texture, VkError, VulkanDevice, VulkanResult};
+use crate::{ComputePipelineBuilder, Pipeline, Texture, VulkanDevice, VulkanResult};
 use ash::vk;
 use std::slice;
 use std::sync::Arc;
@@ -33,8 +34,8 @@ impl ComputeContext<'_> {
 /// Dropping the recorder without finishing abandons the pass.
 #[must_use = "finish the recording to submit the compute pass"]
 pub struct ComputeCommands<'ring> {
-    slot: &'ring mut Arc<CommandSlot>,
-    pipeline_bound: bool,
+    slot: &'ring Arc<CommandSlot>,
+    recording: ComputeRecording<'ring>,
     resources: Vec<Arc<dyn Send + Sync>>,
 }
 
@@ -46,9 +47,12 @@ impl<'ring> ComputeCommands<'ring> {
             .inheritance_info(&inheritance);
         // SAFETY: The ring reset this secondary slot and remains exclusively borrowed.
         unsafe { slot.pool.device().begin_command_buffer(slot.buffer, &info) }.describe_err("Failed to begin compute recording")?;
+        // SAFETY: The exclusive ring borrow covers this active recording, which began
+        // outside rendering on the engine's compute-capable queue family.
+        let recording = unsafe { ComputeRecording::new(slot.pool.device(), slot.buffer) };
         Ok(Self {
             slot,
-            pipeline_bound: false,
+            recording,
             resources: Vec::new(),
         })
     }
@@ -63,18 +67,23 @@ impl<'ring> ComputeCommands<'ring> {
 
     /// Binds a compute pipeline from this device and retains it through GPU completion.
     pub fn bind_pipeline(&mut self, pipeline: &Arc<Pipeline>) -> VulkanResult<()> {
-        if !Arc::ptr_eq(self.slot.pool.device(), pipeline.handle().device()) {
-            return Err(VkError::InvalidArgument("compute pipeline belongs to another device"));
-        }
-        if pipeline.bind_point != vk::PipelineBindPoint::COMPUTE {
-            return Err(VkError::InvalidArgument("compute passes require a compute pipeline"));
-        }
+        // SAFETY: The caller's Arc keeps the pipeline alive for recording the bind. The
+        // payload retains a clone for subsequent execution.
+        unsafe { self.recording.bind_pipeline(pipeline) }?;
         self.keep_alive(pipeline.clone());
-        // SAFETY: The guard owns the active compute recording. The pipeline has the correct
-        // device and bind point, and the payload will retain it and its layout.
-        unsafe { pipeline.handle().cmd_bind(self.slot.buffer, vk::PipelineBindPoint::COMPUTE) };
-        self.pipeline_bound = true;
         Ok(())
+    }
+
+    /// Pushes descriptors using the layout of the last pipeline bound through this recorder.
+    ///
+    /// # Safety
+    /// After binding a pipeline, `set` must be its push descriptor set and `writes` must satisfy
+    /// `vkCmdPushDescriptorSetKHR`. Retain the referenced resources through GPU completion
+    /// and synchronize their use.
+    pub unsafe fn push_descriptor_set(&mut self, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> VulkanResult<()> {
+        // SAFETY: The recorder retains the pipeline. The caller guarantees the descriptor writes
+        // and their resources are valid.
+        unsafe { self.recording.push_descriptor_set(set, writes) }
     }
 
     /// Records a dispatch using the currently bound compute pipeline.
@@ -87,22 +96,8 @@ impl<'ring> ComputeCommands<'ring> {
     /// image layout transitions are the caller's responsibility. Do not use swapchain images
     /// from the pre-scene pass because it can execute before the image-acquire wait stage.
     pub unsafe fn dispatch(&mut self, groups: [u32; 3]) -> VulkanResult<()> {
-        if !self.pipeline_bound {
-            return Err(VkError::InvalidArgument("bind a compute pipeline before dispatch"));
-        }
-        let device = self.slot.pool.device();
-        if groups
-            .iter()
-            .zip(device.dev_info().max_compute_work_group_count)
-            .any(|(&count, limit)| count > limit)
-        {
-            return Err(VkError::InvalidArgument("compute dispatch exceeds the workgroup count limit"));
-        }
-        let [x, y, z] = groups;
-        // SAFETY: This is an exclusive compute recording outside rendering, group counts are
-        // within device limits, and the caller provides valid shader resources and synchronization.
-        unsafe { device.cmd_dispatch(self.slot.buffer, x, y, z) };
-        Ok(())
+        // SAFETY: The caller provides valid shader resources and synchronization.
+        unsafe { self.recording.dispatch(groups) }
     }
 
     /// Retains a resource through GPU completion or until the unsubmitted pass is dropped.

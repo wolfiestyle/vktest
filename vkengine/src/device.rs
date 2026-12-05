@@ -16,6 +16,9 @@ use std::mem::{size_of, size_of_val};
 use std::slice;
 use std::sync::{Arc, Mutex};
 
+mod compute;
+pub(crate) use compute::ComputeRecording;
+
 const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
 const IMAGE_ATTACHMENT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
@@ -807,6 +810,14 @@ pub(crate) struct TransferCommands<'a> {
 impl TransferCommands<'_> {
     pub(crate) fn buffer(&self) -> vk::CommandBuffer {
         self.buffer
+    }
+
+    /// # Safety
+    /// Keep this recording outside rendering and video coding scopes while using the recorder.
+    pub(crate) unsafe fn compute(&mut self) -> ComputeRecording<'_> {
+        // SAFETY: This guard holds the pool lock and owns the active recording on the
+        // graphics and compute queue family. The caller keeps it outside rendering.
+        unsafe { ComputeRecording::new(self.device, self.buffer) }
     }
 
     /// Submits the transfer and waits before returning to the caller that owns its resources.

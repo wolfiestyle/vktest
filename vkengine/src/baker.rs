@@ -200,16 +200,16 @@ impl Baker {
             None,
             Some("Irradiance map"),
         )?;
-        let commands = self.device.begin_one_time_commands()?;
+        let mut commands = self.device.begin_one_time_commands()?;
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
+        // SAFETY: This bake records outside rendering and keeps the pipeline and images live until the wait.
         unsafe {
-            self.irrmap_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
-            self.irrmap_pipeline.layout.cmd_push_descriptor_set(
-                cmd_buffer,
-                vk::PipelineBindPoint::COMPUTE,
+            let mut compute = commands.compute();
+            compute.bind_pipeline(&self.irrmap_pipeline)?;
+            compute.push_descriptor_set(
                 0,
                 &[
                     vk::WriteDescriptorSet::default()
@@ -221,8 +221,8 @@ impl Baker {
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(slice::from_ref(&irrmap.info)),
                 ],
-            );
-            self.device.cmd_dispatch(cmd_buffer, IRRMAP_WG, IRRMAP_WG, 6);
+            )?;
+            compute.dispatch([IRRMAP_WG, IRRMAP_WG, 6])?;
         }
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
@@ -262,22 +262,22 @@ impl Baker {
                 unsafe { prefmap.image().create_view_subresource(vk::ImageViewType::CUBE, range) }
             })
             .collect::<VulkanResult<Vec<_>>>()?;
-        let commands = self.device.begin_one_time_commands()?;
+        let mut commands = self.device.begin_one_time_commands()?;
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
+        // SAFETY: The pipeline and mip views live through the wait. Each dispatch writes its own mip.
         unsafe {
-            self.prefilter_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
-            self.prefilter_pipeline.layout.cmd_push_descriptor_set(
-                cmd_buffer,
-                vk::PipelineBindPoint::COMPUTE,
+            let mut compute = commands.compute();
+            compute.bind_pipeline(&self.prefilter_pipeline)?;
+            compute.push_descriptor_set(
                 0,
                 &[vk::WriteDescriptorSet::default()
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(slice::from_ref(&cubemap.info))],
-            );
+            )?;
             let mut wg_size = PREFILTERED_WG;
             for (level, view) in (0..PREFILTERED_MIP_LEVELS).zip(&mip_views) {
                 let mip_info = vk::DescriptorImageInfo {
@@ -287,16 +287,14 @@ impl Baker {
                 self.prefilter_pipeline
                     .layout
                     .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&level));
-                self.prefilter_pipeline.layout.cmd_push_descriptor_set(
-                    cmd_buffer,
-                    vk::PipelineBindPoint::COMPUTE,
+                compute.push_descriptor_set(
                     0,
                     &[vk::WriteDescriptorSet::default()
                         .dst_binding(1)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(slice::from_ref(&mip_info))],
-                );
-                self.device.cmd_dispatch(cmd_buffer, wg_size, wg_size, 6);
+                )?;
+                compute.dispatch([wg_size, wg_size, 6])?;
                 wg_size = 1.max(wg_size / 2);
             }
         }
@@ -316,23 +314,23 @@ impl Baker {
             ..Default::default()
         };
         let mut brdf_lut = Texture::new_empty_with_name(&self.device, params, vk::ImageCreateFlags::empty(), None, Some("BRDF lut"))?;
-        let commands = self.device.begin_one_time_commands()?;
+        let mut commands = self.device.begin_one_time_commands()?;
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
+        // SAFETY: The initialized storage image and pipeline remain live until the wait.
         unsafe {
-            self.brdf_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
-            self.brdf_pipeline.layout.cmd_push_descriptor_set(
-                cmd_buffer,
-                vk::PipelineBindPoint::COMPUTE,
+            let mut compute = commands.compute();
+            compute.bind_pipeline(&self.brdf_pipeline)?;
+            compute.push_descriptor_set(
                 0,
                 &[vk::WriteDescriptorSet::default()
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .image_info(slice::from_ref(&brdf_lut.info))],
-            );
-            self.device.cmd_dispatch(cmd_buffer, BRDFLUT_WG, BRDFLUT_WG, 1);
+            )?;
+            compute.dispatch([BRDFLUT_WG, BRDFLUT_WG, 1])?;
         }
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
@@ -366,18 +364,18 @@ impl Baker {
             None,
             Some("Cubemap image"),
         )?;
-        let commands = self.device.begin_one_time_commands()?;
+        let mut commands = self.device.begin_one_time_commands()?;
         let cmd_buffer = commands.buffer();
         let label = self
             .device
             .command_label(cmd_buffer, c"Convert HDR panorama to cubemap", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
+        // SAFETY: The panorama and storage image match the shader and remain live through the wait.
         unsafe {
-            self.eq2cube_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
-            self.eq2cube_pipeline.layout.cmd_push_descriptor_set(
-                cmd_buffer,
-                vk::PipelineBindPoint::COMPUTE,
+            let mut compute = commands.compute();
+            compute.bind_pipeline(&self.eq2cube_pipeline)?;
+            compute.push_descriptor_set(
                 0,
                 &[
                     vk::WriteDescriptorSet::default()
@@ -389,9 +387,9 @@ impl Baker {
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(slice::from_ref(&cubemap.info)),
                 ],
-            );
+            )?;
             let wg_size = size.div_ceil(EQ2CUBE_WG_SIZE);
-            self.device.cmd_dispatch(cmd_buffer, wg_size, wg_size, 6);
+            compute.dispatch([wg_size, wg_size, 6])?;
         }
         if gen_mipmaps {
             // SAFETY: The transfer pool guard gives this bake exclusive access for recording.

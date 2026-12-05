@@ -32,8 +32,12 @@ fn rejects_incompatible_baker_and_skybox_textures() -> Result<(), Box<dyn std::e
     assert_eq!(panorama.info().sampler, vk::Sampler::null());
     let cube = baker.equirect_to_cubemap(&panorama, true, None)?;
     assert_eq!(cube.image().props().mip_levels, 2);
+    let irradiance = baker.generate_irradiance_map(&cube)?;
+    assert_eq!(irradiance.info().image_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     let prefiltered = baker.generate_prefilter_map(&cube)?;
     assert_eq!(prefiltered.info().image_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let brdf_lut = baker.generate_brdf_lut()?;
+    assert_eq!(brdf_lut.info().image_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     skybox.render(&engine, &cube)?;
 
     assert!(matches!(baker.generate_irradiance_map(&panorama), Err(VkError::InvalidArgument(_))));

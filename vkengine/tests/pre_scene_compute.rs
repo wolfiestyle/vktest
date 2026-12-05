@@ -6,7 +6,7 @@ use std::slice;
 use std::sync::Arc;
 use vkengine::model::{ModelData, SceneData};
 use vkengine::scene::{Frame, FrameOutcome, SceneRenderer};
-use vkengine::{Camera, CmdBufferRing, CreateFromInfo, Pipeline};
+use vkengine::{Camera, CmdBufferRing, CreateFromInfo, Pipeline, VkError};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::EventLoopBuilderExtWindows as _;
 #[cfg(target_os = "linux")]
@@ -80,7 +80,6 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
         let mut commands = context.begin_compute(&mut ring)?;
         commands.keep_alive(layout.clone());
         commands.keep_alive(buffer.clone());
-        commands.bind_pipeline(&pipeline)?;
         let command_buffer = commands.command_buffer();
         let descriptor = buffer.descriptor();
         let write = vk::WriteDescriptorSet::default()
@@ -90,9 +89,12 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
         // SAFETY: The shader increments one initialized uint in the retained buffer. Frame submission places
         // a memory barrier between both passes, which each use a separate query slot.
         unsafe {
-            pipeline
-                .layout()
-                .cmd_push_descriptor_set(command_buffer, vk::PipelineBindPoint::COMPUTE, 0, &[write]);
+            assert!(matches!(
+                commands.push_descriptor_set(0, &[write]),
+                Err(VkError::InvalidArgument(_))
+            ));
+            commands.bind_pipeline(&pipeline)?;
+            commands.push_descriptor_set(0, &[write])?;
             commands.dispatch([1, 1, 1])?;
             if query == 1 {
                 let barrier = vk::MemoryBarrier::default()
