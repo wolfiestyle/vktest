@@ -20,7 +20,9 @@ pub use camera::CameraInput;
 pub use camera::{Camera, CameraController, CameraProjection};
 pub use create::{CreateFromInfo, VkOwned};
 pub use device::{CubeData, ImageData, TimelineSemaphore, VkBuffer, VkImage, VulkanDevice};
-pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, OverlayContext, RecordingCommands, SamplerOptions, UploadBuffer, VulkanEngine};
+pub use engine::{
+    CmdBufferRing, DrawPayload, MAX_LIGHTS, OverlayContext, RecordingDrawCommands, SamplerOptions, UploadBuffer, VulkanEngine,
+};
 pub use format::FormatInfo;
 pub use instance::{DeviceInfo, DeviceSelection, DeviceType};
 pub use pipeline::{ComputePipelineBuilder, GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};

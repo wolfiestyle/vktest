@@ -1048,6 +1048,10 @@ impl<P> MemoryObject<vk::Buffer, P> {
 }
 
 impl MemoryObject<vk::Buffer, BufferParams> {
+    pub(crate) fn index_offset_is_aligned(&self, offset: vk::DeviceSize, index_size: vk::DeviceSize) -> bool {
+        (self.memory.offset() + offset).is_multiple_of(index_size)
+    }
+
     /// Records a vertex buffer bind at one binding index.
     ///
     /// # Safety

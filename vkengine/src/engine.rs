@@ -754,8 +754,43 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let abandoned = ring.begin_draw(&engine)?;
     let abandoned_buffer = abandoned.command_buffer();
     drop(abandoned);
-    let recording = ring.begin_draw(&engine)?;
+    let vertices = Arc::new(engine.device.allocate_cpu_buffer(16, vk::BufferUsageFlags::VERTEX_BUFFER)?);
+    let indices = Arc::new(engine.device.allocate_cpu_buffer(16, vk::BufferUsageFlags::INDEX_BUFFER)?);
+    // These shaders require no descriptors, vertex attributes, or push constants.
+    let pipeline = Arc::new(unsafe {
+        use inline_spirv::inline_spirv;
+
+        let shader = crate::Shader::new(
+            engine.device(),
+            inline_spirv!("#version 450\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }", vert, glsl),
+            inline_spirv!(
+                "#version 450\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(1); }",
+                frag,
+                glsl
+            ),
+        )?;
+        engine.overlay_context().build_pipeline(Pipeline::builder_graphics(&shader))?
+    });
+    let retained_vertices = Arc::downgrade(&vertices);
+    let retained_indices = Arc::downgrade(&indices);
+    let retained_pipeline = Arc::downgrade(&pipeline);
+    let mut recording = ring.begin_draw(&engine)?;
     assert_eq!(recording.command_buffer(), abandoned_buffer);
+    assert!(matches!(
+        recording.bind_vertex_buffer(&indices, 0, 0),
+        Err(VkError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        recording.bind_vertex_buffer(&vertices, u32::MAX, 0),
+        Err(VkError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        recording.bind_index_buffer(&indices, 1, vk::IndexType::UINT32),
+        Err(VkError::InvalidArgument(_))
+    ));
+    recording.bind_pipeline(&pipeline)?;
+    recording.bind_vertex_buffer(&vertices, 0, 0)?;
+    recording.bind_index_buffer(&indices, 0, vk::IndexType::UINT32)?;
     let retained_slot = Arc::downgrade(recording.slot);
     let recorded = recording.finish()?;
     let replacement = ring.begin_draw(&engine)?;
@@ -767,6 +802,25 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let storage = Arc::downgrade(&cube.storage);
     let mut renderer = crate::SkyboxRenderer::new(&engine)?;
     let delayed = renderer.render(&engine, &cube)?;
+    let other_window = events.create_window(Window::default_attributes().with_visible(false))?;
+    let other_engine = VulkanEngine::new(Arc::new(other_window), "Foreign binding device", Default::default())?;
+    let mut other_ring = CmdBufferRing::new(other_engine.device())?;
+    let mut foreign_recording = other_ring.begin_draw(&other_engine)?;
+    assert!(matches!(
+        foreign_recording.bind_pipeline(&pipeline),
+        Err(VkError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        foreign_recording.bind_vertex_buffer(&vertices, 0, 0),
+        Err(VkError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        foreign_recording.bind_index_buffer(&indices, 0, vk::IndexType::UINT32),
+        Err(VkError::InvalidArgument(_))
+    ));
+    assert!(foreign_recording.resources.is_empty());
+    drop(foreign_recording);
+    drop((other_ring, other_engine, pipeline, vertices, indices));
     let next = renderer.render(&engine, &cube)?;
     assert_ne!(delayed.cmd_buffer, next.cmd_buffer);
     assert!(engine.submit_draw_commands([next])?);
@@ -782,11 +836,17 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     assert!(engine.submit_draw_commands([delayed, recorded])?);
     assert!(storage.upgrade().is_some());
     assert!(retained_slot.upgrade().is_some());
+    assert!(retained_pipeline.upgrade().is_some());
+    assert!(retained_vertices.upgrade().is_some());
+    assert!(retained_indices.upgrade().is_some());
     for _ in 0..QUEUE_DEPTH {
         assert!(engine.submit_draw_commands([])?);
     }
     assert!(storage.upgrade().is_none());
     assert!(retained_slot.upgrade().is_none());
+    assert!(retained_pipeline.upgrade().is_none());
+    assert!(retained_vertices.upgrade().is_none());
+    assert!(retained_indices.upgrade().is_none());
 
     // Exercise the timestamp-disabled frame path on the same device, even if it supports timing.
     engine.device.device_wait_idle()?;
@@ -840,7 +900,7 @@ impl CmdBufferRing {
         })
     }
 
-    pub(crate) fn begin_draw(&mut self, engine: &VulkanEngine) -> VulkanResult<RecordingCommands<'_>> {
+    pub(crate) fn begin_draw(&mut self, engine: &VulkanEngine) -> VulkanResult<RecordingDrawCommands<'_>> {
         let index = (engine.current_frame % self.slots.len() as u64) as usize;
         if !Arc::ptr_eq(self.slots[index].pool.device(), engine.device()) {
             return Err(VkError::InvalidArgument("command pool belongs to another device"));
@@ -856,7 +916,7 @@ impl CmdBufferRing {
             engine.device.reset_command_buffer(cmd_buffer, Default::default())?;
             engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         }
-        Ok(RecordingCommands {
+        Ok(RecordingDrawCommands {
             slot: &mut self.slots[index],
             swapchain_generation: engine.swapchain_generation,
             resources: Vec::new(),
@@ -1005,25 +1065,82 @@ impl OverlayContext<'_> {
     }
 
     /// Begin a managed secondary draw for this target.
-    pub fn begin_draw<'ring>(&self, ring: &'ring mut CmdBufferRing) -> VulkanResult<RecordingCommands<'ring>> {
+    pub fn begin_draw<'ring>(&self, ring: &'ring mut CmdBufferRing) -> VulkanResult<RecordingDrawCommands<'ring>> {
         ring.begin_draw(self.engine)
     }
 }
 
-/// A managed secondary command buffer that is still recording.
+/// A managed recording for secondary graphics commands executed inside dynamic rendering.
 /// Dropping it without finishing abandons the draw. The ring resets the slot before reusing it.
-pub struct RecordingCommands<'ring> {
+pub struct RecordingDrawCommands<'ring> {
     slot: &'ring mut Arc<CommandSlot>,
     swapchain_generation: u64,
     resources: Vec<Arc<dyn Send + Sync>>,
 }
 
-impl RecordingCommands<'_> {
+impl RecordingDrawCommands<'_> {
     /// Access the raw handle for Vulkan commands valid inside this rendering scope.
     /// Raw recording must preserve the guard's exclusive pool access and keep the buffer in
     /// its recording state. Retain every referenced resource through GPU completion.
     pub fn command_buffer(&self) -> vk::CommandBuffer {
         self.slot.buffer
+    }
+
+    /// Binds a graphics pipeline from this device and retains it through GPU completion.
+    pub fn bind_pipeline(&mut self, pipeline: &Arc<Pipeline>) -> VulkanResult<()> {
+        if !Arc::ptr_eq(self.slot.pool.device(), pipeline.handle().device()) {
+            return Err(VkError::InvalidArgument("pipeline belongs to another device"));
+        }
+        if pipeline.bind_point != vk::PipelineBindPoint::GRAPHICS {
+            return Err(VkError::InvalidArgument("secondary draws require a graphics pipeline"));
+        }
+        self.keep_alive(pipeline.clone());
+        // SAFETY: The guard exclusively owns the active graphics recording. The pipeline
+        // has the correct device and bind point, and the payload will retain it and its layout.
+        unsafe { pipeline.handle().cmd_bind(self.slot.buffer, vk::PipelineBindPoint::GRAPHICS) };
+        Ok(())
+    }
+
+    /// Binds a vertex buffer from this device and retains it through GPU completion.
+    pub fn bind_vertex_buffer(&mut self, buffer: &Arc<VkBuffer>, binding: u32, offset: vk::DeviceSize) -> VulkanResult<()> {
+        let device = self.slot.pool.device();
+        if !Arc::ptr_eq(device, buffer.device()) {
+            return Err(VkError::InvalidArgument("vertex buffer belongs to another device"));
+        }
+        if !buffer.props().usage.contains(vk::BufferUsageFlags::VERTEX_BUFFER) {
+            return Err(VkError::InvalidArgument("buffer lacks vertex buffer usage"));
+        }
+        if binding >= device.dev_info().max_vertex_input_bindings || offset >= buffer.size() {
+            return Err(VkError::InvalidArgument("vertex buffer binding or offset is out of range"));
+        }
+        self.keep_alive(buffer.clone());
+        // SAFETY: The guard exclusively owns the active recording. The buffer device, usage,
+        // binding, and offset were checked, and the payload will retain the buffer.
+        unsafe { buffer.cmd_bind_vertex(self.slot.buffer, binding, offset) };
+        Ok(())
+    }
+
+    /// Binds a buffer of 16-bit or 32-bit indices from this device and retains it through GPU completion.
+    pub fn bind_index_buffer(&mut self, buffer: &Arc<VkBuffer>, offset: vk::DeviceSize, index_type: vk::IndexType) -> VulkanResult<()> {
+        if !Arc::ptr_eq(self.slot.pool.device(), buffer.device()) {
+            return Err(VkError::InvalidArgument("index buffer belongs to another device"));
+        }
+        if !buffer.props().usage.contains(vk::BufferUsageFlags::INDEX_BUFFER) {
+            return Err(VkError::InvalidArgument("buffer lacks index buffer usage"));
+        }
+        let index_size = match index_type {
+            vk::IndexType::UINT16 => 2,
+            vk::IndexType::UINT32 => 4,
+            _ => return Err(VkError::InvalidArgument("unsupported index type")),
+        };
+        if offset >= buffer.size() || !buffer.index_offset_is_aligned(offset, index_size) {
+            return Err(VkError::InvalidArgument("index buffer offset is out of range or misaligned"));
+        }
+        self.keep_alive(buffer.clone());
+        // SAFETY: The guard exclusively owns the active recording. The buffer device, usage,
+        // offset, and index type were checked, and the payload will retain the buffer.
+        unsafe { buffer.cmd_bind_index(self.slot.buffer, offset, index_type) };
+        Ok(())
     }
 
     /// Retain a resource through GPU completion, or until an unsubmitted draw is dropped.

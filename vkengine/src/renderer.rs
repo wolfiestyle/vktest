@@ -1,6 +1,6 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkBuffer, VulkanDevice};
-use crate::engine::{CmdBufferRing, DrawPayload, RecordingCommands, UploadBuffer, VulkanEngine};
+use crate::engine::{CmdBufferRing, DrawPayload, RecordingDrawCommands, UploadBuffer, VulkanEngine};
 use crate::format::FormatInfo;
 use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 use crate::texture::Texture;
@@ -252,9 +252,9 @@ impl MeshPipelineCache {
 
 #[derive(Debug)]
 pub(crate) struct MeshGeometry<V> {
-    vertex_buffer: VkBuffer,
-    index_buffer: VkBuffer,
-    extra_uv_buffer: Option<VkBuffer>,
+    vertex_buffer: Arc<VkBuffer>,
+    index_buffer: Arc<VkBuffer>,
+    extra_uv_buffer: Option<Arc<VkBuffer>>,
     index_type: vk::IndexType,
     _vertex_type: PhantomData<fn() -> V>,
 }
@@ -273,12 +273,14 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
         let extra_uv_buffer = if extra_uvs.is_empty() {
             None
         } else {
-            Some(device.create_buffer_from_data(extra_uvs, vk::BufferUsageFlags::STORAGE_BUFFER)?)
+            Some(Arc::new(
+                device.create_buffer_from_data(extra_uvs, vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            ))
         };
 
         Ok(Arc::new(Self {
-            vertex_buffer,
-            index_buffer,
+            vertex_buffer: Arc::new(vertex_buffer),
+            index_buffer: Arc::new(index_buffer),
             extra_uv_buffer,
             index_type: I::VK_INDEX_TYPE,
             _vertex_type: PhantomData,
@@ -511,7 +513,7 @@ impl<V: VertexInput> MeshRenderer<V> {
     /// The guard must be recording on this engine and retain the material resources before submission.
     #[cfg(feature = "scene")]
     pub(crate) unsafe fn record_draws<'a>(
-        &self, engine: &VulkanEngine, recording: &mut RecordingCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
         irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<()>
     where
@@ -534,7 +536,7 @@ impl<V: 'static> MeshDrawResources<'_, V> {
     /// The draws must satisfy the mesh renderer's safety contract. The resources must be
     /// prepared for this frame and the guard must be recording on the supplied engine.
     unsafe fn record<'a>(
-        &self, engine: &VulkanEngine, recording: &mut RecordingCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
         irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<()> {
         let mut submeshes = submeshes.into_iter().peekable();
@@ -549,7 +551,11 @@ impl<V: 'static> MeshDrawResources<'_, V> {
             return Err(VkError::InvalidArgument("mesh draw resources belong to another device"));
         }
         let cmd_buffer = recording.command_buffer();
-        recording.keep_alive(self.geometry.clone());
+        recording.bind_vertex_buffer(&self.geometry.vertex_buffer, 0, 0)?;
+        recording.bind_index_buffer(&self.geometry.index_buffer, 0, self.geometry.index_type)?;
+        if let Some(buffer) = &self.geometry.extra_uv_buffer {
+            recording.keep_alive(buffer.clone());
+        }
         recording.keep_alive(self.uniforms.clone());
         recording.keep_alive(engine.light_buffer.shared_buffer(engine.get_current_frame()).clone());
         for texture in [irrmap, prefmap, brdf_lut] {
@@ -575,7 +581,7 @@ impl<V: 'static> MeshDrawResources<'_, V> {
             let extra_uv_buffer_info = self
                 .geometry
                 .extra_uv_buffer
-                .as_ref()
+                .as_deref()
                 .map_or(light_buffer_info, VkBuffer::descriptor);
             layout.cmd_push_descriptor_set(
                 cmd_buffer,
@@ -608,17 +614,13 @@ impl<V: 'static> MeshDrawResources<'_, V> {
                         .buffer_info(slice::from_ref(&extra_uv_buffer_info)),
                 ],
             );
-            self.geometry.vertex_buffer.cmd_bind_vertex(cmd_buffer, 0, 0);
-            self.geometry.index_buffer.cmd_bind_index(cmd_buffer, 0, self.geometry.index_type);
-
             let mut current_pipeline = None;
             let mut current_cull_mode = None;
             for submesh in submeshes {
                 let key = submesh.pipeline_key();
                 if current_pipeline != Some(key) {
                     let pipeline = &self.pipelines[&key];
-                    recording.keep_alive(pipeline.clone());
-                    pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
+                    recording.bind_pipeline(pipeline)?;
                     current_pipeline = Some(key);
                 }
                 let cull_mode = submesh.material_data.cull_mode();
@@ -1044,7 +1046,7 @@ impl SkyboxRenderer {
         self.rebuild_pipeline(engine)?;
         let mut recording = self.cmd_buffers.begin_draw(engine)?;
         recording.keep_alive(cubemap.storage.clone());
-        recording.keep_alive(self.pipeline.clone());
+        recording.bind_pipeline(&self.pipeline)?;
         let cmd_buffer = recording.command_buffer();
 
         let far_depth = if engine.reverse_depth { 0.0 } else { 1.0 };
@@ -1058,7 +1060,6 @@ impl SkyboxRenderer {
         };
         unsafe {
             let _label = self.device.command_label(cmd_buffer, c"Skybox", [0.2, 0.4, 0.6, 1.0]);
-            self.pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
             self.pipeline.layout.cmd_push_descriptor_set(

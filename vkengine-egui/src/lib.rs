@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vkengine::scene::{Overlay, OverlayContext};
 use vkengine::{
-    CmdBufferRing, CreateFromInfo, DrawPayload, FormatInfo, GraphicsPipelineTarget, ImageData, Pipeline, PipelineMode, RecordingCommands,
-    Shader, Texture, TextureOptions, UploadBuffer, VertexInput, VkBuffer, VkError, VkOwned, VulkanDevice, VulkanResult,
+    CmdBufferRing, CreateFromInfo, DrawPayload, FormatInfo, GraphicsPipelineTarget, ImageData, Pipeline, PipelineMode,
+    RecordingDrawCommands, Shader, Texture, TextureOptions, UploadBuffer, VertexInput, VkBuffer, VkError, VkOwned, VulkanDevice,
+    VulkanResult,
 };
 use winit::event::WindowEvent;
 use winit::window::Window;
@@ -160,7 +161,7 @@ impl EguiOverlay {
             scale: self.context.pixels_per_point(),
             total_vert_size: self.total_vert_size,
         };
-        resources.build_draw_commands(&mut recording, context);
+        resources.build_draw_commands(&mut recording, context)?;
         let payload = recording.finish()?;
         if self.textures_to_free.is_empty() {
             return Ok(payload);
@@ -307,17 +308,13 @@ struct UiDrawResources<'a> {
 }
 
 impl UiDrawResources<'_> {
-    fn build_draw_commands(&self, recording: &mut RecordingCommands<'_>, context: &OverlayContext<'_>) {
+    fn build_draw_commands(&self, recording: &mut RecordingDrawCommands<'_>, context: &OverlayContext<'_>) -> VulkanResult<()> {
         let cmd_buffer = recording.command_buffer();
-        recording.keep_alive(self.pipeline.clone());
-        recording.keep_alive(self.buffer.clone());
         let device = context.device();
         // SAFETY: The recorder owns the slot and the label drops before recording ends.
         let _label = unsafe { device.begin_command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]) };
+        recording.bind_pipeline(self.pipeline)?;
         unsafe {
-            self.pipeline.handle().cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
-            self.buffer.cmd_bind_vertex(cmd_buffer, 0, 0);
-            self.buffer.cmd_bind_index(cmd_buffer, self.total_vert_size, vk::IndexType::UINT32);
             device.cmd_set_viewport(cmd_buffer, 0, &[context.viewport()]);
         }
         let extent = context.extent();
@@ -332,6 +329,7 @@ impl UiDrawResources<'_> {
                 .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&constants));
         }
 
+        let mut buffers_bound = false;
         let mut vert_offset = 0;
         let mut idx_offset = 0;
         for prim in self.primitives {
@@ -339,7 +337,14 @@ impl UiDrawResources<'_> {
                 Primitive::Mesh(mesh) => {
                     let n_vert = mesh.vertices.len() as i32;
                     let n_idx = mesh.indices.len() as u32;
-                    if let Some(scissor) = scissor_rect(prim.clip_rect, self.scale, extent) {
+                    if n_idx != 0
+                        && let Some(scissor) = scissor_rect(prim.clip_rect, self.scale, extent)
+                    {
+                        if !buffers_bound {
+                            recording.bind_vertex_buffer(self.buffer, 0, 0)?;
+                            recording.bind_index_buffer(self.buffer, self.total_vert_size, vk::IndexType::UINT32)?;
+                            buffers_bound = true;
+                        }
                         let texture = self.textures.get(&mesh.texture_id).unwrap_or_else(|| context.default_texture());
                         recording.keep_texture_alive(texture);
                         let image = texture.info();
@@ -367,6 +372,7 @@ impl UiDrawResources<'_> {
                 }
             }
         }
+        Ok(())
     }
 }
 

@@ -46,6 +46,7 @@ impl GraphicsPipelineTarget {
 pub struct Pipeline {
     pub(crate) handle: VkOwned<vk::Pipeline>,
     pub(crate) layout: VkOwned<vk::PipelineLayout>,
+    pub(crate) bind_point: vk::PipelineBindPoint,
 }
 
 impl Pipeline {
@@ -376,7 +377,11 @@ impl<'a> GraphicsPipelineBuilder<'a> {
         // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
         let layout = unsafe { info.create_owned(&engine.device) }?;
         let handle = Pipeline::create_graphics_pipeline(engine, *layout, self)?;
-        Ok(Pipeline { handle, layout })
+        Ok(Pipeline {
+            handle,
+            layout,
+            bind_point: vk::PipelineBindPoint::GRAPHICS,
+        })
     }
 }
 
@@ -430,7 +435,11 @@ impl<'a> ComputePipelineBuilder<'a> {
         // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
         let layout = unsafe { info.create_owned(&engine.device) }?;
         let handle = Pipeline::create_compute_pipeline(engine, *layout, self)?;
-        Ok(Pipeline { handle, layout })
+        Ok(Pipeline {
+            handle,
+            layout,
+            bind_point: vk::PipelineBindPoint::COMPUTE,
+        })
     }
 }
 
