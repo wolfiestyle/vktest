@@ -1,4 +1,4 @@
-use crate::create::{CreateFromInfo, VkOwned};
+use crate::create::VkOwned;
 use crate::device::{ImageData, ImageParams, VkImage, VulkanDevice};
 use crate::engine::SamplerOptions;
 use crate::format::FormatInfo;
@@ -125,9 +125,8 @@ impl Texture {
             .map(|options| image.device().get_sampler(options))
             .transpose()?
             .unwrap_or_default();
-        let info = image.view_info(view_type, image.props().subresource_range()).components(mapping);
-        // SAFETY: The new image supplies the device, format and full view range.
-        let image_view = unsafe { info.create_owned(image.device()) }?;
+        // SAFETY: The view type and mapping match the uploaded image. Storage drops the view first.
+        let image_view = unsafe { image.create_view_swizzle(view_type, mapping) }?;
         Ok(Self {
             info: vk::DescriptorImageInfo {
                 sampler,
@@ -180,9 +179,8 @@ impl Texture {
             vk::ImageViewType::TYPE_2D
         };
         let sampler = sampler.map(|options| device.get_sampler(options)).transpose()?.unwrap_or_default();
-        let info = image.view_info(view_type, image.props().subresource_range());
-        // SAFETY: The view uses the newly allocated image, its format and its subresource range.
-        let image_view = unsafe { info.create_owned(device) }?;
+        // SAFETY: The view type matches the newly allocated image. Storage drops the view first.
+        let image_view = unsafe { image.create_view(view_type) }?;
         Ok(Self {
             info: vk::DescriptorImageInfo {
                 sampler,
@@ -230,8 +228,9 @@ impl Texture {
         // the graphics queue, and the update synchronizes prior uses there before returning
         // the image to shader-read layout.
         unsafe {
-            self.device()
-                .update_image_from_data(&self.storage.image, self.info.image_layout, pos, size, 0, ImageData::Single(data))
+            self.storage
+                .image
+                .update_from_data(self.info.image_layout, pos, size, 0, ImageData::Single(data))
         }?;
         self.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         Ok(())
@@ -245,13 +244,9 @@ impl Texture {
     pub unsafe fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, new_layout: vk::ImageLayout) {
         // SAFETY: The caller controls the recording and this texture owns the image and range.
         unsafe {
-            self.device().transition_image_layout(
-                cmd_buffer,
-                *self.storage.image,
-                self.storage.image.props().subresource_range(),
-                self.info.image_layout,
-                new_layout,
-            )
+            self.storage
+                .image
+                .cmd_transition_layout(cmd_buffer, self.info.image_layout, new_layout)
         };
         self.info.image_layout = new_layout;
     }

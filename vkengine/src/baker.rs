@@ -251,18 +251,15 @@ impl Baker {
         )?;
         let mip_views = (0..PREFILTERED_MIP_LEVELS)
             .map(|level| {
-                let info = prefmap.image().view_info(
-                    vk::ImageViewType::CUBE,
-                    vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: level,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 6,
-                    },
-                );
-                // SAFETY: The cube belongs to this device and the range fits its six layers and mip chain.
-                unsafe { info.create_owned(&self.device) }
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: level,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 6,
+                };
+                // SAFETY: The range fits the cube image, which outlives the views.
+                unsafe { prefmap.image().create_view_subresource(vk::ImageViewType::CUBE, range) }
             })
             .collect::<VulkanResult<Vec<_>>>()?;
         let commands = self.device.begin_one_time_commands()?;
@@ -400,7 +397,7 @@ impl Baker {
             // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
             unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
             unsafe {
-                self.device.generate_mipmaps(cmd_buffer, **cubemap.image(), params);
+                cubemap.image().cmd_generate_mipmaps(cmd_buffer);
             }
             cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         } else {

@@ -437,19 +437,13 @@ impl VulkanEngine {
                 (vk::AccessFlags::empty(), vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT),
             );
         }
-        self.device.image_reuse_barrier(
-            cmd_buffer,
-            self.swapchain.depth_image.as_ref().expect("missing depth image").handle(),
-            self.swapchain.depth_format,
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        );
-        if let Some(image) = &self.swapchain.msaa_image {
-            self.device.image_reuse_barrier(
-                cmd_buffer,
-                image.handle(),
-                self.swapchain.format,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            );
+        let depth_image = self.swapchain.depth_image.as_ref().expect("missing depth image");
+        // SAFETY: The command buffer is recording on the attachments' device and their contents are discarded.
+        unsafe {
+            depth_image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            if let Some(image) = &self.swapchain.msaa_image {
+                image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            }
         }
 
         let clear_color = clear_color.or_else(|| (self.scene_rect().extent != self.swapchain.extent).then_some([0.0, 0.0, 0.0, 1.0]));

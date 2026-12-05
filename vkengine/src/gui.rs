@@ -256,11 +256,11 @@ impl UiRenderer {
         payload.keep_alive(self.buffers.shared_buffer(self.local_frame).clone());
         let device = &*self.device;
         let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
-        let buffer = self.buffers[self.local_frame].handle();
+        let buffer = &self.buffers[self.local_frame];
         unsafe {
             self.pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
-            device.cmd_bind_vertex_buffers(cmd_buffer, 0, &[buffer], &[0]);
-            device.cmd_bind_index_buffer(cmd_buffer, buffer, self.total_vert_size, vk::IndexType::UINT32);
+            buffer.cmd_bind_vertex(cmd_buffer, 0, 0);
+            buffer.cmd_bind_index(cmd_buffer, self.total_vert_size, vk::IndexType::UINT32);
             device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
         }
         let scale = self.context.pixels_per_point();

@@ -23,14 +23,17 @@ fn rejects_incompatible_baker_and_skybox_textures() -> Result<(), Box<dyn std::e
     let faces = CubeData::from_array([pixels; 6]);
     let panorama = Texture::new(
         engine.device(),
-        UVec2::ONE,
+        UVec2::splat(2),
         vk::Format::R8G8B8A8_UNORM,
-        ImageData::Single(pixels),
+        ImageData::Single(&[255; 16]),
         None,
         Default::default(),
     )?;
     assert_eq!(panorama.info().sampler, vk::Sampler::null());
-    let cube = baker.equirect_to_cubemap(&panorama, false, None)?;
+    let cube = baker.equirect_to_cubemap(&panorama, true, None)?;
+    assert_eq!(cube.image().props().mip_levels, 2);
+    let prefiltered = baker.generate_prefilter_map(&cube)?;
+    assert_eq!(prefiltered.info().image_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     skybox.render(&engine, &cube)?;
 
     assert!(matches!(baker.generate_irradiance_map(&panorama), Err(VkError::InvalidArgument(_))));

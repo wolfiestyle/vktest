@@ -201,9 +201,8 @@ impl SwapchainState {
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
             MemoryLocation::GpuOnly,
         )?;
-        let info = image.view_info(vk::ImageViewType::TYPE_2D, image.props().subresource_range());
-        // SAFETY: The new single-layer color attachment supplies its format and range.
-        let mut imgview = unsafe { info.create_owned(&self.device) }?;
+        // SAFETY: The attachment is a single-layer 2D image and swapchain state drops its view first.
+        let mut imgview = unsafe { image.create_view(vk::ImageViewType::TYPE_2D) }?;
 
         image.set_debug_name("MSAA color image");
         imgview.set_debug_name("MSAA color image view");
@@ -230,9 +229,8 @@ impl SwapchainState {
             MemoryLocation::GpuOnly,
         )?;
 
-        let info = depth_image.view_info(vk::ImageViewType::TYPE_2D, depth_image.props().subresource_range());
-        // SAFETY: The new single-layer depth attachment supplies its format and aspect range.
-        let mut depth_imgview = unsafe { info.create_owned(&self.device) }?;
+        // SAFETY: The attachment is a single-layer 2D image and swapchain state drops its view first.
+        let mut depth_imgview = unsafe { depth_image.create_view(vk::ImageViewType::TYPE_2D) }?;
 
         depth_image.set_debug_name("Depth image");
         depth_imgview.set_debug_name("Depth image view");
