@@ -41,11 +41,8 @@ impl ModelResources {
         let mut desc_pool = unsafe { info.create_owned(device) }?;
         desc_pool.set_debug_name("Model materials pool");
         let layouts = vec![engine.pbr_desc_layout(); bindings.len()];
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(*desc_pool)
-            .set_layouts(&layouts);
-        // SAFETY: The fresh pool and all layouts belong to this device and the pool is exclusively accessed.
-        let material_desc = unsafe { info.create(device) }?;
+        // SAFETY: The layouts belong to the same device and the fresh pool is exclusively accessed.
+        let material_desc = unsafe { desc_pool.allocate_sets(&layouts) }?;
 
         let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
         let stride = transform_size.next_multiple_of(device.dev_info().min_uniform_buffer_offset_alignment);

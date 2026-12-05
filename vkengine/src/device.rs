@@ -939,6 +939,46 @@ impl std::ops::Deref for VulkanDevice {
     }
 }
 
+impl VkOwned<vk::Semaphore> {
+    /// Waits for this timeline semaphore to reach `value`.
+    ///
+    /// # Safety
+    /// This semaphore must have been created as a timeline semaphore, and `value`
+    /// must satisfy the Vulkan requirements for a timeline semaphore wait.
+    pub unsafe fn wait(&self, value: u64, timeout: u64) -> VulkanResult<()> {
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(slice::from_ref(self))
+            .values(slice::from_ref(&value));
+        unsafe { self.device().wait_semaphores(&info, timeout) }.describe_err("Failed waiting semaphore")
+    }
+}
+
+impl VkOwned<vk::CommandPool> {
+    /// # Safety
+    /// Synchronize host access to the pool and pass a valid level and nonzero count.
+    /// The returned buffers are valid only while they remain allocated from this pool.
+    pub unsafe fn allocate_buffers(&self, level: vk::CommandBufferLevel, count: u32) -> VulkanResult<Vec<vk::CommandBuffer>> {
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(**self)
+            .level(level)
+            .command_buffer_count(count);
+        unsafe { info.create(self.device()) }
+    }
+}
+
+impl VkOwned<vk::DescriptorPool> {
+    /// # Safety
+    /// Synchronize host access to the pool. The nonempty list of layouts must contain
+    /// live handles on this device valid for allocation from this pool. The returned
+    /// sets are valid only while they remain allocated from this pool.
+    pub unsafe fn allocate_sets(&self, layouts: &[vk::DescriptorSetLayout]) -> VulkanResult<Vec<vk::DescriptorSet>> {
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(**self)
+            .set_layouts(layouts);
+        unsafe { info.create(self.device()) }
+    }
+}
+
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         unsafe {

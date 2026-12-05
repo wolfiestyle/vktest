@@ -419,10 +419,10 @@ impl VulkanEngine {
                 .describe_err("Failed to begin recording command buffer")?;
         }
         let frame_label = self.device.command_label(cmd_buffer, c"Frame", [0.20, 0.35, 0.60, 1.0]);
-        let time_query = frame.time_query.as_deref().copied();
+        let time_query = frame.time_query.as_ref();
         if let Some(pool) = time_query {
             // SAFETY: This frame slot has completed its previous submission.
-            unsafe { self.device.cmd_reset_query_pool(cmd_buffer, pool, 0, 2) };
+            unsafe { pool.cmd_reset(cmd_buffer, 0, 2) };
         }
 
         // SAFETY: The primary command buffer is exclusively recording on this device,
@@ -464,8 +464,7 @@ impl VulkanEngine {
 
         unsafe {
             if let Some(pool) = time_query {
-                self.device
-                    .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 0);
+                pool.cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, 0);
             }
             {
                 let _rendering = self.device.command_label(cmd_buffer, c"Scene rendering", [0.25, 0.50, 0.65, 1.0]);
@@ -476,8 +475,7 @@ impl VulkanEngine {
                 self.device.cmd_end_rendering(cmd_buffer);
             }
             if let Some(pool) = time_query {
-                self.device
-                    .cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
+                pool.cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, 1);
             }
             self.device.transition_image_layout(
                 cmd_buffer,
@@ -616,14 +614,11 @@ impl VulkanEngine {
         frame.execute_on_finish();
 
         if frame.wait_frame != 0
-            && let Some(pool) = frame.time_query.as_deref()
+            && let Some(pool) = &frame.time_query
         {
             let mut query_data = [0u64; 2];
             // SAFETY: This slot's previous submission completed and wrote both queries.
-            let query_res = unsafe {
-                self.device
-                    .get_query_pool_results(*pool, 0, &mut query_data, vk::QueryResultFlags::TYPE_64)
-            };
+            let query_res = unsafe { pool.get_results(0, &mut query_data, vk::QueryResultFlags::TYPE_64) };
             if query_res.is_ok() {
                 self.gpu_time = elapsed_timestamp_ticks(query_data, self.device.dev_info().timestamp_valid_bits);
             }
@@ -800,12 +795,8 @@ impl CmdBufferRing {
         let mut pool = unsafe { info.create_owned(device) }?;
         pool.set_debug_name("CmdBufferRing pool");
         // we use N + 1 command buffers so we can write on them right away without waiting for the previous frame
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(*pool)
-            .level(level)
-            .command_buffer_count(QUEUE_DEPTH as u32 + 1);
-        // SAFETY: The freshly created pool belongs to this device and is exclusively accessed.
-        let buffers = unsafe { info.create(device) }?;
+        // SAFETY: The fresh pool is exclusively accessed and the level and count are valid.
+        let buffers = unsafe { pool.allocate_buffers(level, QUEUE_DEPTH as u32 + 1) }?;
         let buffers: [_; QUEUE_DEPTH + 1] = buffers.try_into().unwrap();
         let pool = Arc::new(pool);
         Ok(Self {
@@ -1016,8 +1007,30 @@ impl DrawPayload {
     }
 }
 
+impl VkOwned<vk::QueryPool> {
+    /// # Safety
+    /// The command buffer must be recording on this device. The query range and
+    /// synchronization must satisfy `vkCmdResetQueryPool`. Keep the pool alive through execution.
+    pub unsafe fn cmd_reset(&self, commands: vk::CommandBuffer, first: u32, count: u32) {
+        unsafe { self.device().cmd_reset_query_pool(commands, **self, first, count) };
+    }
+
+    /// # Safety
+    /// The command buffer must be recording on this device, and the query and stage
+    /// must satisfy `vkCmdWriteTimestamp`. Keep the pool alive through execution.
+    pub unsafe fn cmd_write_timestamp(&self, commands: vk::CommandBuffer, stage: vk::PipelineStageFlags, query: u32) {
+        unsafe { self.device().cmd_write_timestamp(commands, stage, **self, query) };
+    }
+
+    /// # Safety
+    /// The query range, data layout, flags and synchronization must satisfy
+    /// `vkGetQueryPoolResults`. Vulkan's writes must produce valid values of `T`.
+    pub unsafe fn get_results<T>(&self, first: u32, data: &mut [T], flags: vk::QueryResultFlags) -> ash::prelude::VkResult<()> {
+        unsafe { self.device().get_query_pool_results(**self, first, data, flags) }
+    }
+}
+
 struct FrameState {
-    device: Arc<VulkanDevice>,
     image_avail_sem: VkOwned<vk::Semaphore>, // present -> image acquired
     in_flight_sem: VkOwned<vk::Semaphore>,   // queue submit -> frame finished
     time_query: Option<VkOwned<vk::QueryPool>>,
@@ -1043,7 +1056,6 @@ impl FrameState {
         image_avail_sem.set_debug_name("Image available semaphore");
         in_flight_sem.set_debug_name("In-flight semaphore");
         Ok(Self {
-            device: Arc::clone(device),
             image_avail_sem,
             in_flight_sem,
             wait_frame: 0,
@@ -1053,20 +1065,14 @@ impl FrameState {
     }
 
     fn wait_for_completion(&self) -> VulkanResult<()> {
-        let wait_info = vk::SemaphoreWaitInfo::default()
-            .semaphores(slice::from_ref(&self.in_flight_sem))
-            .values(slice::from_ref(&self.wait_frame));
-        unsafe {
-            self.device
-                .wait_semaphores(&wait_info, u64::MAX)
-                .describe_err("Failed waiting semaphore")
-        }
+        // SAFETY: The in-flight semaphore is created as a timeline semaphore.
+        unsafe { self.in_flight_sem.wait(self.wait_frame, u64::MAX) }
     }
 
     fn execute_on_finish(&mut self) {
         for pl in self.payload.drain(..) {
             if let Some(f) = pl.on_frame_finish {
-                f(&self.device)
+                f(self.in_flight_sem.device())
             }
         }
     }

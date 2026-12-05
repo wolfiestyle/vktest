@@ -521,7 +521,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             payload.keep_alive(texture.storage.clone());
         }
         // All mesh pipelines use identical descriptor layouts and push constant ranges.
-        let layout = *self.pipelines[&first.pipeline_key()].layout;
+        let layout = &self.pipelines[&first.pipeline_key()].layout;
         let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
             vk::FrontFace::CLOCKWISE
         } else {
@@ -542,10 +542,9 @@ impl<V: VertexInput> MeshRenderer<V> {
                 .extra_uv_buffer
                 .as_ref()
                 .map_or(light_buffer_info, VkBuffer::descriptor);
-            self.device.pushdesc_fn().cmd_push_descriptor_set(
+            layout.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                layout,
                 0,
                 &[
                     vk::WriteDescriptorSet::default()
@@ -586,8 +585,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 if current_pipeline != Some(key) {
                     let pipeline = &self.pipelines[&key];
                     payload.keep_alive(pipeline.clone());
-                    self.device
-                        .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, ***pipeline);
+                    pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
                     current_pipeline = Some(key);
                 }
                 let cull_mode = submesh.material_data.cull_mode();
@@ -595,17 +593,15 @@ impl<V: VertexInput> MeshRenderer<V> {
                     self.device.cmd_set_cull_mode(cmd_buffer, cull_mode);
                     current_cull_mode = Some(cull_mode);
                 }
-                self.device.cmd_bind_descriptor_sets(
+                layout.cmd_bind_descriptor_sets(
                     cmd_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
-                    layout,
                     1,
                     slice::from_ref(&submesh.descriptor),
                     &[],
                 );
-                self.device.cmd_push_constants(
+                layout.cmd_push_constants(
                     cmd_buffer,
-                    layout,
                     vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&submesh.material_data),
@@ -1027,23 +1023,20 @@ impl SkyboxRenderer {
         };
         unsafe {
             let _label = self.device.command_label(cmd_buffer, c"Skybox", [0.2, 0.4, 0.6, 1.0]);
-            self.device
-                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **self.pipeline);
+            self.pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
-            self.device.pushdesc_fn().cmd_push_descriptor_set(
+            self.pipeline.layout.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                *self.pipeline.layout,
                 0,
                 &[vk::WriteDescriptorSet::default()
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(slice::from_ref(&cubemap.info))],
             );
-            self.device.cmd_push_constants(
+            self.pipeline.layout.cmd_push_constants(
                 cmd_buffer,
-                *self.pipeline.layout,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
                 bytemuck::bytes_of(&params),

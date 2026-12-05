@@ -2,7 +2,7 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::VulkanDevice;
 use crate::engine::VulkanEngine;
 use crate::swapchain::Swapchain;
-use crate::types::{VkError, VulkanResult};
+use crate::types::{ErrorDescription, VulkanResult};
 use crate::vertex::VertexInput;
 use ash::vk;
 use std::slice;
@@ -28,8 +28,83 @@ impl GraphicsPipelineTarget {
 }
 
 pub struct Pipeline {
-    handle: VkOwned<vk::Pipeline>,
+    pub(crate) handle: VkOwned<vk::Pipeline>,
     pub(crate) layout: VkOwned<vk::PipelineLayout>,
+}
+
+impl VkOwned<vk::Pipeline> {
+    /// # Safety
+    /// The command buffer must be recording on this device and the bind point must
+    /// be compatible with this pipeline. Keep the pipeline alive through execution.
+    pub unsafe fn cmd_bind(&self, commands: vk::CommandBuffer, bind_point: vk::PipelineBindPoint) {
+        unsafe { self.device().cmd_bind_pipeline(commands, bind_point, **self) };
+    }
+}
+
+impl VkOwned<vk::PipelineLayout> {
+    /// # Safety
+    /// The command buffer must be recording on this device. The sets, dynamic
+    /// offsets and their lifetimes must satisfy `vkCmdBindDescriptorSets`.
+    pub unsafe fn cmd_bind_descriptor_sets(
+        &self, commands: vk::CommandBuffer, bind_point: vk::PipelineBindPoint, first_set: u32, sets: &[vk::DescriptorSet], offsets: &[u32],
+    ) {
+        unsafe {
+            self.device()
+                .cmd_bind_descriptor_sets(commands, bind_point, **self, first_set, sets, offsets)
+        };
+    }
+
+    /// # Safety
+    /// The command buffer must be recording on this device. The set, writes and
+    /// referenced resources must satisfy `vkCmdPushDescriptorSetKHR`.
+    pub unsafe fn cmd_push_descriptor_set(
+        &self, commands: vk::CommandBuffer, bind_point: vk::PipelineBindPoint, set: u32, writes: &[vk::WriteDescriptorSet<'_>],
+    ) {
+        unsafe {
+            self.device()
+                .pushdesc_fn()
+                .cmd_push_descriptor_set(commands, bind_point, **self, set, writes)
+        };
+    }
+
+    /// # Safety
+    /// The command buffer must be recording on this device. The offset, data and
+    /// stages must match this layout's push constant ranges.
+    pub unsafe fn cmd_push_constants(&self, commands: vk::CommandBuffer, stages: vk::ShaderStageFlags, offset: u32, data: &[u8]) {
+        unsafe { self.device().cmd_push_constants(commands, **self, stages, offset, data) };
+    }
+}
+
+impl VkOwned<vk::PipelineCache> {
+    /// # Safety
+    /// The create info and all its handles must be valid for this device.
+    unsafe fn create_graphics_pipeline(&self, info: &vk::GraphicsPipelineCreateInfo<'_>) -> VulkanResult<VkOwned<vk::Pipeline>> {
+        let result = unsafe { self.device().create_graphics_pipelines(**self, slice::from_ref(info), None) };
+        unsafe { self.finish_pipeline_creation(result) }.describe_err("Error creating pipeline")
+    }
+
+    /// # Safety
+    /// The create info and all its handles must be valid for this device.
+    unsafe fn create_compute_pipeline(&self, info: &vk::ComputePipelineCreateInfo<'_>) -> VulkanResult<VkOwned<vk::Pipeline>> {
+        let result = unsafe { self.device().create_compute_pipelines(**self, slice::from_ref(info), None) };
+        unsafe { self.finish_pipeline_creation(result) }.describe_err("Error creating compute pipeline")
+    }
+
+    /// # Safety
+    /// The result must come from creating one pipeline on this cache's device.
+    unsafe fn finish_pipeline_creation(
+        &self, result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+    ) -> ash::prelude::VkResult<VkOwned<vk::Pipeline>> {
+        match result {
+            Ok(pipelines) => Ok(unsafe { VkOwned::from_raw(pipelines[0], self.device()) }),
+            Err((pipelines, err)) => {
+                for pipeline in pipelines {
+                    unsafe { self.device().destroy_pipeline(pipeline, None) };
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl Pipeline {
@@ -46,7 +121,6 @@ impl Pipeline {
     fn create_graphics_pipeline(
         engine: &VulkanEngine, layout: vk::PipelineLayout, params: GraphicsPipelineBuilder,
     ) -> VulkanResult<VkOwned<vk::Pipeline>> {
-        let device = &engine.device;
         let spec_info = vk::SpecializationInfo::default()
             .map_entries(params.spec_entries)
             .data(params.spec_data);
@@ -136,18 +210,7 @@ impl Pipeline {
             .layout(layout)
             .push_next(&mut pipeline_rendering_ci);
 
-        let pipeline = unsafe {
-            device
-                .create_graphics_pipelines(*engine.pipeline_cache, slice::from_ref(&pipeline_ci), None)
-                .map_err(|(pipelines, err)| {
-                    for pipeline in pipelines {
-                        device.destroy_pipeline(pipeline, None);
-                    }
-                    VkError::VulkanMsg("Error creating pipeline", err)
-                })?
-        };
-
-        Ok(unsafe { VkOwned::from_raw(pipeline[0], &engine.device) })
+        unsafe { engine.pipeline_cache.create_graphics_pipeline(&pipeline_ci) }
     }
 
     fn create_compute_pipeline(
@@ -164,19 +227,7 @@ impl Pipeline {
 
         let pipeline_ci = vk::ComputePipelineCreateInfo::default().stage(shader_stages_ci).layout(layout);
 
-        let pipeline = unsafe {
-            engine
-                .device
-                .create_compute_pipelines(*engine.pipeline_cache, slice::from_ref(&pipeline_ci), None)
-                .map_err(|(pipelines, err)| {
-                    for pipeline in pipelines {
-                        engine.device.destroy_pipeline(pipeline, None);
-                    }
-                    VkError::VulkanMsg("Error creating compute pipeline", err)
-                })?
-        };
-
-        Ok(unsafe { VkOwned::from_raw(pipeline[0], &engine.device) })
+        unsafe { engine.pipeline_cache.create_compute_pipeline(&pipeline_ci) }
     }
 }
 

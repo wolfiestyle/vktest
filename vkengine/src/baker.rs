@@ -206,12 +206,10 @@ impl Baker {
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         unsafe {
-            self.device
-                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.irrmap_pipeline);
-            self.device.pushdesc_fn().cmd_push_descriptor_set(
+            self.irrmap_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
+            self.irrmap_pipeline.layout.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                *self.irrmap_pipeline.layout,
                 0,
                 &[
                     vk::WriteDescriptorSet::default()
@@ -273,12 +271,10 @@ impl Baker {
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         unsafe {
-            self.device
-                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.prefilter_pipeline);
-            self.device.pushdesc_fn().cmd_push_descriptor_set(
+            self.prefilter_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
+            self.prefilter_pipeline.layout.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                *self.prefilter_pipeline.layout,
                 0,
                 &[vk::WriteDescriptorSet::default()
                     .dst_binding(0)
@@ -291,17 +287,12 @@ impl Baker {
                     image_view: **view,
                     ..prefmap.info
                 };
-                self.device.cmd_push_constants(
-                    cmd_buffer,
-                    *self.prefilter_pipeline.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&level),
-                );
-                self.device.pushdesc_fn().cmd_push_descriptor_set(
+                self.prefilter_pipeline
+                    .layout
+                    .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&level));
+                self.prefilter_pipeline.layout.cmd_push_descriptor_set(
                     cmd_buffer,
                     vk::PipelineBindPoint::COMPUTE,
-                    *self.prefilter_pipeline.layout,
                     0,
                     &[vk::WriteDescriptorSet::default()
                         .dst_binding(1)
@@ -334,12 +325,10 @@ impl Baker {
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         unsafe {
-            self.device
-                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.brdf_pipeline);
-            self.device.pushdesc_fn().cmd_push_descriptor_set(
+            self.brdf_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
+            self.brdf_pipeline.layout.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                *self.brdf_pipeline.layout,
                 0,
                 &[vk::WriteDescriptorSet::default()
                     .dst_binding(0)
@@ -388,12 +377,10 @@ impl Baker {
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
         unsafe {
-            self.device
-                .cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::COMPUTE, *self.eq2cube_pipeline);
-            self.device.pushdesc_fn().cmd_push_descriptor_set(
+            self.eq2cube_pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::COMPUTE);
+            self.eq2cube_pipeline.layout.cmd_push_descriptor_set(
                 cmd_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                *self.eq2cube_pipeline.layout,
                 0,
                 &[
                     vk::WriteDescriptorSet::default()

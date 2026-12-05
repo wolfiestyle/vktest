@@ -258,7 +258,7 @@ impl UiRenderer {
         let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
         let buffer = self.buffers[self.local_frame].handle();
         unsafe {
-            device.cmd_bind_pipeline(cmd_buffer, vk::PipelineBindPoint::GRAPHICS, **self.pipeline);
+            self.pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
             device.cmd_bind_vertex_buffers(cmd_buffer, 0, &[buffer], &[0]);
             device.cmd_bind_index_buffer(cmd_buffer, buffer, self.total_vert_size, vk::IndexType::UINT32);
             device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
@@ -271,13 +271,9 @@ impl UiRenderer {
             _unused: Default::default(),
         };
         unsafe {
-            device.cmd_push_constants(
-                cmd_buffer,
-                *self.pipeline.layout,
-                vk::ShaderStageFlags::VERTEX,
-                0,
-                bytemuck::bytes_of(&constants),
-            );
+            self.pipeline
+                .layout
+                .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&constants));
         }
 
         let mut vert_offset = 0;
@@ -296,10 +292,9 @@ impl UiRenderer {
                             .image_info(slice::from_ref(&texture.info));
                         unsafe {
                             device.cmd_set_scissor(cmd_buffer, 0, &[scissor]);
-                            device.pushdesc_fn().cmd_push_descriptor_set(
+                            self.pipeline.layout.cmd_push_descriptor_set(
                                 cmd_buffer,
                                 vk::PipelineBindPoint::GRAPHICS,
-                                *self.pipeline.layout,
                                 0,
                                 slice::from_ref(&desc_writes),
                             );
