@@ -1158,6 +1158,31 @@ impl RecordingDrawCommands<'_> {
         Ok(())
     }
 
+    /// Binds descriptor sets using the layout of the last pipeline bound through this recorder.
+    ///
+    /// # Safety
+    /// Once a pipeline has been bound, the sets must belong to its device and match its
+    /// layout starting at `first_set`. The sets and dynamic offsets must satisfy
+    /// `vkCmdBindDescriptorSets`. Retain the sets, their pools, and referenced resources
+    /// through GPU completion and synchronize their use.
+    pub unsafe fn bind_descriptor_sets(&mut self, first_set: u32, sets: &[vk::DescriptorSet], dynamic_offsets: &[u32]) -> VulkanResult<()> {
+        let pipeline = self
+            .bound_pipeline
+            .as_ref()
+            .ok_or(VkError::InvalidArgument("bind a graphics pipeline before binding descriptor sets"))?;
+        if sets.is_empty() {
+            return Err(VkError::InvalidArgument("descriptor sets must not be empty"));
+        }
+        // SAFETY: The active recorder retains the pipeline and its layout. The caller
+        // supplies compatible sets and offsets and retains their resources.
+        unsafe {
+            pipeline
+                .layout()
+                .cmd_bind_descriptor_sets(self.slot.buffer, vk::PipelineBindPoint::GRAPHICS, first_set, sets, dynamic_offsets)
+        };
+        Ok(())
+    }
+
     /// Pushes descriptors using the layout of the last pipeline bound through this recorder.
     ///
     /// # Safety

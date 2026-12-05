@@ -41,8 +41,9 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
         "#version 450
         layout(local_size_x = 1) in;
         layout(set = 0, binding = 0, std430) buffer Output { uint value; };
+        layout(set = 1, binding = 0, std140) uniform Input { uint addend; };
         layout(push_constant) uniform Params { layout(offset = 16) uint increment; };
-        void main() { value += increment; }",
+        void main() { value += increment + addend; }",
         comp,
         glsl
     );
@@ -54,20 +55,57 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
     let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
         .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
         .bindings(slice::from_ref(&binding));
+    let input_binding = binding.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC);
+    let input_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(slice::from_ref(&input_binding));
     let range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .offset(16)
         .size(size_of::<u32>() as u32);
     // SAFETY: The descriptor layout and push constant range match the shader's bindings.
-    let (layout, pipeline) = unsafe {
+    let (layout, input_layout, pipeline) = unsafe {
         let shader = vk::ShaderModuleCreateInfo::default().code(shader_code).create_owned(device)?;
         let layout = layout_info.create_owned(device)?;
+        let input_layout = input_layout_info.create_owned(device)?;
+        let layouts = [*layout, *input_layout];
         let builder = Pipeline::builder_compute(*shader)
-            .descriptor_layout(&layout)
+            .descriptor_layouts(&layouts)
             .push_constants(slice::from_ref(&range));
         let pipeline = context.build_pipeline(builder)?;
-        (Arc::new(layout), Arc::new(pipeline))
+        (Arc::new(layout), Arc::new(input_layout), Arc::new(pipeline))
     };
+    let word_size = size_of::<u32>() as u64;
+    let input_offset = u32::try_from(device.dev_info().min_uniform_buffer_offset_alignment.max(word_size))?;
+    let mut input = device.allocate_cpu_buffer(u64::from(input_offset) + word_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+    {
+        let mut mapped = input.map()?;
+        mapped.write_object(&0_u32, 0);
+        mapped.write_object(&20_u32, input_offset as usize / size_of::<u32>());
+    }
+    let pool_size = vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+        .descriptor_count(1);
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(slice::from_ref(&pool_size));
+    // SAFETY: The pool has space for the layout's single dynamic uniform descriptor.
+    // The descriptor's base offset and range are valid for the buffer.
+    let (input_pool, input_set) = unsafe {
+        let pool = pool_info.create_owned(device)?;
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(*pool)
+            .set_layouts(slice::from_ref(&**input_layout));
+        let set = info.create(device)?[0];
+        let input_descriptor = input.descriptor_slice(0, word_size);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .buffer_info(slice::from_ref(&input_descriptor));
+        device.update_descriptor_sets(&[write], &[]);
+        (Arc::new(pool), set)
+    };
+    let input = Arc::new(input);
+    let retained_input_pool = Arc::downgrade(&input_pool);
     let mut buffer = device.allocate_cpu_buffer(size_of::<u32>() as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
     buffer.map()?.write_object(&0_u32, 0);
     let buffer = Arc::new(buffer);
@@ -87,6 +125,9 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
     for query in 0..2 {
         let mut commands = context.begin_compute(&mut ring)?;
         commands.keep_alive(layout.clone());
+        commands.keep_alive(input_layout.clone());
+        commands.keep_alive(input_pool.clone());
+        commands.keep_alive(input.clone());
         commands.keep_alive(buffer.clone());
         let command_buffer = commands.command_buffer();
         let descriptor = buffer.descriptor();
@@ -94,17 +135,22 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(slice::from_ref(&descriptor));
-        // SAFETY: The shader increments one initialized uint in the retained buffer. Frame submission places
-        // a memory barrier between both passes, which each use a separate query slot.
+        // SAFETY: Both sets match the bound layout. The dynamic offset selects the second
+        // initialized uniform value. Frame submission synchronizes both passes' storage writes.
         unsafe {
             assert!(matches!(
                 commands.push_descriptor_set(0, &[write]),
                 Err(VkError::InvalidArgument(_))
             ));
+            assert!(matches!(
+                commands.bind_descriptor_sets(1, &[input_set], &[input_offset]),
+                Err(VkError::InvalidArgument("bind a compute pipeline before binding descriptor sets"))
+            ));
             commands.bind_pipeline(&pipeline)?;
-            assert!(matches!(commands.push_constant_block(&21_u64), Err(VkError::InvalidArgument(_))));
-            commands.push_constant_block(&21_u32)?;
+            assert!(matches!(commands.push_constant_block(&1_u64), Err(VkError::InvalidArgument(_))));
+            commands.push_constant_block(&1_u32)?;
             commands.push_descriptor_set(0, &[write])?;
+            commands.bind_descriptor_sets(1, &[input_set], &[input_offset])?;
             commands.dispatch([1, 1, 1])?;
             if query == 1 {
                 let barrier = vk::MemoryBarrier::default()
@@ -128,11 +174,12 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
         }
         passes.push(commands.finish()?);
     }
-    drop((ring, pipeline, layout, buffer));
+    drop((ring, pipeline, layout, buffer, input_layout, input_pool, input));
 
     assert_eq!(renderer.render_with_compute(frame(), passes)?, FrameOutcome::Presented);
     let buffer = retained_buffer.upgrade().expect("the submitted frame retains the storage buffer");
     assert!(retained_pipeline.upgrade().is_some());
+    assert!(retained_input_pool.upgrade().is_some());
     if let Some(pool) = &queries {
         renderer.device().device_wait_idle()?;
         let mut timestamps = [0_u64; 2];
@@ -145,6 +192,7 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
         assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
     }
     assert!(retained_pipeline.upgrade().is_none());
+    assert!(retained_input_pool.upgrade().is_none());
     let mut buffer = Arc::try_unwrap(buffer).expect("the completed frame released the storage buffer");
     let mut result = [0; size_of::<u32>()];
     // SAFETY: The buffer was initialized in host-coherent memory. The second pass made its

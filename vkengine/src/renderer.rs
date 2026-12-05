@@ -563,9 +563,7 @@ impl<V: 'static> MeshDrawResources<'_, V> {
         }
         // All mesh pipelines use identical descriptor layouts and push constant ranges.
         let mut current_pipeline = first.pipeline_key();
-        let pipeline = &self.pipelines[&current_pipeline];
-        recording.bind_pipeline(pipeline)?;
-        let layout = &pipeline.layout;
+        recording.bind_pipeline(&self.pipelines[&current_pipeline])?;
         let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
             vk::FrontFace::CLOCKWISE
         } else {
@@ -628,13 +626,7 @@ impl<V: 'static> MeshDrawResources<'_, V> {
                     self.device.cmd_set_cull_mode(cmd_buffer, cull_mode);
                     current_cull_mode = Some(cull_mode);
                 }
-                layout.cmd_bind_descriptor_sets(
-                    cmd_buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    1,
-                    slice::from_ref(&submesh.descriptor),
-                    &[],
-                );
+                recording.bind_descriptor_sets(1, slice::from_ref(&submesh.descriptor), &[])?;
                 recording.push_constant_block(&submesh.material_data)?;
                 // SAFETY: The caller guarantees that the offset fits in i32 and the draw stays within the uploaded buffers.
                 self.device.cmd_draw_indexed(

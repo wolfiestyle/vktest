@@ -74,6 +74,19 @@ impl<'ring> ComputeCommands<'ring> {
         Ok(())
     }
 
+    /// Binds descriptor sets using the layout of the last pipeline bound through this recorder.
+    ///
+    /// # Safety
+    /// Once a pipeline has been bound, the sets must belong to its device and match its
+    /// layout starting at `first_set`. The sets and dynamic offsets must satisfy
+    /// `vkCmdBindDescriptorSets`. Retain the sets, their pools, and referenced resources
+    /// through GPU completion and synchronize their use.
+    pub unsafe fn bind_descriptor_sets(&mut self, first_set: u32, sets: &[vk::DescriptorSet], dynamic_offsets: &[u32]) -> VulkanResult<()> {
+        // SAFETY: The recorder retains the pipeline. The caller guarantees that the sets,
+        // offsets, and referenced resources are valid for its layout and device.
+        unsafe { self.recording.bind_descriptor_sets(first_set, sets, dynamic_offsets) }
+    }
+
     /// Pushes descriptors using the layout of the last pipeline bound through this recorder.
     ///
     /// # Safety

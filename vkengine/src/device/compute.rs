@@ -39,6 +39,35 @@ impl<'a> ComputeRecording<'a> {
     }
 
     /// # Safety
+    /// Once a pipeline has been bound, the sets and dynamic offsets must satisfy
+    /// `vkCmdBindDescriptorSets` for its layout and device. Keep the sets, their pools,
+    /// and referenced resources live through execution and synchronize their use.
+    pub(crate) unsafe fn bind_descriptor_sets(
+        &mut self, first_set: u32, sets: &[vk::DescriptorSet], dynamic_offsets: &[u32],
+    ) -> VulkanResult<()> {
+        let layout = self
+            .bound_layout
+            .as_ref()
+            .ok_or(VkError::InvalidArgument("bind a compute pipeline before binding descriptor sets"))?;
+        if sets.is_empty() {
+            return Err(VkError::InvalidArgument("descriptor sets must not be empty"));
+        }
+        // SAFETY: The pipeline supplies the layout for this active recording. The caller
+        // supplies compatible sets and offsets and retains their resources.
+        unsafe {
+            self.device.cmd_bind_descriptor_sets(
+                self.buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                layout.handle,
+                first_set,
+                sets,
+                dynamic_offsets,
+            )
+        };
+        Ok(())
+    }
+
+    /// # Safety
     /// After a pipeline has been bound, `set` must be its push descriptor set and `writes`
     /// must satisfy `vkCmdPushDescriptorSetKHR`. Keep the referenced objects and memory live
     /// through execution and synchronize their use.
