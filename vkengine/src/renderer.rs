@@ -1,6 +1,6 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkBuffer, VulkanDevice};
-use crate::engine::{CmdBufferRing, DrawPayload, UploadBuffer, VulkanEngine};
+use crate::engine::{CmdBufferRing, DrawPayload, RecordingCommands, UploadBuffer, VulkanEngine};
 use crate::format::FormatInfo;
 use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 use crate::texture::Texture;
@@ -297,6 +297,14 @@ pub struct MeshRenderer<V> {
     pub model: Affine3A,
 }
 
+struct MeshDrawResources<'a, V> {
+    device: &'a Arc<VulkanDevice>,
+    pipelines: &'a MeshPipelines,
+    geometry: &'a Arc<MeshGeometry<V>>,
+    uniforms: &'a Arc<VkBuffer>,
+    model: Affine3A,
+}
+
 impl<V: VertexInput> MeshRenderer<V> {
     /// # Safety
     /// The vertex layout returned by `V` must be valid on this device and compatible with
@@ -461,19 +469,25 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.prepare_draws(engine)?;
         }
 
-        let mut payload = self.cmd_buffers.begin_draw(engine)?;
-        let cmd_buffer = payload.cmd_buffer;
+        let mut recording = self.cmd_buffers.begin_draw(engine)?;
         if has_draws {
             let name = if submeshes.clone().any(|draw| draw.alpha_mode == MeshAlphaMode::Blend) {
                 c"Mesh geometry"
             } else {
                 c"Opaque and masked geometry"
             };
-            let _label = self.device.command_label(cmd_buffer, name, [0.2, 0.6, 0.4, 1.0]);
-            // SAFETY: The caller validates the draws, and this payload is recording on this engine.
-            unsafe { self.record_draws(engine, &mut payload, submeshes, irrmap, prefmap, brdf_lut) }?;
+            let _label = self.device.command_label(recording.command_buffer(), name, [0.2, 0.6, 0.4, 1.0]);
+            let resources = MeshDrawResources {
+                device: &self.device,
+                pipelines: &self.pipelines,
+                geometry: &self.geometry,
+                uniforms: self.obj_uniforms.shared_buffer(engine.get_current_frame()),
+                model: self.model,
+            };
+            // SAFETY: The caller validates the draws and the renderer prepared the uniforms and pipelines above.
+            unsafe { resources.record(engine, &mut recording, submeshes, irrmap, prefmap, brdf_lut) }?;
         }
-        payload.finish_recording(engine)
+        recording.finish()
     }
 
     pub(crate) fn prepare_draws(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
@@ -486,6 +500,7 @@ impl<V: VertexInput> MeshRenderer<V> {
         Ok(())
     }
 
+    #[cfg(feature = "scene")]
     pub(crate) fn object_uniforms(&self, engine: &VulkanEngine) -> &Arc<VkBuffer> {
         self.obj_uniforms.shared_buffer(engine.get_current_frame())
     }
@@ -493,32 +508,52 @@ impl<V: VertexInput> MeshRenderer<V> {
     /// # Safety
     /// Draw ranges and material descriptors must satisfy [Self::render]'s safety contract.
     /// This renderer's object uniforms and pipelines must be prepared for the current frame.
-    /// The payload must be recording on this engine with exclusive access to its command pool,
-    /// and it must retain the material resources before submission.
+    /// The guard must be recording on this engine and retain the material resources before submission.
+    #[cfg(feature = "scene")]
     pub(crate) unsafe fn record_draws<'a>(
-        &self, engine: &VulkanEngine, payload: &mut DrawPayload, submeshes: impl IntoIterator<Item = &'a MeshRenderData>, irrmap: &Texture,
-        prefmap: &Texture, brdf_lut: &Texture,
+        &self, engine: &VulkanEngine, recording: &mut RecordingCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
+        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<()>
     where
         V: 'static,
     {
+        let resources = MeshDrawResources {
+            device: &self.device,
+            pipelines: &self.pipelines,
+            geometry: &self.geometry,
+            uniforms: self.object_uniforms(engine),
+            model: self.model,
+        };
+        // SAFETY: The caller validates the draws, prepared resources, and recording context.
+        unsafe { resources.record(engine, recording, submeshes, irrmap, prefmap, brdf_lut) }
+    }
+}
+
+impl<V: 'static> MeshDrawResources<'_, V> {
+    /// # Safety
+    /// The draws must satisfy the mesh renderer's safety contract. The resources must be
+    /// prepared for this frame and the guard must be recording on the supplied engine.
+    unsafe fn record<'a>(
+        &self, engine: &VulkanEngine, recording: &mut RecordingCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
+        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+    ) -> VulkanResult<()> {
         let mut submeshes = submeshes.into_iter().peekable();
         let Some(first) = submeshes.peek() else {
             return Ok(());
         };
-        if !Arc::ptr_eq(&self.device, engine.device())
+        if !Arc::ptr_eq(self.device, engine.device())
             || [irrmap, prefmap, brdf_lut]
                 .iter()
                 .any(|texture| !Arc::ptr_eq(texture.device(), engine.device()))
         {
             return Err(VkError::InvalidArgument("mesh draw resources belong to another device"));
         }
-        let cmd_buffer = payload.cmd_buffer;
-        payload.keep_alive(self.geometry.clone());
-        payload.keep_alive(self.object_uniforms(engine).clone());
-        payload.keep_alive(engine.light_buffer.shared_buffer(engine.get_current_frame()).clone());
+        let cmd_buffer = recording.command_buffer();
+        recording.keep_alive(self.geometry.clone());
+        recording.keep_alive(self.uniforms.clone());
+        recording.keep_alive(engine.light_buffer.shared_buffer(engine.get_current_frame()).clone());
         for texture in [irrmap, prefmap, brdf_lut] {
-            payload.keep_alive(texture.storage.clone());
+            recording.keep_alive(texture.storage.clone());
         }
         // All mesh pipelines use identical descriptor layouts and push constant ranges.
         let layout = &self.pipelines[&first.pipeline_key()].layout;
@@ -533,7 +568,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
             self.device.cmd_set_front_face(cmd_buffer, front_face);
-            let obj_buffer_info = self.obj_uniforms.descriptor(engine);
+            let obj_buffer_info = self.uniforms.descriptor();
             let light_buffer_info = engine.light_buffer.descriptor(engine);
             // The shader statically uses this binding. Reuse a valid storage descriptor
             // when the mesh has no extra UVs and its draws never read the binding.
@@ -582,7 +617,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 let key = submesh.pipeline_key();
                 if current_pipeline != Some(key) {
                     let pipeline = &self.pipelines[&key];
-                    payload.keep_alive(pipeline.clone());
+                    recording.keep_alive(pipeline.clone());
                     pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
                     current_pipeline = Some(key);
                 }
@@ -617,7 +652,9 @@ impl<V: VertexInput> MeshRenderer<V> {
         }
         Ok(())
     }
+}
 
+impl<V: VertexInput> MeshRenderer<V> {
     fn calc_uniforms(&self, engine: &VulkanEngine) -> ObjectUniforms {
         let linear_model = Mat3::from(self.model.matrix3);
         let normal_matrix = linear_model
@@ -1005,10 +1042,10 @@ impl SkyboxRenderer {
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
         cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE)?;
         self.rebuild_pipeline(engine)?;
-        let mut payload = self.cmd_buffers.begin_draw(engine)?;
-        payload.keep_alive(cubemap.storage.clone());
-        payload.keep_alive(self.pipeline.clone());
-        let cmd_buffer = payload.cmd_buffer;
+        let mut recording = self.cmd_buffers.begin_draw(engine)?;
+        recording.keep_alive(cubemap.storage.clone());
+        recording.keep_alive(self.pipeline.clone());
+        let cmd_buffer = recording.command_buffer();
 
         let far_depth = if engine.reverse_depth { 0.0 } else { 1.0 };
         let rect = engine.scene_rect();
@@ -1042,7 +1079,7 @@ impl SkyboxRenderer {
             self.device.cmd_draw(cmd_buffer, 3, 1, 0, 0);
         }
 
-        payload.finish_recording(engine)
+        recording.finish()
     }
 
     /// Refresh the pipeline for the current render target. Rendering also does this automatically.

@@ -738,6 +738,20 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
         timeline.wait_on_host(1, 0),
         Err(VkError::VulkanMsg(_, vk::Result::TIMEOUT))
     ));
+
+    let mut ring = CmdBufferRing::new(engine.device())?;
+    let abandoned = ring.begin_draw(&engine)?;
+    let abandoned_buffer = abandoned.command_buffer();
+    drop(abandoned);
+    let recording = ring.begin_draw(&engine)?;
+    assert_eq!(recording.command_buffer(), abandoned_buffer);
+    let retained_slot = Arc::downgrade(recording.slot);
+    let recorded = recording.finish()?;
+    let replacement = ring.begin_draw(&engine)?;
+    assert_ne!(replacement.command_buffer(), recorded.cmd_buffer);
+    drop(replacement);
+    drop(ring);
+
     let cube = engine.create_cubemap(1, 1, CubeData::from_array([&[255; 4]; 6]))?;
     let storage = Arc::downgrade(&cube.storage);
     let mut renderer = crate::SkyboxRenderer::new(&engine)?;
@@ -751,12 +765,14 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     }
     drop(renderer);
     drop(cube);
-    assert!(engine.submit_draw_commands([delayed])?);
+    assert!(engine.submit_draw_commands([delayed, recorded])?);
     assert!(storage.upgrade().is_some());
+    assert!(retained_slot.upgrade().is_some());
     for _ in 0..QUEUE_DEPTH {
         assert!(engine.submit_draw_commands([])?);
     }
     assert!(storage.upgrade().is_none());
+    assert!(retained_slot.upgrade().is_none());
 
     // Exercise the timestamp-disabled frame path on the same device, even if it supports timing.
     engine.device.device_wait_idle()?;
@@ -809,7 +825,7 @@ impl CmdBufferRing {
         })
     }
 
-    pub(crate) fn begin_draw(&mut self, engine: &VulkanEngine) -> VulkanResult<DrawPayload> {
+    pub(crate) fn begin_draw(&mut self, engine: &VulkanEngine) -> VulkanResult<RecordingCommands<'_>> {
         let index = (engine.current_frame % self.slots.len() as u64) as usize;
         if !Arc::ptr_eq(self.slots[index].pool.device(), engine.device()) {
             return Err(VkError::InvalidArgument("command pool belongs to another device"));
@@ -825,11 +841,10 @@ impl CmdBufferRing {
             engine.device.reset_command_buffer(cmd_buffer, Default::default())?;
             engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
         }
-        Ok(DrawPayload {
-            cmd_buffer,
+        Ok(RecordingCommands {
+            slot: &mut self.slots[index],
             swapchain_generation: engine.swapchain_generation,
-            resources: vec![self.slots[index].clone()],
-            on_frame_finish: None,
+            resources: Vec::new(),
         })
     }
 
@@ -936,9 +951,41 @@ impl std::ops::IndexMut<u64> for UploadBuffer {
     }
 }
 
+/// A managed secondary command buffer that is still recording.
+/// Dropping it without finishing abandons the draw. The ring resets the slot before reusing it.
+pub(crate) struct RecordingCommands<'ring> {
+    slot: &'ring mut Arc<CommandSlot>,
+    swapchain_generation: u64,
+    resources: Vec<Arc<dyn Send + Sync>>,
+}
+
+impl RecordingCommands<'_> {
+    pub(crate) fn command_buffer(&self) -> vk::CommandBuffer {
+        self.slot.buffer
+    }
+
+    pub(crate) fn keep_alive(&mut self, resource: Arc<dyn Send + Sync>) {
+        self.resources.push(resource);
+    }
+
+    pub(crate) fn finish(mut self) -> VulkanResult<DrawPayload> {
+        let cmd_buffer = self.slot.buffer;
+        // SAFETY: The ring started recording this buffer and remains exclusively borrowed.
+        unsafe { self.slot.pool.device().end_command_buffer(cmd_buffer) }
+            .describe_err("Failed to end recording secondary command buffer")?;
+        self.resources.push(self.slot.clone());
+        Ok(DrawPayload {
+            cmd_buffer,
+            swapchain_generation: self.swapchain_generation,
+            resources: self.resources,
+            on_frame_finish: None,
+        })
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub struct DrawPayload {
-    pub(crate) cmd_buffer: vk::CommandBuffer,
+    cmd_buffer: vk::CommandBuffer,
     swapchain_generation: u64,
     resources: Vec<Arc<dyn Send + Sync>>,
     on_frame_finish: Option<Box<dyn FnOnce(&VulkanDevice) + Send + Sync>>,
@@ -992,13 +1039,6 @@ impl DrawPayload {
         let mut payload = unsafe { Self::new(engine, cmd_buffer, owner) };
         payload.on_frame_finish = Some(Box::new(on_frame_finish));
         payload
-    }
-
-    pub(crate) fn finish_recording(self, engine: &VulkanEngine) -> VulkanResult<Self> {
-        // SAFETY: Managed draw producers finish on the recording thread under the same exclusive
-        // renderer borrow as begin_draw, before handing the payload to the submitter.
-        unsafe { engine.end_secondary_draw_commands(self.cmd_buffer)? };
-        Ok(self)
     }
 
     /// Holds a resource for the lifetime of the recorded or submitted draw.

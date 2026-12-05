@@ -238,25 +238,25 @@ impl BlendRenderer {
         // Stable sorting preserves scene and primitive order for equal depths.
         draws.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut payload = self.cmd_buffers.begin_draw(engine)?;
-        let cmd_buffer = payload.cmd_buffer;
+        let mut recording = self.cmd_buffers.begin_draw(engine)?;
+        let cmd_buffer = recording.command_buffer();
         {
             let _label = self
                 .device
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
             for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
-                payload.keep_alive(run[0].1.mesh.clone());
+                recording.keep_alive(run[0].1.mesh.clone());
                 // SAFETY: These draws were validated at upload and each mesh passed the source
-                // and frame preparation checks. The payload retains the materials and is
+                // and frame preparation checks. The guard retains the materials and is
                 // recording on this engine.
                 unsafe {
                     run[0]
                         .1
                         .renderer
-                        .record_draws(engine, &mut payload, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut)
+                        .record_draws(engine, &mut recording, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut)
                 }?;
             }
         }
-        payload.finish_recording(engine).map(Some)
+        recording.finish().map(Some)
     }
 }

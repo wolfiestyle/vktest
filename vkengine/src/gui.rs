@@ -1,6 +1,6 @@
 use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::{ImageData, VulkanDevice};
-use crate::engine::{CmdBufferRing, DrawPayload, UploadBuffer, VulkanEngine};
+use crate::device::{ImageData, VkBuffer, VulkanDevice};
+use crate::engine::{CmdBufferRing, DrawPayload, RecordingCommands, UploadBuffer, VulkanEngine};
 use crate::format::FormatInfo;
 use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 use crate::texture::{Texture, TextureOptions};
@@ -152,9 +152,17 @@ impl UiRenderer {
             self.buffers_dirty = false;
         }
 
-        let mut payload = self.cmd_buffers.begin_draw(engine)?;
-        self.build_draw_commands(&mut payload, engine);
-        let payload = payload.finish_recording(engine)?;
+        let mut recording = self.cmd_buffers.begin_draw(engine)?;
+        let resources = UiDrawResources {
+            pipeline: &self.pipeline,
+            buffer: self.buffers.shared_buffer(self.local_frame),
+            primitives: &self.primitives,
+            textures: &self.textures,
+            scale: self.context.pixels_per_point(),
+            total_vert_size: self.total_vert_size,
+        };
+        resources.build_draw_commands(&mut recording, engine);
+        let payload = recording.finish()?;
         if self.textures_to_free.is_empty() {
             return Ok(payload);
         }
@@ -250,69 +258,6 @@ impl UiRenderer {
         Ok(())
     }
 
-    fn build_draw_commands(&mut self, payload: &mut DrawPayload, engine: &VulkanEngine) {
-        let cmd_buffer = payload.cmd_buffer;
-        payload.keep_alive(self.pipeline.clone());
-        payload.keep_alive(self.buffers.shared_buffer(self.local_frame).clone());
-        let device = &*self.device;
-        let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
-        let buffer = &self.buffers[self.local_frame];
-        unsafe {
-            self.pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
-            buffer.cmd_bind_vertex(cmd_buffer, 0, 0);
-            buffer.cmd_bind_index(cmd_buffer, self.total_vert_size, vk::IndexType::UINT32);
-            device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
-        }
-        let scale = self.context.pixels_per_point();
-        let extent = engine.swapchain.extent;
-        let constants = PushConstants {
-            proj: gui_projection(extent),
-            scale,
-            _unused: Default::default(),
-        };
-        unsafe {
-            self.pipeline
-                .layout
-                .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&constants));
-        }
-
-        let mut vert_offset = 0;
-        let mut idx_offset = 0;
-        for prim in &self.primitives {
-            match &prim.primitive {
-                Primitive::Mesh(mesh) => {
-                    let n_vert = mesh.vertices.len() as i32;
-                    let n_idx = mesh.indices.len() as u32;
-                    if let Some(scissor) = scissor_rect(prim.clip_rect, scale, extent) {
-                        let texture = self.textures.get(&mesh.texture_id).unwrap_or(&engine.default_texture);
-                        payload.keep_alive(texture.storage.clone());
-                        let desc_writes = vk::WriteDescriptorSet::default()
-                            .dst_binding(0)
-                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                            .image_info(slice::from_ref(&texture.info));
-                        unsafe {
-                            device.cmd_set_scissor(cmd_buffer, 0, &[scissor]);
-                            self.pipeline.layout.cmd_push_descriptor_set(
-                                cmd_buffer,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                0,
-                                slice::from_ref(&desc_writes),
-                            );
-                            device.cmd_draw_indexed(cmd_buffer, n_idx, 1, idx_offset, vert_offset, 0);
-                        }
-                    }
-                    // The upload buffer includes meshes whose clip rectangles are empty.
-                    vert_offset += n_vert;
-                    idx_offset += n_idx;
-                }
-                Primitive::Callback(cb) => {
-                    eprintln!("Unimplemented: paint callback: {cb:?}");
-                }
-            }
-        }
-        drop(label);
-    }
-
     /// Refresh the pipeline for the current render target. Drawing also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
@@ -352,6 +297,78 @@ impl Drop for UiRenderer {
         if let Some(output) = self.frame_output.take() {
             output.drop_without_applying_deltas();
         }
+    }
+}
+
+struct UiDrawResources<'a> {
+    pipeline: &'a Arc<Pipeline>,
+    buffer: &'a Arc<VkBuffer>,
+    primitives: &'a [ClippedPrimitive],
+    textures: &'a HashMap<TextureId, Texture>,
+    scale: f32,
+    total_vert_size: vk::DeviceSize,
+}
+
+impl UiDrawResources<'_> {
+    fn build_draw_commands(&self, recording: &mut RecordingCommands<'_>, engine: &VulkanEngine) {
+        let cmd_buffer = recording.command_buffer();
+        recording.keep_alive(self.pipeline.clone());
+        recording.keep_alive(self.buffer.clone());
+        let device = engine.device();
+        let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
+        unsafe {
+            self.pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
+            self.buffer.cmd_bind_vertex(cmd_buffer, 0, 0);
+            self.buffer.cmd_bind_index(cmd_buffer, self.total_vert_size, vk::IndexType::UINT32);
+            device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
+        }
+        let extent = engine.swapchain.extent;
+        let constants = PushConstants {
+            proj: gui_projection(extent),
+            scale: self.scale,
+            _unused: Default::default(),
+        };
+        unsafe {
+            self.pipeline
+                .layout
+                .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&constants));
+        }
+
+        let mut vert_offset = 0;
+        let mut idx_offset = 0;
+        for prim in self.primitives {
+            match &prim.primitive {
+                Primitive::Mesh(mesh) => {
+                    let n_vert = mesh.vertices.len() as i32;
+                    let n_idx = mesh.indices.len() as u32;
+                    if let Some(scissor) = scissor_rect(prim.clip_rect, self.scale, extent) {
+                        let texture = self.textures.get(&mesh.texture_id).unwrap_or(&engine.default_texture);
+                        recording.keep_alive(texture.storage.clone());
+                        let desc_writes = vk::WriteDescriptorSet::default()
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(slice::from_ref(&texture.info));
+                        unsafe {
+                            device.cmd_set_scissor(cmd_buffer, 0, &[scissor]);
+                            self.pipeline.layout.cmd_push_descriptor_set(
+                                cmd_buffer,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                0,
+                                slice::from_ref(&desc_writes),
+                            );
+                            device.cmd_draw_indexed(cmd_buffer, n_idx, 1, idx_offset, vert_offset, 0);
+                        }
+                    }
+                    // The upload buffer includes meshes whose clip rectangles are empty.
+                    vert_offset += n_vert;
+                    idx_offset += n_idx;
+                }
+                Primitive::Callback(cb) => {
+                    eprintln!("Unimplemented: paint callback: {cb:?}");
+                }
+            }
+        }
+        drop(label);
     }
 }
 
