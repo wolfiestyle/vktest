@@ -10,6 +10,8 @@ use winit::dpi::PhysicalSize;
 pub(crate) struct Arguments {
     #[arg(short, long, help = "glTF model file")]
     pub model: Option<PathBuf>,
+    #[arg(long, help = "Fail to load glTF models with unusable image sources")]
+    pub strict_images: bool,
     #[arg(long, num_args = 2, value_names = ["FILE", "X,Y,Z"], allow_hyphen_values = true, help = "Place a glTF model at a translation in the initial scene (repeatable)")]
     place: Vec<OsString>,
     #[arg(short, long, help = "File with the HDR panorama skybox")]

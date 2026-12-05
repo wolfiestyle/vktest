@@ -1,8 +1,8 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
 use crate::model::{
-    self, Aabb, MaterialDesc, MeshInstance, MeshPrimitive, ModelData, PrimitiveTopology, PrimitiveUvs, SceneData, TextureBinding,
-    TextureData, TextureId, TexturePixels, TextureSource, Vertex as ModelVertex,
+    self, Aabb, GltfImageFailure, GltfTextureSource, MaterialDesc, MeshInstance, MeshPrimitive, ModelData, PrimitiveTopology, PrimitiveUvs,
+    SceneData, TextureBinding, TextureData, TextureId, TexturePixels, TextureSource, Vertex as ModelVertex,
 };
 use crate::renderer::MeshGeometry;
 use crate::scene::upload::{resolve_draw, upload_materials, upload_texture};
@@ -16,6 +16,7 @@ use ash::vk;
 use glam::{Affine3A, Vec3};
 use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets, Vertex};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 
 pub use crate::scene::{
@@ -23,21 +24,39 @@ pub use crate::scene::{
 };
 pub use gltf_import as import;
 
+/// How model loading handles a glTF image that cannot be loaded or decoded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GltfImagePolicy {
+    /// Render with a checkerboard for a missing base-color image and neutral defaults for other slots.
+    #[default]
+    Fallback,
+    /// Return an error if there is no usable image source permitted by the asset.
+    Strict,
+}
+
 impl SceneRenderer {
     pub fn load_gltf(&mut self, path: impl AsRef<Path>) -> VulkanResult<ModelId> {
+        self.load_gltf_with_image_policy(path, GltfImagePolicy::default())
+    }
+
+    pub fn load_gltf_with_image_policy(&mut self, path: impl AsRef<Path>, policy: GltfImagePolicy) -> VulkanResult<ModelId> {
         let data = GltfData::from_file(path)?;
         if data.scenes.is_empty() {
             return Err(VkError::InvalidArgument("glTF model has no scenes"));
         }
-        self.upload_model(&ModelData::try_from(data)?)
+        self.upload_model(&ModelData::from_owned_gltf_with_image_policy(data, policy)?)
     }
 
     /// Upload a document that was imported separately, for example on a loading thread.
     pub fn upload_gltf(&mut self, data: &GltfData) -> VulkanResult<ModelId> {
+        self.upload_gltf_with_image_policy(data, GltfImagePolicy::default())
+    }
+
+    pub fn upload_gltf_with_image_policy(&mut self, data: &GltfData, policy: GltfImagePolicy) -> VulkanResult<ModelId> {
         if data.scenes.is_empty() {
             return Err(VkError::InvalidArgument("glTF model has no scenes"));
         }
-        self.upload_model(&ModelData::from_gltf(data)?)
+        self.upload_model(&ModelData::from_gltf_with_image_policy(data, policy)?)
     }
 }
 
@@ -61,7 +80,11 @@ impl SceneModel {
 impl ModelData {
     /// Convert an already decoded glTF document to native CPU-side model data.
     pub fn from_gltf(gltf: &GltfData) -> VulkanResult<Self> {
-        let mut model = Self::from_gltf_document(gltf)?;
+        Self::from_gltf_with_image_policy(gltf, GltfImagePolicy::default())
+    }
+
+    pub fn from_gltf_with_image_policy(gltf: &GltfData, policy: GltfImagePolicy) -> VulkanResult<Self> {
+        let mut model = Self::from_gltf_document(gltf, policy)?;
         model.meshes = gltf
             .meshes
             .iter()
@@ -70,8 +93,19 @@ impl ModelData {
         Ok(model)
     }
 
-    fn from_gltf_document(gltf: &GltfData) -> VulkanResult<Self> {
-        let (materials, textures) = convert_materials_and_textures(gltf)?;
+    /// Convert an owned glTF document and reuse its geometry buffers.
+    pub fn from_owned_gltf_with_image_policy(gltf: GltfData, policy: GltfImagePolicy) -> VulkanResult<Self> {
+        let mut model = Self::from_gltf_document(&gltf, policy)?;
+        model.meshes = gltf
+            .meshes
+            .into_iter()
+            .map(|mesh| convert_mesh(Cow::Owned(mesh)))
+            .collect::<VulkanResult<_>>()?;
+        Ok(model)
+    }
+
+    fn from_gltf_document(gltf: &GltfData, policy: GltfImagePolicy) -> VulkanResult<Self> {
+        let (materials, textures) = convert_materials_and_textures(gltf, policy)?;
         let scenes = gltf
             .scenes
             .iter()
@@ -115,13 +149,7 @@ impl TryFrom<GltfData> for ModelData {
 
     /// Convert a decoded glTF document, reusing its owned geometry buffers.
     fn try_from(gltf: GltfData) -> VulkanResult<Self> {
-        let mut model = Self::from_gltf_document(&gltf)?;
-        model.meshes = gltf
-            .meshes
-            .into_iter()
-            .map(|mesh| convert_mesh(Cow::Owned(mesh)))
-            .collect::<VulkanResult<_>>()?;
-        Ok(model)
+        Self::from_owned_gltf_with_image_policy(gltf, GltfImagePolicy::default())
     }
 }
 
@@ -221,7 +249,7 @@ impl MeshRenderer<Vertex> {
 
 impl VulkanEngine {
     pub fn create_gltf_texture(&self, tex_data: &gltf_import::Texture, gltf: &GltfData) -> VulkanResult<Texture> {
-        let texture = convert_texture(gltf, tex_data, tex_data.srgb)?;
+        let texture = convert_texture(gltf, tex_data, tex_data.srgb, GltfImagePolicy::Strict, &mut HashSet::new())?;
         upload_texture(self, TextureId(0), &texture, [false, false]).map_err(|error| match (error, tex_data.basis_image) {
             (VkError::ModelTexture { reason, .. }, Some(id)) => VkError::GltfImage { image: id.0, reason },
             (error, _) => error,
@@ -229,7 +257,7 @@ impl VulkanEngine {
     }
 
     pub fn create_resources_for_model(&self, gltf: &GltfData) -> VulkanResult<ModelResources> {
-        let (materials, textures) = convert_materials_and_textures(gltf)?;
+        let (materials, textures) = convert_materials_and_textures(gltf, GltfImagePolicy::Strict)?;
         let model = ModelData {
             materials,
             textures,
@@ -242,7 +270,7 @@ impl VulkanEngine {
     }
 }
 
-fn convert_materials_and_textures(gltf: &GltfData) -> VulkanResult<(Vec<MaterialDesc>, Vec<TextureData>)> {
+fn convert_materials_and_textures(gltf: &GltfData, policy: GltfImagePolicy) -> VulkanResult<(Vec<MaterialDesc>, Vec<TextureData>)> {
     let mut usage = vec![[false; 2]; gltf.textures.len()];
     for material in &gltf.materials {
         for (binding, srgb) in material_texture_bindings(material) {
@@ -255,18 +283,27 @@ fn convert_materials_and_textures(gltf: &GltfData) -> VulkanResult<(Vec<Material
         }
     }
 
+    let mut reported = HashSet::new();
     let mut textures = gltf
         .textures
         .iter()
         .zip(&usage)
-        .map(|(texture, &[linear, srgb])| convert_texture(gltf, texture, (linear || srgb).then_some(srgb).or(texture.srgb)))
+        .map(|(texture, &[linear, srgb])| {
+            convert_texture(
+                gltf,
+                texture,
+                (linear || srgb).then_some(srgb).or(texture.srgb),
+                policy,
+                &mut reported,
+            )
+        })
         .collect::<VulkanResult<Vec<_>>>()?;
     let mut linear_ids = vec![None; gltf.textures.len()];
     for (index, (texture, &[linear, srgb])) in gltf.textures.iter().zip(&usage).enumerate() {
         if linear && srgb {
             // The two formats may need independently filtered mip chains.
             linear_ids[index] = Some(TextureId(textures.len()));
-            textures.push(convert_texture(gltf, texture, Some(false))?);
+            textures.push(convert_texture(gltf, texture, Some(false), policy, &mut reported)?);
         }
     }
     let materials = gltf
@@ -332,9 +369,50 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
     }
 }
 
-fn convert_texture(gltf: &GltfData, texture: &gltf_import::Texture, expected_srgb: Option<bool>) -> VulkanResult<TextureData> {
-    let to_pixels = |report_fallback| -> VulkanResult<TexturePixels> {
-        let (image, srgb) = decoded_gltf_texture(texture, gltf, report_fallback)?;
+fn convert_texture(
+    gltf: &GltfData, texture: &gltf_import::Texture, expected_srgb: Option<bool>, policy: GltfImagePolicy, reported: &mut HashSet<usize>,
+) -> VulkanResult<TextureData> {
+    let mut warnings = Vec::new();
+    let source = convert_texture_source(gltf, texture, expected_srgb, &mut warnings);
+    let source = match policy {
+        GltfImagePolicy::Strict => {
+            for warning in warnings {
+                warning.report_once(reported);
+            }
+            source?
+        }
+        GltfImagePolicy::Fallback => match source {
+            Ok(source @ TextureSource::BasisKtx2 { .. }) => TextureSource::Gltf(GltfTextureSource {
+                source: Ok(Box::new(source)),
+                basis_image: texture.basis_image.map(|id| id.0),
+                warnings,
+            }),
+            Ok(source) if warnings.is_empty() => source,
+            Ok(source) => TextureSource::Gltf(GltfTextureSource {
+                source: Ok(Box::new(source)),
+                basis_image: None,
+                warnings,
+            }),
+            Err(VkError::GltfImage { image, reason }) => TextureSource::Gltf(GltfTextureSource {
+                source: Err(GltfImageFailure { image, reason }),
+                basis_image: None,
+                warnings,
+            }),
+            Err(error) => return Err(error),
+        },
+    };
+    Ok(TextureData {
+        name: texture.name.clone(),
+        sampler: SamplerOptions::from_gltf(texture),
+        source,
+    })
+}
+
+fn convert_texture_source(
+    gltf: &GltfData, texture: &gltf_import::Texture, expected_srgb: Option<bool>, warnings: &mut Vec<GltfImageFailure>,
+) -> VulkanResult<TextureSource> {
+    let to_pixels = |warnings: &mut Vec<GltfImageFailure>| -> VulkanResult<TexturePixels> {
+        let (image, srgb) = decoded_gltf_texture(texture, gltf, warnings)?;
         let pixels = decoded_pixels(image, expected_srgb.unwrap_or(srgb));
         Ok(TexturePixels {
             size: pixels.size,
@@ -349,35 +427,49 @@ fn convert_texture(gltf: &GltfData, texture: &gltf_import::Texture, expected_srg
     let source = if let Some(id) = texture.basis_image {
         let allow_fallback = (texture.image.is_some() || texture.webp_image.is_some())
             && !gltf.document.extensions_required().any(|name| name == "KHR_texture_basisu");
-        let bytes = match &gltf[id].data {
+        let image = gltf
+            .images
+            .get(id.0)
+            .ok_or(VkError::InvalidArgument("glTF texture references missing image"))?;
+        let bytes = match &image.data {
             gltf_import::ImageData::Ktx2(bytes) if !bytes.is_empty() => Ok(bytes),
             gltf_import::ImageData::Ktx2(_) => Err("Basis KTX2 data is empty".into()),
             gltf_import::ImageData::Missing(error) => Err(error.to_string()),
             _ => Err("KHR_texture_basisu expects a KTX2 image".into()),
         };
         match bytes {
-            Ok(bytes) => TextureSource::BasisKtx2 {
-                bytes: bytes.to_vec(),
-                fallback: allow_fallback.then(|| to_pixels(false).ok()).flatten(),
-                expected_srgb,
-            },
-            Err(reason) => {
-                let error = VkError::GltfImage { image: id.0, reason };
-                if !allow_fallback {
-                    return Err(error);
+            Ok(bytes) => {
+                let fallback = if allow_fallback {
+                    match to_pixels(warnings) {
+                        Ok(pixels) => Some(pixels),
+                        Err(VkError::GltfImage { image, reason }) => {
+                            warnings.push(GltfImageFailure { image, reason });
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
+                TextureSource::BasisKtx2 {
+                    bytes: bytes.to_vec(),
+                    fallback,
+                    expected_srgb,
                 }
-                eprintln!("{error}. Trying another glTF image source.");
-                TextureSource::Pixels(to_pixels(true)?)
+            }
+            Err(reason) => {
+                let failure = GltfImageFailure { image: id.0, reason };
+                if !allow_fallback {
+                    return Err(failure.into());
+                }
+                warnings.push(failure);
+                TextureSource::Pixels(to_pixels(warnings)?)
             }
         }
     } else {
-        TextureSource::Pixels(to_pixels(true)?)
+        TextureSource::Pixels(to_pixels(warnings)?)
     };
-    Ok(TextureData {
-        name: texture.name.clone(),
-        sampler: SamplerOptions::from_gltf(texture),
-        source,
-    })
+    Ok(source)
 }
 
 impl SamplerOptions {
@@ -417,15 +509,19 @@ impl SamplerOptions {
 }
 
 fn decoded_gltf_texture<'a>(
-    texture: &gltf_import::Texture, gltf: &'a GltfData, report_fallback: bool,
+    texture: &gltf_import::Texture, gltf: &'a GltfData, warnings: &mut Vec<GltfImageFailure>,
 ) -> VulkanResult<(&'a gltf_import::DynamicImage, bool)> {
     let decode = |id: gltf_import::ImageId, webp: bool| {
-        let info = &gltf[id];
+        let info = gltf
+            .images
+            .get(id.0)
+            .ok_or(VkError::InvalidArgument("glTF texture references missing image"))?;
         let reason = match &info.data {
             gltf_import::ImageData::Decoded(image) if !webp || info.mime_type.as_deref() == Some("image/webp") => {
                 return Ok((image, texture.srgb.unwrap_or(info.srgb)));
             }
             gltf_import::ImageData::Missing(error) => error.to_string(),
+            gltf_import::ImageData::Uri(uri) => format!("unsupported image URI: {uri}"),
             _ if webp => "EXT_texture_webp expects a WebP image".into(),
             _ => "expected a decoded core glTF image".into(),
         };
@@ -434,10 +530,10 @@ fn decoded_gltf_texture<'a>(
     if let Some(id) = texture.webp_image {
         match decode(id, true) {
             Ok(image) => return Ok(image),
-            Err(error) if texture.image.is_some() && !gltf.document.extensions_required().any(|name| name == "EXT_texture_webp") => {
-                if report_fallback {
-                    eprintln!("{error}. Using the core glTF texture.");
-                }
+            Err(VkError::GltfImage { image, reason })
+                if texture.image.is_some() && !gltf.document.extensions_required().any(|name| name == "EXT_texture_webp") =>
+            {
+                warnings.push(GltfImageFailure { image, reason });
             }
             Err(error) => return Err(error),
         }
@@ -804,7 +900,7 @@ mod tests {
                 }}"#
             );
             let gltf = GltfData::from_memory(model.as_bytes()).unwrap();
-            let resolved = ModelData::try_from(gltf);
+            let resolved = ModelData::from_owned_gltf_with_image_policy(gltf, GltfImagePolicy::Strict);
             match expected_width {
                 Some(width) => {
                     let model = resolved.unwrap();
@@ -906,7 +1002,7 @@ mod tests {
             let mut gltf = GltfData::from_memory(document.as_bytes()).unwrap();
             gltf.images[0].data = gltf_import::ImageData::Ktx2(vec![1, 2, 3]);
             gltf.images[1].data = gltf_import::ImageData::Decoded(image::DynamicImage::new_rgba8(1, 1));
-            let model = ModelData::try_from(gltf).unwrap();
+            let model = ModelData::from_owned_gltf_with_image_policy(gltf, GltfImagePolicy::Strict).unwrap();
             let TextureSource::BasisKtx2 {
                 bytes,
                 fallback,

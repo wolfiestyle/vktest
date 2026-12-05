@@ -9,6 +9,7 @@ use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{FormatInfo, ImageData, MaterialData, MeshRenderData, MeshShading, PackedUvSets, Texture, VkError, VulkanEngine, VulkanResult};
 use ash::vk;
 use glam::Affine2;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(super) struct ModelAssets {
@@ -82,7 +83,14 @@ fn upload_mesh(
         .map(|primitive| {
             let material = primitive.material.map_or(default, |id| &data.materials[id.0]);
             let descriptor = resources.material_desc[primitive.material.map_or(0, |id| id.0 + 1)];
-            Ok((resolve_draw(primitive, material, descriptor)?, primitive.bounds))
+            let mut draw = resolve_draw(primitive, material, descriptor)?;
+            if material
+                .normal_texture
+                .is_some_and(|binding| resources.texture_is_missing(binding.texture))
+            {
+                draw.material_data.set_normal_map_enabled(false);
+            }
+            Ok((draw, primitive.bounds))
         })
         .collect::<VulkanResult<Vec<_>>>()?;
 
@@ -150,35 +158,110 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
             }
         }
     }
-    let textures = data
-        .textures
-        .iter()
-        .zip(usage)
-        .enumerate()
-        .map(|(index, (texture, usage))| upload_texture(engine, TextureId(index), texture, usage))
-        .collect::<VulkanResult<Vec<_>>>()?;
+    let mut textures = Vec::with_capacity(data.textures.len());
+    let mut texture_ids = Vec::with_capacity(data.textures.len());
+    let mut missing_textures = HashSet::new();
+    #[cfg(feature = "gltf")]
+    let mut reported = HashSet::new();
+    for (index, (texture, usage)) in data.textures.iter().zip(usage).enumerate() {
+        let id = TextureId(index);
+        let uploaded = upload_material_texture(
+            engine,
+            id,
+            texture,
+            usage,
+            #[cfg(feature = "gltf")]
+            &mut reported,
+        )?;
+        texture_ids.push(if let Some(texture) = uploaded {
+            let uploaded_id = TextureId(textures.len());
+            textures.push(texture);
+            Some(uploaded_id)
+        } else {
+            missing_textures.insert(id);
+            None
+        });
+    }
+    let checkerboard = if data.materials.iter().any(|material| {
+        material
+            .base_color_texture
+            .is_some_and(|binding| missing_textures.contains(&binding.texture))
+    }) {
+        let id = TextureId(textures.len());
+        textures.push(upload_missing_base_color(engine)?);
+        Some(id)
+    } else {
+        None
+    };
     let default = MaterialDesc::default();
     let bindings: Vec<_> = std::iter::once(&default)
         .chain(&data.materials)
         .enumerate()
         .map(|(index, material)| {
             let slots = material.texture_bindings();
+            let mut textures = slots.map(|binding| binding.and_then(|binding| texture_ids[binding.texture.0]));
+            if slots[0].is_some() && textures[0].is_none() {
+                textures[0] = checkerboard;
+            }
             MaterialBindings {
                 name: material.name.as_deref().unwrap_or(if index == 0 { "default" } else { "" }),
                 uv_transforms: MaterialUvTransforms::from_affines(
                     slots.map(|binding| binding.map_or(Affine2::IDENTITY, |binding| binding.transform)),
                 ),
-                textures: slots.map(|binding| binding.map(|binding| binding.texture)),
+                textures,
             }
         })
         .collect();
-    ModelResources::new(engine, textures, &bindings)
+    ModelResources::new(engine, textures, &bindings, missing_textures)
 }
 
 pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2]) -> VulkanResult<Texture> {
+    upload_texture_source(engine, id, data, &data.source, [linear, srgb], |reason, has_fallback| {
+        let error = VkError::ModelTexture { texture: id, reason };
+        if !has_fallback {
+            return Err(error);
+        }
+        eprintln!("{error}. Using the decoded texture fallback.");
+        Ok(())
+    })?
+    .ok_or(VkError::EngineError("strict texture upload returned no texture"))
+}
+
+fn upload_material_texture(
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], #[cfg(feature = "gltf")] reported: &mut HashSet<usize>,
+) -> VulkanResult<Option<Texture>> {
+    #[cfg(feature = "gltf")]
+    if let TextureSource::Gltf(imported) = &data.source {
+        use crate::model::GltfImageFailure;
+
+        for warning in &imported.warnings {
+            warning.report_once(reported);
+        }
+        let source = match &imported.source {
+            Ok(source) => source,
+            Err(error) => {
+                error.report_once(reported);
+                return Ok(None);
+            }
+        };
+        return upload_texture_source(engine, id, data, source, usage, |reason, _| {
+            let image = imported.basis_image.ok_or(VkError::EngineError("missing Basis image index"))?;
+            GltfImageFailure { image, reason }.report_once(reported);
+            Ok(())
+        });
+    }
+    upload_texture(engine, id, data, usage).map(Some)
+}
+
+fn upload_texture_source(
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, source: &TextureSource, [linear, srgb]: [bool; 2],
+    mut on_basis_failure: impl FnMut(String, bool) -> VulkanResult<()>,
+) -> VulkanResult<Option<Texture>> {
     let device = engine.device();
-    let pixels = match &data.source {
+    let pixels = match source {
         TextureSource::Pixels(pixels) => pixels,
+        #[cfg(feature = "gltf")]
+        TextureSource::Gltf(_) => return Err(VkError::EngineError("expected resolved glTF texture source")),
         TextureSource::BasisKtx2 {
             bytes,
             fallback,
@@ -191,15 +274,11 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
                 });
             }
             match BasisUpload::prepare(device, bytes, (linear || srgb).then_some(srgb).or(*expected_srgb)) {
-                Ok(upload) => return upload.upload(device, data.sampler),
+                Ok(upload) => return upload.upload(device, data.sampler).map(Some),
                 Err(reason) => {
-                    let error = VkError::ModelTexture { texture: id, reason };
-                    if let Some(pixels) = fallback.as_ref() {
-                        eprintln!("{error}. Using the decoded texture fallback.");
-                        pixels
-                    } else {
-                        return Err(error);
-                    }
+                    on_basis_failure(reason, fallback.is_some())?;
+                    let Some(pixels) = fallback else { return Ok(None) };
+                    pixels
                 }
             }
         }
@@ -218,7 +297,8 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
                 reason: "cannot generate mipmaps from compressed pixels".into(),
             });
         }
-        return Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], Some(data.sampler), options.swizzle);
+        return Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], Some(data.sampler), options.swizzle)
+            .map(Some);
     }
     Texture::new(
         device,
@@ -227,6 +307,21 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
         ImageData::Single(bytes),
         Some(data.sampler),
         *options,
+    )
+    .map(Some)
+}
+
+fn upload_missing_base_color(engine: &VulkanEngine) -> VulkanResult<Texture> {
+    const MAGENTA: [u8; 4] = [255, 0, 255, 255];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    let pixels: [[u8; 4]; 64] = std::array::from_fn(|index| if (index % 8 / 2 + index / 8 / 2) % 2 == 0 { MAGENTA } else { BLACK });
+    Texture::new(
+        engine.device(),
+        [8, 8].into(),
+        vk::Format::R8G8B8A8_SRGB,
+        ImageData::Single(bytemuck::cast_slice(&pixels)),
+        Some(vk::Filter::NEAREST.into()),
+        Default::default(),
     )
 }
 

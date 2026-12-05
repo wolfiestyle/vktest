@@ -8,6 +8,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
 use vkengine::model::ModelData;
 use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, Overlay, SceneRenderer, SkyboxView};
@@ -23,7 +24,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args = Arguments::parse();
     let placements = args.placements().unwrap_or_else(|error| error.exit());
 
-    let data = load_model(args.model.as_deref().unwrap_or(Path::new("data/model.glb")), "loaded model")?;
+    let image_policy = if args.strict_images {
+        GltfImagePolicy::Strict
+    } else {
+        GltfImagePolicy::Fallback
+    };
+    let data = load_model(
+        args.model.as_deref().unwrap_or(Path::new("data/model.glb")),
+        "loaded model",
+        image_policy,
+    )?;
 
     let event_loop = EventLoop::new()?;
     #[allow(deprecated)]
@@ -46,10 +56,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => renderer.default_scene(model)?,
     };
     for placement in placements {
-        let result = load_model(placement.path, format_args!("loaded placed model {}", placement.path.display()))
-            .and_then(|data| renderer.upload_model(&data))
-            .and_then(|model| renderer.default_scene(model))
-            .and_then(|source| renderer.place_scene(cur_scene, source, Affine3A::from_translation(placement.translation)));
+        let result = load_model(
+            placement.path,
+            format_args!("loaded placed model {}", placement.path.display()),
+            image_policy,
+        )
+        .and_then(|data| renderer.upload_model(&data))
+        .and_then(|model| renderer.default_scene(model))
+        .and_then(|source| renderer.place_scene(cur_scene, source, Affine3A::from_translation(placement.translation)));
         result.map_err(|error| format!("Failed to place {} ({error})", placement.path.display()))?;
     }
     println!("mesh pipeline variants: {}", renderer.cached_mesh_pipeline_count());
@@ -375,7 +389,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn load_model(path: &Path, label: impl Display) -> VulkanResult<ModelData> {
+fn load_model(path: &Path, label: impl Display, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
     let gltf = GltfData::from_file(path)?;
     if gltf.scenes.is_empty() {
         return Err(VkError::EngineError("glTF model has no scenes"));
@@ -388,7 +402,7 @@ fn load_model(path: &Path, label: impl Display) -> VulkanResult<ModelData> {
         gltf.cameras.len(),
         gltf.lights.len(),
     );
-    ModelData::try_from(gltf)
+    ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)
 }
 
 fn camera_picker(ui: &mut egui::Ui, cameras: &[Camera], index: usize) -> Option<usize> {

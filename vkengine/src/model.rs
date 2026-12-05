@@ -241,6 +241,43 @@ pub enum TextureSource {
         /// Expected transfer function when there is no material binding to infer it from.
         expected_srgb: Option<bool>,
     },
+    /// Imported image data with diagnostics and a fallback policy for failed glTF images.
+    #[cfg(feature = "gltf")]
+    Gltf(GltfTextureSource),
+}
+
+#[cfg(feature = "gltf")]
+#[derive(Debug)]
+pub struct GltfTextureSource {
+    pub(crate) source: Result<Box<TextureSource>, GltfImageFailure>,
+    pub(crate) basis_image: Option<usize>,
+    pub(crate) warnings: Vec<GltfImageFailure>,
+}
+
+#[cfg(feature = "gltf")]
+#[derive(Debug)]
+pub(crate) struct GltfImageFailure {
+    pub image: usize,
+    pub reason: String,
+}
+
+#[cfg(feature = "gltf")]
+impl GltfImageFailure {
+    pub(crate) fn report_once(&self, reported: &mut std::collections::HashSet<usize>) {
+        if reported.insert(self.image) {
+            eprintln!("Failed to load glTF image {}: {}", self.image, self.reason);
+        }
+    }
+}
+
+#[cfg(feature = "gltf")]
+impl From<GltfImageFailure> for crate::VkError {
+    fn from(failure: GltfImageFailure) -> Self {
+        Self::GltfImage {
+            image: failure.image,
+            reason: failure.reason,
+        }
+    }
 }
 
 #[derive(Debug)]

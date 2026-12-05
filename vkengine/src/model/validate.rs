@@ -175,6 +175,8 @@ impl TextureSource {
     fn validate(&self) -> Result<(), &'static str> {
         match self {
             Self::Pixels(pixels) => pixels.validate(),
+            #[cfg(feature = "gltf")]
+            Self::Gltf(texture) => texture.source.as_ref().map_or(Ok(()), |source| source.validate()),
             Self::BasisKtx2 { bytes, fallback, .. } => {
                 if bytes.is_empty() {
                     return Err("Basis KTX2 data is empty");

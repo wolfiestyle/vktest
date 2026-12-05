@@ -2,6 +2,7 @@ use crate::model::TextureId;
 use crate::renderer::MaterialUvTransforms;
 use crate::{CreateFromInfo, Texture, VkBuffer, VkError, VkOwned, VulkanEngine, VulkanResult};
 use ash::vk;
+use std::collections::HashSet;
 
 /// GPU resources backing an uploaded model's material bindings.
 pub struct ModelResources {
@@ -9,6 +10,7 @@ pub struct ModelResources {
     _uv_transforms: VkBuffer,
     _default_textures: [std::sync::Arc<crate::texture::TextureStorage>; 2],
     _additional_textures: Vec<Texture>,
+    missing_textures: HashSet<TextureId>,
     pub textures: Vec<Texture>,
     pub material_desc: Vec<vk::DescriptorSet>,
 }
@@ -20,7 +22,9 @@ pub(crate) struct MaterialBindings<'a> {
 }
 
 impl ModelResources {
-    pub(crate) fn new(engine: &VulkanEngine, textures: Vec<Texture>, bindings: &[MaterialBindings<'_>]) -> VulkanResult<Self> {
+    pub(crate) fn new(
+        engine: &VulkanEngine, textures: Vec<Texture>, bindings: &[MaterialBindings<'_>], missing_textures: HashSet<TextureId>,
+    ) -> VulkanResult<Self> {
         let device = engine.device();
         let count = u32::try_from(bindings.len()).map_err(|_| VkError::InvalidArgument("too many model materials"))?;
         let image_count = count
@@ -79,6 +83,7 @@ impl ModelResources {
             _uv_transforms: uv_transforms,
             _default_textures: [engine.default_texture().storage.clone(), engine.default_normalmap().storage.clone()],
             _additional_textures: Vec::new(),
+            missing_textures,
             textures,
             material_desc,
         })
@@ -91,6 +96,10 @@ impl ModelResources {
 
     pub(super) fn belongs_to(&self, engine: &VulkanEngine) -> bool {
         std::sync::Arc::ptr_eq(self.desc_pool.device(), engine.device())
+    }
+
+    pub(super) fn texture_is_missing(&self, id: TextureId) -> bool {
+        self.missing_textures.contains(&id)
     }
 
     pub fn desc_pool(&self) -> vk::DescriptorPool {

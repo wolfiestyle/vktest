@@ -37,6 +37,11 @@ Use `--skybox` to pin the HDR file and `--skybox-size` to fix its maximum IBL
 resolution. `--no-environment` disables HDR lighting. Add `--frame-limit 600`
 to exit after 600 successful presentations. See `vktest --help` for all options.
 
+Failed glTF images are reported once per image during model loading. A failed
+base-color image is replaced by a magenta checkerboard that uses the material's
+shading. Other affected slots use their usual defaults. Use `--strict-images`
+to fail on unusable image sources.
+
 ## Using vkengine
 
 The default `scene` feature supports uploading in-memory `vkengine::model::ModelData` with
@@ -65,6 +70,8 @@ document's default scene index when present. Use `MeshRenderer::from_gltf` to
 upload an individual imported mesh.
 
 Use `default-features = false` for a base engine build without glTF, Basis Universal, or KTX2 dependencies.
+With the `gltf` feature, use `SceneRenderer::load_gltf_with_image_policy` and
+`vkengine::gltf::GltfImagePolicy::Strict` to require a usable source for each image.
 Enable `image` on its own to upload `image::DynamicImage` textures and `winit`
 for window integration. For egui, add `vkengine-egui`, construct an `EguiOverlay`
 with the window and `SceneRenderer::device()`, and pass it to `Frame::overlay`.
