@@ -1,6 +1,6 @@
 use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::{CubeData, ImageData, MappedMemory, VkBuffer, VulkanDevice};
+use crate::device::{CubeData, ImageData, MappedMemory, TimelineSemaphore, VkBuffer, VulkanDevice};
 use crate::instance::DeviceSelection;
 use crate::renderer::{LightData, MeshPipelineCache};
 use crate::swapchain::Swapchain;
@@ -569,7 +569,7 @@ impl VulkanEngine {
         let frame_idx = (self.current_frame % self.frame_state.len() as u64) as usize;
         let frame = &self.frame_state[frame_idx];
         let image_avail_sem = *frame.image_avail_sem;
-        let in_flight_sem = *frame.in_flight_sem;
+        let in_flight_sem = frame.in_flight_sem.handle();
         let command_buffer = self.main_cmd_buffers[self.current_frame];
         // we have to sample time here so presentation doesn't get in the way
         self.cpu_time = Instant::now() - self.cpu_time_start;
@@ -732,6 +732,12 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let events = EventLoop::builder().with_any_thread(true).build()?;
     let window = events.create_window(Window::default_attributes().with_visible(false))?;
     let mut engine = VulkanEngine::new(Arc::new(window), "Draw lifetime test", Default::default())?;
+    let timeline = &engine.frame_state[0].in_flight_sem;
+    timeline.wait_on_host(0, 0)?;
+    assert!(matches!(
+        timeline.wait_on_host(1, 0),
+        Err(VkError::VulkanMsg(_, vk::Result::TIMEOUT))
+    ));
     let cube = engine.create_cubemap(1, 1, CubeData::from_array([&[255; 4]; 6]))?;
     let storage = Arc::downgrade(&cube.storage);
     let mut renderer = crate::SkyboxRenderer::new(&engine)?;
@@ -1026,7 +1032,7 @@ impl VkOwned<vk::QueryPool> {
 
 struct FrameState {
     image_avail_sem: VkOwned<vk::Semaphore>, // present -> image acquired
-    in_flight_sem: VkOwned<vk::Semaphore>,   // queue submit -> frame finished
+    in_flight_sem: TimelineSemaphore,        // queue submit -> frame finished
     time_query: Option<VkOwned<vk::QueryPool>>,
     wait_frame: u64,
     payload: Vec<DrawPayload>,
@@ -1035,7 +1041,7 @@ struct FrameState {
 impl FrameState {
     fn new(device: &Arc<VulkanDevice>, gpu_timing: bool) -> VulkanResult<Self> {
         let mut image_avail_sem = device.make_semaphore(vk::SemaphoreType::BINARY)?;
-        let mut in_flight_sem = device.make_semaphore(vk::SemaphoreType::TIMELINE)?;
+        let mut in_flight_sem = device.make_timeline_semaphore()?;
         let time_query = if gpu_timing {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
@@ -1059,8 +1065,7 @@ impl FrameState {
     }
 
     fn wait_for_completion(&self) -> VulkanResult<()> {
-        // SAFETY: The in-flight semaphore is created as a timeline semaphore.
-        unsafe { self.in_flight_sem.wait(self.wait_frame, u64::MAX) }
+        self.in_flight_sem.wait_on_host(self.wait_frame, u64::MAX)
     }
 
     fn execute_on_finish(&mut self) {

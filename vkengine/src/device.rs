@@ -179,6 +179,11 @@ impl VulkanDevice {
         unsafe { info.create_owned(self) }
     }
 
+    /// Creates an owned timeline semaphore with initial value zero.
+    pub fn make_timeline_semaphore(self: &Arc<Self>) -> VulkanResult<TimelineSemaphore> {
+        self.make_semaphore(vk::SemaphoreType::TIMELINE).map(TimelineSemaphore)
+    }
+
     pub(crate) fn begin_one_time_commands(&self) -> VulkanResult<TransferCommands<'_>> {
         let state = self.transfer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let info = vk::CommandBufferAllocateInfo::default()
@@ -693,6 +698,32 @@ impl VkOwned<vk::Semaphore> {
             .semaphores(slice::from_ref(self))
             .values(slice::from_ref(&value));
         unsafe { self.device().wait_semaphores(&info, timeout) }.describe_err("Failed waiting semaphore")
+    }
+}
+
+/// An owned Vulkan semaphore created with the timeline type.
+#[derive(Debug)]
+pub struct TimelineSemaphore(VkOwned<vk::Semaphore>);
+
+impl TimelineSemaphore {
+    /// Blocks the calling thread until the counter reaches `value` or the timeout expires.
+    /// The timeout is in nanoseconds. Zero polls the current counter value.
+    pub fn wait_on_host(&self, value: u64, timeout: u64) -> VulkanResult<()> {
+        // SAFETY: Only the timeline factory constructs this type and ownership keeps the handle live.
+        unsafe { self.0.wait(value, timeout) }
+    }
+
+    /// Returns the raw handle for use in Vulkan submissions.
+    pub fn handle(&self) -> vk::Semaphore {
+        *self.0
+    }
+
+    pub fn set_debug_name(&mut self, name: &str) {
+        self.0.set_debug_name(name);
+    }
+
+    pub(crate) fn device(&self) -> &Arc<VulkanDevice> {
+        self.0.device()
     }
 }
 

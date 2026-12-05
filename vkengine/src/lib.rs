@@ -19,7 +19,7 @@ pub use baker::Baker;
 pub use camera::CameraInput;
 pub use camera::{Camera, CameraController, CameraProjection};
 pub use create::{CreateFromInfo, VkOwned};
-pub use device::{CubeData, ImageData, VkBuffer, VkImage, VulkanDevice};
+pub use device::{CubeData, ImageData, TimelineSemaphore, VkBuffer, VkImage, VulkanDevice};
 pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, SamplerOptions, UploadBuffer, VulkanEngine};
 pub use format::FormatInfo;
 pub use instance::{DeviceInfo, DeviceSelection, DeviceType};
