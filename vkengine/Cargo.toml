@@ -7,7 +7,6 @@ rust-version = "1.95"
 
 [features]
 default = ["scene"]
-egui = ["dep:egui", "dep:egui-winit", "winit"]
 gltf = ["dep:gltf-import", "scene"]
 gpu-markers = []
 image = ["dep:image"]
@@ -28,8 +27,6 @@ gpu-allocator = { workspace = true, features = ["vulkan"] }
 thiserror = { workspace = true }
 
 winit = { workspace = true, optional = true }
-egui = { workspace = true, features = ["bytemuck", "default_fonts"], optional = true }
-egui-winit = { workspace = true, optional = true }
 gltf-import = { path = "../gltf-import", optional = true }
 yastl = { workspace = true, optional = true }
 

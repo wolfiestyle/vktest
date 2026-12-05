@@ -1,10 +1,5 @@
-use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::{ImageData, VkBuffer, VulkanDevice};
-use crate::engine::{CmdBufferRing, DrawPayload, RecordingCommands, UploadBuffer, VulkanEngine};
-use crate::format::FormatInfo;
-use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
-use crate::texture::{Texture, TextureOptions};
-use crate::types::VulkanResult;
+//! egui rendering for vkengine's scene overlay interface.
+
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use egui::epaint::{ImageDelta, Primitive, Vertex};
@@ -13,19 +8,25 @@ use egui_winit::{EventResponse, State};
 use glam::{Mat4, camera::rh::proj::vulkan};
 use inline_spirv::include_spirv;
 use std::collections::{HashMap, HashSet};
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use vkengine::scene::{Overlay, OverlayContext};
+use vkengine::{
+    CmdBufferRing, CreateFromInfo, DrawPayload, FormatInfo, GraphicsPipelineTarget, ImageData, Pipeline, PipelineMode, RecordingCommands,
+    Shader, Texture, TextureOptions, UploadBuffer, VertexInput, VkBuffer, VkError, VkOwned, VulkanDevice, VulkanResult,
+};
 use winit::event::WindowEvent;
 use winit::window::Window;
 
-pub use egui; //FIXME: forward only what's needed to build UIs
+pub use egui;
 
 const MIN_FRAME_TIME: Duration = Duration::from_micros(1_000_000 / 60);
 const INITIAL_BUFFER_SIZE: u64 = 65536;
 
-pub struct UiRenderer {
+/// An egui renderer for a winit window. Forward events and build widgets on the event-loop thread.
+pub struct EguiOverlay {
     device: Arc<VulkanDevice>,
     context: Context,
     winit_state: State,
@@ -35,8 +36,7 @@ pub struct UiRenderer {
     textures: HashMap<TextureId, Texture>,
     textures_to_free: HashSet<TextureId>,
     shader: Shader,
-    pipeline: Arc<Pipeline>,
-    pipeline_target: GraphicsPipelineTarget,
+    pipeline: Option<(GraphicsPipelineTarget, Arc<Pipeline>)>,
     set_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
     buffers: UploadBuffer,
@@ -47,18 +47,17 @@ pub struct UiRenderer {
     last_draw_time: Option<Instant>,
 }
 
-impl UiRenderer {
-    pub fn new(window: &Window, engine: &VulkanEngine) -> VulkanResult<Self> {
-        let device = engine.device.clone();
+impl EguiOverlay {
+    pub fn new(window: &Window, device: &Arc<VulkanDevice>) -> VulkanResult<Self> {
         // SAFETY: Both stage modules are built from the engine shaders at compile time.
         let shader = unsafe {
             Shader::new(
-                &device,
+                device,
                 include_spirv!("src/shaders/gui.vert.glsl", vert, glsl),
                 include_spirv!("src/shaders/gui.frag.glsl", frag, glsl),
             )
         }?;
-        let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
+        let sampler = device.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -69,28 +68,26 @@ impl UiRenderer {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         // SAFETY: The binding borrows the sampler obtained from this engine.
-        let mut set_layout = unsafe { info.create_owned(&device) }?;
+        let mut set_layout = unsafe { info.create_owned(device) }?;
         set_layout.set_debug_name("UiRenderer desc layout");
         let push_constants = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
             .size(size_of::<PushConstants>() as _);
-        let pipeline = Self::create_pipeline(engine, &shader, &set_layout, &push_constants)?;
-
         let buffers = UploadBuffer::new(
-            &device,
+            device,
             INITIAL_BUFFER_SIZE,
             vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
             "UiRenderer buffer",
         )?;
 
-        let cmd_buffers = CmdBufferRing::new(&device)?;
+        let cmd_buffers = CmdBufferRing::new(device)?;
 
         let context = egui::Context::default();
         let winit_state = State::new(context.clone(), ViewportId::ROOT, &window, None, None, None);
 
         Ok(Self {
-            device,
+            device: Arc::clone(device),
             context,
             winit_state,
             frame_output: None,
@@ -99,8 +96,7 @@ impl UiRenderer {
             textures: Default::default(),
             textures_to_free: HashSet::new(),
             shader,
-            pipeline: Arc::new(pipeline),
-            pipeline_target: GraphicsPipelineTarget::from_engine(engine),
+            pipeline: None,
             set_layout,
             push_constants,
             buffers,
@@ -118,21 +114,24 @@ impl UiRenderer {
 
     pub fn run(&mut self, window: &Window, run_ui: impl FnMut(&mut Ui)) {
         let now = Instant::now();
-        if self.last_draw_time.is_some_and(|last_draw| now - last_draw < MIN_FRAME_TIME) {
-            return;
+        if self.last_draw_time.is_none_or(|last_draw| now - last_draw >= MIN_FRAME_TIME) {
+            self.last_draw_time = Some(now);
+            let raw_input = self.winit_state.take_egui_input(window);
+            let output = self.context.run_ui(raw_input, run_ui);
+            if let Some(pending) = &mut self.frame_output {
+                pending.append(output);
+            } else {
+                self.frame_output = Some(output);
+            }
         }
-        self.last_draw_time = Some(now);
-        let raw_input = self.winit_state.take_egui_input(window);
-        let output = self.context.run_ui(raw_input, run_ui);
-        if let Some(pending) = &mut self.frame_output {
-            pending.append(output);
-        } else {
-            self.frame_output = Some(output);
+        if let Some(output) = self.platform_output.take() {
+            self.winit_state.handle_platform_output(window, output);
         }
     }
 
-    pub fn draw(&mut self, engine: &VulkanEngine) -> VulkanResult<DrawPayload> {
-        self.rebuild_pipeline(engine)?;
+    /// Record a draw for the supplied target, including when driving `VulkanEngine` directly.
+    pub fn draw(&mut self, context: &OverlayContext<'_>) -> VulkanResult<DrawPayload> {
+        self.prepare_pipeline(context)?;
         if let Some(output) = &mut self.frame_output {
             let device = &self.device;
             let textures = &mut self.textures;
@@ -152,16 +151,16 @@ impl UiRenderer {
             self.buffers_dirty = false;
         }
 
-        let mut recording = self.cmd_buffers.begin_draw(engine)?;
+        let mut recording = context.begin_draw(&mut self.cmd_buffers)?;
         let resources = UiDrawResources {
-            pipeline: &self.pipeline,
+            pipeline: &self.pipeline.as_ref().unwrap().1,
             buffer: self.buffers.shared_buffer(self.local_frame),
             primitives: &self.primitives,
             textures: &self.textures,
             scale: self.context.pixels_per_point(),
             total_vert_size: self.total_vert_size,
         };
-        resources.build_draw_commands(&mut recording, engine);
+        resources.build_draw_commands(&mut recording, context);
         let payload = recording.finish()?;
         if self.textures_to_free.is_empty() {
             return Ok(payload);
@@ -184,12 +183,6 @@ impl UiRenderer {
             referenced
         });
         Ok(payload)
-    }
-
-    pub fn event_output(&mut self, window: &Window) {
-        if let Some(po) = self.platform_output.take() {
-            self.winit_state.handle_platform_output(window, po);
-        }
     }
 
     fn update_texture(
@@ -258,41 +251,45 @@ impl UiRenderer {
         Ok(())
     }
 
-    /// Refresh the pipeline for the current render target. Drawing also does this automatically.
-    pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
-        if !Arc::ptr_eq(&self.device, engine.device()) {
-            return Err(crate::VkError::InvalidArgument("UI renderer belongs to another device"));
+    fn prepare_pipeline(&mut self, context: &OverlayContext<'_>) -> VulkanResult<()> {
+        if !Arc::ptr_eq(&self.device, context.device()) {
+            return Err(VkError::InvalidArgument("UI renderer belongs to another device"));
         }
-        let target = GraphicsPipelineTarget::from_engine(engine);
-        if self.pipeline_target != target {
-            self.pipeline = Arc::new(Self::create_pipeline(engine, &self.shader, &self.set_layout, &self.push_constants)?);
-            self.pipeline_target = target;
+        let target = context.target();
+        if self.pipeline.as_ref().is_none_or(|(current, _)| *current != target) {
+            let pipeline = Self::create_pipeline(context, &self.shader, &self.set_layout, &self.push_constants)?;
+            self.pipeline = Some((target, Arc::new(pipeline)));
         }
         Ok(())
     }
 
     fn create_pipeline(
-        engine: &VulkanEngine, shader: &Shader, set_layout: &vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
+        context: &OverlayContext<'_>, shader: &Shader, set_layout: &vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
     ) -> VulkanResult<Pipeline> {
-        let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(engine.swapchain.format));
+        let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(context.target().color_format()));
         let specialization = vk::SpecializationMapEntry {
             constant_id: 0,
             offset: 0,
             size: size_of::<vk::Bool32>(),
         };
         let builder = Pipeline::builder_graphics(shader)
-            .vertex_input::<Vertex>()
+            .vertex_input::<UiVertex>()
             .descriptor_layout(set_layout)
             .push_constants(slice::from_ref(push_constants))
-            .render_to_swapchain(&engine.swapchain)
             .mode(PipelineMode::Overlay)
             .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb));
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
-        unsafe { builder.build(engine) }
+        unsafe { context.build_pipeline(builder) }
     }
 }
 
-impl Drop for UiRenderer {
+impl Overlay for EguiOverlay {
+    fn record(&mut self, context: &OverlayContext<'_>) -> VulkanResult<Option<DrawPayload>> {
+        self.draw(context).map(Some)
+    }
+}
+
+impl Drop for EguiOverlay {
     fn drop(&mut self) {
         if let Some(output) = self.frame_output.take() {
             output.drop_without_applying_deltas();
@@ -310,19 +307,20 @@ struct UiDrawResources<'a> {
 }
 
 impl UiDrawResources<'_> {
-    fn build_draw_commands(&self, recording: &mut RecordingCommands<'_>, engine: &VulkanEngine) {
+    fn build_draw_commands(&self, recording: &mut RecordingCommands<'_>, context: &OverlayContext<'_>) {
         let cmd_buffer = recording.command_buffer();
         recording.keep_alive(self.pipeline.clone());
         recording.keep_alive(self.buffer.clone());
-        let device = engine.device();
-        let label = device.command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]);
+        let device = context.device();
+        // SAFETY: The recorder owns the slot and the label drops before recording ends.
+        let _label = unsafe { device.begin_command_label(cmd_buffer, c"egui", [0.6, 0.2, 0.4, 1.0]) };
         unsafe {
-            self.pipeline.handle.cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
+            self.pipeline.handle().cmd_bind(cmd_buffer, vk::PipelineBindPoint::GRAPHICS);
             self.buffer.cmd_bind_vertex(cmd_buffer, 0, 0);
             self.buffer.cmd_bind_index(cmd_buffer, self.total_vert_size, vk::IndexType::UINT32);
-            device.cmd_set_viewport(cmd_buffer, 0, &[engine.swapchain.viewport()]);
+            device.cmd_set_viewport(cmd_buffer, 0, &[context.viewport()]);
         }
-        let extent = engine.swapchain.extent;
+        let extent = context.extent();
         let constants = PushConstants {
             proj: gui_projection(extent),
             scale: self.scale,
@@ -330,7 +328,7 @@ impl UiDrawResources<'_> {
         };
         unsafe {
             self.pipeline
-                .layout
+                .layout()
                 .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&constants));
         }
 
@@ -342,15 +340,16 @@ impl UiDrawResources<'_> {
                     let n_vert = mesh.vertices.len() as i32;
                     let n_idx = mesh.indices.len() as u32;
                     if let Some(scissor) = scissor_rect(prim.clip_rect, self.scale, extent) {
-                        let texture = self.textures.get(&mesh.texture_id).unwrap_or(&engine.default_texture);
-                        recording.keep_alive(texture.storage.clone());
+                        let texture = self.textures.get(&mesh.texture_id).unwrap_or_else(|| context.default_texture());
+                        recording.keep_texture_alive(texture);
+                        let image = texture.info();
                         let desc_writes = vk::WriteDescriptorSet::default()
                             .dst_binding(0)
                             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                            .image_info(slice::from_ref(&texture.info));
+                            .image_info(slice::from_ref(&image));
                         unsafe {
                             device.cmd_set_scissor(cmd_buffer, 0, &[scissor]);
-                            self.pipeline.layout.cmd_push_descriptor_set(
+                            self.pipeline.layout().cmd_push_descriptor_set(
                                 cmd_buffer,
                                 vk::PipelineBindPoint::GRAPHICS,
                                 0,
@@ -368,7 +367,37 @@ impl UiDrawResources<'_> {
                 }
             }
         }
-        drop(label);
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct UiVertex(Vertex);
+
+impl VertexInput for UiVertex {
+    fn binding_desc(binding: u32) -> vk::VertexInputBindingDescription {
+        vk::VertexInputBindingDescription::default()
+            .binding(binding)
+            .stride(size_of::<Self>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX)
+    }
+
+    fn attr_desc(binding: u32) -> Vec<vk::VertexInputAttributeDescription> {
+        [
+            (vk::Format::R32G32_SFLOAT, offset_of!(Vertex, pos)),
+            (vk::Format::R32G32_SFLOAT, offset_of!(Vertex, uv)),
+            (vk::Format::R8G8B8A8_UNORM, offset_of!(Vertex, color)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(location, (format, offset))| {
+            vk::VertexInputAttributeDescription::default()
+                .binding(binding)
+                .location(location as u32)
+                .format(format)
+                .offset(offset as u32)
+        })
+        .collect()
     }
 }
 
@@ -427,7 +456,27 @@ fn scissor_rect(rect: egui::Rect, scale: f32, framebuffer: vk::Extent2D) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::VkError;
+
+    #[test]
+    fn describes_ui_vertex_attributes_in_shader_location_order() {
+        let binding = UiVertex::binding_desc(2);
+        assert_eq!(binding.binding, 2);
+        assert_eq!(binding.stride as usize, size_of::<Vertex>());
+        assert_eq!(binding.input_rate, vk::VertexInputRate::VERTEX);
+        let attributes = UiVertex::attr_desc(binding.binding);
+        let expected = [
+            (vk::Format::R32G32_SFLOAT, offset_of!(Vertex, pos)),
+            (vk::Format::R32G32_SFLOAT, offset_of!(Vertex, uv)),
+            (vk::Format::R8G8B8A8_UNORM, offset_of!(Vertex, color)),
+        ];
+        assert_eq!(attributes.len(), expected.len());
+        for (location, (attribute, (format, offset))) in attributes.iter().zip(expected).enumerate() {
+            assert_eq!(attribute.binding, binding.binding);
+            assert_eq!(attribute.location as usize, location);
+            assert_eq!(attribute.format, format);
+            assert_eq!(attribute.offset as usize, offset);
+        }
+    }
     use glam::Vec3;
 
     #[test]

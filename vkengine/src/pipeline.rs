@@ -9,7 +9,7 @@ use std::slice;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct GraphicsPipelineTarget {
+pub struct GraphicsPipelineTarget {
     pub(crate) color_format: vk::Format,
     depth_format: vk::Format,
     samples: vk::SampleCountFlags,
@@ -17,6 +17,22 @@ pub(crate) struct GraphicsPipelineTarget {
 }
 
 impl GraphicsPipelineTarget {
+    pub fn color_format(self) -> vk::Format {
+        self.color_format
+    }
+
+    pub fn depth_format(self) -> vk::Format {
+        self.depth_format
+    }
+
+    pub fn samples(self) -> vk::SampleCountFlags {
+        self.samples
+    }
+
+    pub fn reverse_depth(self) -> bool {
+        self.reverse_depth
+    }
+
     pub(crate) fn from_engine(engine: &VulkanEngine) -> Self {
         Self {
             color_format: engine.swapchain.format,
@@ -30,6 +46,16 @@ impl GraphicsPipelineTarget {
 pub struct Pipeline {
     pub(crate) handle: VkOwned<vk::Pipeline>,
     pub(crate) layout: VkOwned<vk::PipelineLayout>,
+}
+
+impl Pipeline {
+    pub fn handle(&self) -> &VkOwned<vk::Pipeline> {
+        &self.handle
+    }
+
+    pub fn layout(&self) -> &VkOwned<vk::PipelineLayout> {
+        &self.layout
+    }
 }
 
 impl VkOwned<vk::Pipeline> {

@@ -65,5 +65,7 @@ document's default scene index when present. Use `MeshRenderer::from_gltf` to
 upload an individual imported mesh.
 
 Use `default-features = false` for a base engine build without glTF, Basis Universal, or KTX2 dependencies.
-Enable `image` on its own to upload `image::DynamicImage` textures, and enable
-`winit` or `egui` for the corresponding window and UI integrations.
+Enable `image` on its own to upload `image::DynamicImage` textures and `winit`
+for window integration. For egui, add `vkengine-egui`, construct an `EguiOverlay`
+with the window and `SceneRenderer::device()`, and pass it to `Frame::overlay`.
+Custom overlays can implement `vkengine::scene::Overlay`.

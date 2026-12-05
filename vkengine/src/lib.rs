@@ -20,10 +20,10 @@ pub use camera::CameraInput;
 pub use camera::{Camera, CameraController, CameraProjection};
 pub use create::{CreateFromInfo, VkOwned};
 pub use device::{CubeData, ImageData, TimelineSemaphore, VkBuffer, VkImage, VulkanDevice};
-pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, SamplerOptions, UploadBuffer, VulkanEngine};
+pub use engine::{CmdBufferRing, DrawPayload, MAX_LIGHTS, OverlayContext, RecordingCommands, SamplerOptions, UploadBuffer, VulkanEngine};
 pub use format::FormatInfo;
 pub use instance::{DeviceInfo, DeviceSelection, DeviceType};
-pub use pipeline::{ComputePipelineBuilder, GraphicsPipelineBuilder, Pipeline, PipelineMode, Shader};
+pub use pipeline::{ComputePipelineBuilder, GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 pub use renderer::{
     LightData, LightType, MaterialData, MaterialShadingFlags, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, PackedUvSets,
     SkyboxRenderer,
@@ -40,6 +40,3 @@ pub mod model;
 
 #[cfg(feature = "scene")]
 pub mod scene;
-
-#[cfg(feature = "egui")]
-pub mod gui;

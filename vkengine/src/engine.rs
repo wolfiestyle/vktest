@@ -2,6 +2,7 @@ use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, TimelineSemaphore, VkBuffer, VulkanDevice};
 use crate::instance::DeviceSelection;
+use crate::pipeline::{GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline};
 use crate::renderer::{LightData, MeshPipelineCache};
 use crate::swapchain::Swapchain;
 use crate::texture::Texture;
@@ -217,6 +218,11 @@ impl VulkanEngine {
     #[inline]
     pub fn device(&self) -> &Arc<VulkanDevice> {
         &self.device
+    }
+
+    /// Access the current target for a late draw. Prepare the frame first if it may need recreation.
+    pub fn overlay_context(&self) -> OverlayContext<'_> {
+        OverlayContext { engine: self }
     }
 
     /// Number of mesh pipeline variants currently cached across render targets.
@@ -898,12 +904,14 @@ impl UploadBuffer {
         Ok(Self { buffers })
     }
 
-    pub(crate) fn shared_buffer(&self, frame: u64) -> &Arc<VkBuffer> {
+    /// Borrow a slot so a recorded draw can retain it through GPU completion.
+    pub fn shared_buffer(&self, frame: u64) -> &Arc<VkBuffer> {
         &self.buffers[(frame % self.buffers.len() as u64) as usize]
     }
 
-    /// Internal full-buffer writers can discard old contents when a draw still owns this slot.
-    pub(crate) fn for_overwrite(&mut self, frame: u64) -> VulkanResult<&mut VkBuffer> {
+    /// Get a slot for a full overwrite, replacing it when a recorded draw still retains it.
+    /// Write all contents needed by the next draw before using the slot again.
+    pub fn for_overwrite(&mut self, frame: u64) -> VulkanResult<&mut VkBuffer> {
         let slot = &mut self.buffers[(frame % (QUEUE_DEPTH as u64 + 1)) as usize];
         if Arc::strong_count(slot) != 1 {
             *slot = Arc::new(slot.device().allocate_buffer(slot.size(), *slot.props())?);
@@ -950,24 +958,75 @@ impl std::ops::IndexMut<u64> for UploadBuffer {
     }
 }
 
+/// The device and current render target for recording draws after the scene.
+pub struct OverlayContext<'frame> {
+    engine: &'frame VulkanEngine,
+}
+
+impl OverlayContext<'_> {
+    pub fn device(&self) -> &Arc<VulkanDevice> {
+        self.engine.device()
+    }
+
+    pub fn target(&self) -> GraphicsPipelineTarget {
+        GraphicsPipelineTarget::from_engine(self.engine)
+    }
+
+    pub fn extent(&self) -> vk::Extent2D {
+        self.engine.swapchain.extent
+    }
+
+    pub fn viewport(&self) -> vk::Viewport {
+        self.engine.swapchain.viewport()
+    }
+
+    /// The engine's fallback white texture.
+    pub fn default_texture(&self) -> &Texture {
+        &self.engine.default_texture
+    }
+
+    /// Build a graphics pipeline compatible with this target's color, depth and sample count.
+    ///
+    /// # Safety
+    /// Shader modules and layouts must be live on this device. The other builder settings
+    /// must satisfy Vulkan valid usage and match the shaders.
+    pub unsafe fn build_pipeline(&self, builder: GraphicsPipelineBuilder<'_>) -> VulkanResult<Pipeline> {
+        unsafe { builder.render_to_swapchain(&self.engine.swapchain).build(self.engine) }
+    }
+
+    /// Begin a managed secondary draw for this target.
+    pub fn begin_draw<'ring>(&self, ring: &'ring mut CmdBufferRing) -> VulkanResult<RecordingCommands<'ring>> {
+        ring.begin_draw(self.engine)
+    }
+}
+
 /// A managed secondary command buffer that is still recording.
 /// Dropping it without finishing abandons the draw. The ring resets the slot before reusing it.
-pub(crate) struct RecordingCommands<'ring> {
+pub struct RecordingCommands<'ring> {
     slot: &'ring mut Arc<CommandSlot>,
     swapchain_generation: u64,
     resources: Vec<Arc<dyn Send + Sync>>,
 }
 
 impl RecordingCommands<'_> {
-    pub(crate) fn command_buffer(&self) -> vk::CommandBuffer {
+    /// Access the raw handle for Vulkan commands valid inside this rendering scope.
+    /// Raw recording must preserve the guard's exclusive pool access and keep the buffer in
+    /// its recording state. Retain every referenced resource through GPU completion.
+    pub fn command_buffer(&self) -> vk::CommandBuffer {
         self.slot.buffer
     }
 
-    pub(crate) fn keep_alive(&mut self, resource: Arc<dyn Send + Sync>) {
+    /// Retain a resource through GPU completion, or until an unsubmitted draw is dropped.
+    pub fn keep_alive(&mut self, resource: Arc<dyn Send + Sync>) {
         self.resources.push(resource);
     }
 
-    pub(crate) fn finish(mut self) -> VulkanResult<DrawPayload> {
+    /// Retain a texture's image and view through GPU completion.
+    pub fn keep_texture_alive(&mut self, texture: &Texture) {
+        self.keep_alive(texture.storage.clone());
+    }
+
+    pub fn finish(mut self) -> VulkanResult<DrawPayload> {
         let cmd_buffer = self.slot.buffer;
         // SAFETY: The ring started recording this buffer and remains exclusively borrowed.
         unsafe { self.slot.pool.device().end_command_buffer(cmd_buffer) }

@@ -1,0 +1,16 @@
+[package]
+name = "vkengine-egui"
+version = "0.1.0"
+authors = ["SnowDerg <slayerbeast@gmail.com>"]
+edition = "2024"
+rust-version = "1.95"
+
+[dependencies]
+vkengine = { path = "../vkengine", default-features = false, features = ["scene", "winit"] }
+ash = { workspace = true }
+bytemuck = { workspace = true }
+egui = { workspace = true, features = ["bytemuck", "default_fonts"] }
+egui-winit = { workspace = true }
+glam = { workspace = true, features = ["bytemuck"] }
+inline-spirv = { workspace = true }
+winit = { workspace = true }

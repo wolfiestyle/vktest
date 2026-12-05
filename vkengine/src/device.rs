@@ -154,7 +154,8 @@ impl VulkanDevice {
         self.with_queues(|_, _| unsafe { self.device.device_wait_idle() })
     }
 
-    pub(crate) fn get_sampler(&self, mut params: SamplerOptions) -> VulkanResult<vk::Sampler> {
+    /// Get a cached sampler. The device retains it for the device's lifetime.
+    pub fn get_sampler(&self, mut params: SamplerOptions) -> VulkanResult<vk::Sampler> {
         use std::collections::hash_map::Entry;
         if let Some(aniso) = &mut params.anisotropy {
             *aniso = (*aniso).clamp(1, self.dev_info().max_aniso as u8);
@@ -671,6 +672,15 @@ impl VulkanDevice {
     #[inline]
     pub(crate) fn command_label(&self, cmd_buffer: vk::CommandBuffer, name: &CStr, color: [f32; 4]) -> CommandLabel<'_> {
         CommandLabel::new(self.debug_utils(), cmd_buffer, name, color)
+    }
+
+    /// Begin a debug label on a raw command buffer and end it when the guard drops.
+    ///
+    /// # Safety
+    /// The command buffer must be recording on this device. Keep exclusive access to it
+    /// and its pool until the guard drops, before ending or abandoning recording.
+    pub unsafe fn begin_command_label(&self, cmd_buffer: vk::CommandBuffer, name: &CStr, color: [f32; 4]) -> impl Drop + '_ {
+        self.command_label(cmd_buffer, name, color)
     }
 
     pub fn get_memory_info(&self) -> String {

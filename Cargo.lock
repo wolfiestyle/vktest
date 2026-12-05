@@ -3399,8 +3399,6 @@ dependencies = [
  "bitfield-struct",
  "bytemuck",
  "bytemuck_derive",
- "egui",
- "egui-winit",
  "glam",
  "gltf-import",
  "gpu-allocator",
@@ -3415,12 +3413,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vkengine-egui"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "egui",
+ "egui-winit",
+ "glam",
+ "inline-spirv",
+ "vkengine",
+ "winit",
+]
+
+[[package]]
 name = "vktest"
 version = "0.1.0"
 dependencies = [
  "clap",
  "glam",
  "vkengine",
+ "vkengine-egui",
  "winit",
 ]
 

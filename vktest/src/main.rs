@@ -9,10 +9,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use vkengine::gltf::import::GltfData;
-use vkengine::gui::egui;
 use vkengine::model::ModelData;
-use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, SceneRenderer, SkyboxView};
+use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, Overlay, SceneRenderer, SkyboxView};
 use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightType, VkError, VulkanResult};
+use vkengine_egui::{EguiOverlay, egui};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::EventLoop;
@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some(renderer.load_environment(args.skybox.as_deref().unwrap_or(Path::new("data/skybox.exr")), options)?)
     };
-    let mut gui = (!args.no_gui).then(|| renderer.create_egui_overlay(&window)).transpose()?;
+    let mut gui = (!args.no_gui).then(|| EguiOverlay::new(&window, renderer.device())).transpose()?;
     let mut show_gui = true;
 
     let mut prev_time = renderer.stats().timestamp;
@@ -109,7 +109,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 renderer.resize(size.width, size.height);
                 window.request_redraw();
             }
-            let consumed = gui.as_mut().is_some_and(|gui| gui.event_input(&window, &event));
+            let consumed = gui.as_mut().is_some_and(|gui| gui.event_input(&window, &event).consumed);
             if !args.lock_camera {
                 camera_input.handle_window_event(&mut controller, &event, consumed);
             }
@@ -158,7 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         lights: &lights,
                         environment,
                         background,
-                        overlay: gui.as_mut(),
+                        overlay: gui.as_mut().map(|overlay| overlay as &mut dyn Overlay),
                     };
                     match renderer.render(frame) {
                         Ok(FrameOutcome::Presented) => {

@@ -171,7 +171,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 lights: &[],
                 environment: None,
                 background: Background::default(),
-                #[cfg(feature = "egui")]
                 overlay: None,
             }) {
                 Ok(FrameOutcome::Presented) => {

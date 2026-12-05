@@ -92,11 +92,6 @@ impl_format!(norm [i16; 2], 1, vk::Format::R16G16_SNORM);
 impl_format!(norm [i16; 3], 1, vk::Format::R16G16B16_SNORM);
 impl_format!(norm [i16; 4], 1, vk::Format::R16G16B16A16_SNORM);
 
-#[cfg(feature = "egui")]
-impl_format!(egui::Pos2, 1, vk::Format::R32G32_SFLOAT);
-#[cfg(feature = "egui")]
-impl_format!(norm egui::Color32, 1, vk::Format::R8G8B8A8_UNORM);
-
 pub trait IndexInput: Copy {
     const VK_INDEX_TYPE: vk::IndexType;
 }
@@ -184,9 +179,6 @@ impl_vertex!(tuple: A 0, B 1, C 2, D 3);
 impl_vertex!(tuple: A 0, B 1, C 2, D 3, E 4);
 impl_vertex!(tuple: A 0, B 1, C 2, D 3, E 4, F 5);
 
-#[cfg(feature = "egui")]
-impl_vertex!(struct egui::epaint::Vertex: pos, uv, color norm);
-
 impl_vertex!(struct crate::model::Vertex:
     position,
     normal norm,
@@ -256,17 +248,5 @@ mod tests {
         assert_vertex_layout::<Vertex>(&expected);
         #[cfg(feature = "gltf")]
         assert_vertex_layout::<gltf_import::Vertex>(&expected);
-    }
-
-    #[cfg(feature = "egui")]
-    #[test]
-    fn describes_ui_vertex_attributes_in_shader_location_order() {
-        use egui::epaint::Vertex;
-
-        assert_vertex_layout::<Vertex>(&[
-            (Format::R32G32_SFLOAT, offset_of!(Vertex, pos)),
-            (Format::R32G32_SFLOAT, offset_of!(Vertex, uv)),
-            (Format::R8G8B8A8_UNORM, offset_of!(Vertex, color)),
-        ]);
     }
 }

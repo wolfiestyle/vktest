@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "vkengine",
+    "vkengine-egui",
     "vktest",
     "gltf-import",
 ]

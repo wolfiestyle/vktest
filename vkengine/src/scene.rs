@@ -18,10 +18,11 @@ use glam::Affine3A;
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::model::{MeshId, ModelData};
 use crate::{
-    Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanEngine,
-    VulkanResult,
+    Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanDevice,
+    VulkanEngine, VulkanResult,
 };
 
+pub use crate::OverlayContext;
 pub use material::ModelResources;
 pub(crate) use mesh::UploadedMesh;
 pub use mesh::{BlendRenderer, Scene, SceneMesh, SceneModel};
@@ -133,8 +134,15 @@ pub struct Frame<'a> {
     pub lights: &'a [LightData],
     pub environment: Option<EnvironmentId>,
     pub background: Background,
-    #[cfg(feature = "egui")]
-    pub overlay: Option<&'a mut EguiOverlay>,
+    pub overlay: Option<&'a mut dyn Overlay>,
+}
+
+/// Records an optional draw that executes after the scene in the same rendering scope.
+pub trait Overlay {
+    /// Called on the thread rendering the frame, after the render target is prepared.
+    /// The draw shares the scene's color and depth attachments. Return `Ok(None)` to skip it.
+    /// A recording error is logged and the scene is still submitted.
+    fn record(&mut self, context: &OverlayContext<'_>) -> VulkanResult<Option<DrawPayload>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,12 +447,9 @@ impl SceneRenderer {
         self.engine.device().get_memory_info()
     }
 
-    #[cfg(feature = "egui")]
-    pub fn create_egui_overlay(&self, window: &winit::window::Window) -> VulkanResult<EguiOverlay> {
-        Ok(EguiOverlay {
-            renderer: self.id,
-            ui: crate::gui::UiRenderer::new(window, &self.engine)?,
-        })
+    /// The device used to create resources for this renderer, including overlays.
+    pub fn device(&self) -> &Arc<VulkanDevice> {
+        self.engine.device()
     }
 
     pub fn render(&mut self, frame: Frame<'_>) -> VulkanResult<FrameOutcome> {
@@ -466,10 +471,6 @@ impl SceneRenderer {
                 (None, Some(view))
             }
         };
-        #[cfg(feature = "egui")]
-        if frame.overlay.as_ref().is_some_and(|overlay| overlay.renderer != self.id) {
-            return Err(VkError::InvalidArgument("overlay belongs to another renderer"));
-        }
         let samples = vk::SampleCountFlags::from_raw(self.settings.msaa_samples);
         if !self.engine.prepare_frame_with_settings(samples, self.settings.vsync)? {
             return Ok(FrameOutcome::Skipped);
@@ -510,13 +511,9 @@ impl SceneRenderer {
                 let result = &mut skybox_draw;
                 scope.execute(move || *result = Some(skybox.render(engine, cubemap)));
             }
-            // egui-winit owns an AppKit event monitor on macOS.
-            #[cfg(feature = "egui")]
-            {
-                frame.overlay.map(|overlay| overlay.ui.draw(engine))
-            }
-            #[cfg(not(feature = "egui"))]
-            None
+            frame
+                .overlay
+                .and_then(|overlay| overlay.record(&engine.overlay_context()).transpose())
         });
 
         let mut visibility = PrimitiveVisibility::default();
@@ -554,25 +551,5 @@ impl SceneRenderer {
             }
             false => Ok(FrameOutcome::Skipped),
         }
-    }
-}
-
-/// An egui layer presented after the scene. Build widgets and forward window
-/// events on the event-loop thread.
-#[cfg(feature = "egui")]
-pub struct EguiOverlay {
-    renderer: u64,
-    ui: crate::gui::UiRenderer,
-}
-
-#[cfg(feature = "egui")]
-impl EguiOverlay {
-    pub fn event_input(&mut self, window: &winit::window::Window, event: &winit::event::WindowEvent) -> bool {
-        self.ui.event_input(window, event).consumed
-    }
-
-    pub fn run(&mut self, window: &winit::window::Window, build: impl FnMut(&mut crate::gui::egui::Ui)) {
-        self.ui.run(window, build);
-        self.ui.event_output(window);
     }
 }
