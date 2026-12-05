@@ -409,7 +409,7 @@ impl VulkanEngine {
     }
 
     fn record_primary_command_buffer(
-        &self, cmd_buffer: vk::CommandBuffer, draw_cmds: &[DrawPayload], image_idx: usize, frame: &FrameState,
+        &self, cmd_buffer: vk::CommandBuffer, draw_cmds: &[DrawPayload], image_idx: usize, frame: &CompletedFrame<'_>,
         clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<()> {
         let begin_info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -419,10 +419,10 @@ impl VulkanEngine {
                 .describe_err("Failed to begin recording command buffer")?;
         }
         let frame_label = self.device.command_label(cmd_buffer, c"Frame", [0.20, 0.35, 0.60, 1.0]);
-        let time_query = frame.time_query.as_ref();
+        let time_query = frame.state.time_query.as_ref();
         if let Some(pool) = time_query {
             // SAFETY: This frame slot has completed its previous submission.
-            unsafe { pool.cmd_reset(cmd_buffer, 0, 2) };
+            unsafe { pool.cmd_reset(cmd_buffer) };
         }
 
         // SAFETY: The primary command buffer is exclusively recording on this device,
@@ -458,7 +458,7 @@ impl VulkanEngine {
 
         unsafe {
             if let Some(pool) = time_query {
-                pool.cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, 0);
+                pool.cmd_write(cmd_buffer, FrameTimestamp::Start);
             }
             {
                 let _rendering = self.device.command_label(cmd_buffer, c"Scene rendering", [0.25, 0.50, 0.65, 1.0]);
@@ -469,7 +469,7 @@ impl VulkanEngine {
                 self.device.cmd_end_rendering(cmd_buffer);
             }
             if let Some(pool) = time_query {
-                pool.cmd_write_timestamp(cmd_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, 1);
+                pool.cmd_write(cmd_buffer, FrameTimestamp::End);
             }
             self.device.transition_image_layout(
                 cmd_buffer,
@@ -575,7 +575,7 @@ impl VulkanEngine {
         self.cpu_time = Instant::now() - self.cpu_time_start;
 
         // wait for previous frame finished, so we can modify or reuse resources
-        frame.wait_for_completion()?;
+        let completed = frame.wait_for_completion()?;
 
         // the swapchain image id is available before it's actually ready to use, but we still
         // need to wait for a free semaphore
@@ -601,21 +601,15 @@ impl VulkanEngine {
                 .reset_command_buffer(command_buffer, Default::default())
                 .describe_err("Failed to reset command buffer")?;
         }
-        self.record_primary_command_buffer(command_buffer, &draw_cmds, image_idx as _, frame, clear_color)?;
+        self.record_primary_command_buffer(command_buffer, &draw_cmds, image_idx as _, &completed, clear_color)?;
+        let timestamps = completed.timestamps();
 
         // cleanup previous frame resources
         let frame = &mut self.frame_state[frame_idx];
         frame.execute_on_finish();
 
-        if frame.wait_frame != 0
-            && let Some(pool) = &frame.time_query
-        {
-            let mut query_data = [0u64; 2];
-            // SAFETY: This slot's previous submission completed and wrote both queries.
-            let query_res = unsafe { pool.get_results(0, &mut query_data, vk::QueryResultFlags::TYPE_64) };
-            if query_res.is_ok() {
-                self.gpu_time = elapsed_timestamp_ticks(query_data, self.device.dev_info().timestamp_valid_bits);
-            }
+        if let Some(timestamps) = timestamps {
+            self.gpu_time = elapsed_timestamp_ticks(timestamps, self.device.dev_info().timestamp_valid_bits);
         }
         self.prev_frame_time = self.last_frame_time;
         self.last_frame_time = Instant::now();
@@ -732,6 +726,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let events = EventLoop::builder().with_any_thread(true).build()?;
     let window = events.create_window(Window::default_attributes().with_visible(false))?;
     let mut engine = VulkanEngine::new(Arc::new(window), "Draw lifetime test", Default::default())?;
+    assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_none());
     let timeline = &engine.frame_state[0].in_flight_sem;
     timeline.wait_on_host(0, 0)?;
     assert!(matches!(
@@ -759,6 +754,9 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let next = renderer.render(&engine, &cube)?;
     assert_ne!(delayed.cmd_buffer, next.cmd_buffer);
     assert!(engine.submit_draw_commands([next])?);
+    if engine.device.dev_info().timestamp_valid_bits != 0 {
+        assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_some());
+    }
     for _ in 0..QUEUE_DEPTH + 1 {
         let draw = renderer.render(&engine, &cube)?;
         assert!(engine.submit_draw_commands([draw])?);
@@ -784,6 +782,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     for _ in 0..=QUEUE_DEPTH {
         assert!(engine.submit_draw_commands([])?);
     }
+    assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_none());
     assert_eq!(engine.get_gpu_time(), Duration::ZERO);
     Ok(())
 }
@@ -1070,10 +1069,76 @@ impl VkOwned<vk::QueryPool> {
     }
 }
 
+enum FrameTimestamp {
+    Start = 0,
+    End = 1,
+}
+
+#[derive(Debug)]
+struct TimestampQueryPool(VkOwned<vk::QueryPool>);
+
+impl TimestampQueryPool {
+    const COUNT: usize = 2;
+
+    fn new(device: &Arc<VulkanDevice>) -> VulkanResult<Self> {
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(Self::COUNT as u32);
+        // SAFETY: The info creates a timestamp pool with a valid, nonzero query count.
+        let mut pool = unsafe { info.create_owned(device) }?;
+        pool.set_debug_name("Timestamp QueryPool");
+        Ok(Self(pool))
+    }
+
+    /// # Safety
+    /// The command buffer must be recording on this device and prior uses of the pool must be synchronized.
+    unsafe fn cmd_reset(&self, commands: vk::CommandBuffer) {
+        unsafe { self.0.cmd_reset(commands, 0, Self::COUNT as u32) };
+    }
+
+    /// # Safety
+    /// The command buffer must be recording on a graphics queue on this device that supports
+    /// timestamps. The query must have been reset, and the pool must outlive the submission.
+    unsafe fn cmd_write(&self, commands: vk::CommandBuffer, timestamp: FrameTimestamp) {
+        unsafe {
+            self.0
+                .cmd_write_timestamp(commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, timestamp as u32)
+        };
+    }
+
+    /// # Safety
+    /// The submission that reset and wrote both queries must have completed.
+    unsafe fn read_completed(&self) -> Option<[u64; Self::COUNT]> {
+        #[repr(C, align(8))]
+        struct Results([u64; TimestampQueryPool::COUNT]);
+        let mut results = Results([0; Self::COUNT]);
+        // SAFETY: The caller guarantees the queries were written. The output holds one
+        // aligned u64 per query, matching TYPE_64 with no extra result fields.
+        unsafe { self.0.get_results(0, &mut results.0, vk::QueryResultFlags::TYPE_64) }.ok()?;
+        Some(results.0)
+    }
+}
+
+/// Proof that this slot's previous submission, if any, reached its timeline value.
+struct CompletedFrame<'a> {
+    state: &'a FrameState,
+}
+
+impl CompletedFrame<'_> {
+    fn timestamps(&self) -> Option<[u64; TimestampQueryPool::COUNT]> {
+        if self.state.wait_frame == 0 {
+            return None;
+        }
+        let pool = self.state.time_query.as_ref()?;
+        // SAFETY: The wait succeeded for the nonzero value set by the submission that wrote this pool.
+        unsafe { pool.read_completed() }
+    }
+}
+
 struct FrameState {
     image_avail_sem: VkOwned<vk::Semaphore>, // present -> image acquired
     in_flight_sem: TimelineSemaphore,        // queue submit -> frame finished
-    time_query: Option<VkOwned<vk::QueryPool>>,
+    time_query: Option<TimestampQueryPool>,
     wait_frame: u64,
     payload: Vec<DrawPayload>,
 }
@@ -1082,17 +1147,7 @@ impl FrameState {
     fn new(device: &Arc<VulkanDevice>, gpu_timing: bool) -> VulkanResult<Self> {
         let mut image_avail_sem = device.make_semaphore(vk::SemaphoreType::BINARY)?;
         let mut in_flight_sem = device.make_timeline_semaphore()?;
-        let time_query = if gpu_timing {
-            let info = vk::QueryPoolCreateInfo::default()
-                .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(2);
-            // SAFETY: This graphics queue supports timestamps, and the pool requests two slots.
-            let mut pool = unsafe { info.create_owned(device) }?;
-            pool.set_debug_name("Timestamp QueryPool");
-            Some(pool)
-        } else {
-            None
-        };
+        let time_query = gpu_timing.then(|| TimestampQueryPool::new(device)).transpose()?;
         image_avail_sem.set_debug_name("Image available semaphore");
         in_flight_sem.set_debug_name("In-flight semaphore");
         Ok(Self {
@@ -1104,8 +1159,9 @@ impl FrameState {
         })
     }
 
-    fn wait_for_completion(&self) -> VulkanResult<()> {
-        self.in_flight_sem.wait_on_host(self.wait_frame, u64::MAX)
+    fn wait_for_completion(&self) -> VulkanResult<CompletedFrame<'_>> {
+        self.in_flight_sem.wait_on_host(self.wait_frame, u64::MAX)?;
+        Ok(CompletedFrame { state: self })
     }
 
     fn execute_on_finish(&mut self) {
