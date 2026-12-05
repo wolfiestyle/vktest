@@ -40,8 +40,8 @@ pub struct VulkanEngine {
     main_cmd_buffers: CmdBufferRing,
     frame_state: Vec<FrameState>,
     current_frame: u64,
-    pub(crate) default_texture: Texture,
-    pub(crate) default_normalmap: Texture,
+    default_texture: Texture,
+    default_normalmap: Texture,
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
     pub(crate) mesh_pipelines: Mutex<MeshPipelineCache>,
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
@@ -218,6 +218,16 @@ impl VulkanEngine {
     #[inline]
     pub fn device(&self) -> &Arc<VulkanDevice> {
         &self.device
+    }
+
+    /// The engine's shared white fallback texture.
+    pub fn default_texture(&self) -> &Texture {
+        &self.default_texture
+    }
+
+    /// The engine's shared flat tangent-space normal map.
+    pub fn default_normalmap(&self) -> &Texture {
+        &self.default_normalmap
     }
 
     /// Access the current target for a late draw. Prepare the frame first if it may need recreation.
@@ -982,7 +992,7 @@ impl OverlayContext<'_> {
 
     /// The engine's fallback white texture.
     pub fn default_texture(&self) -> &Texture {
-        &self.engine.default_texture
+        self.engine.default_texture()
     }
 
     /// Build a graphics pipeline compatible with this target's color, depth and sample count.

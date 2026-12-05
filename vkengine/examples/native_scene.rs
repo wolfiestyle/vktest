@@ -1,11 +1,9 @@
 //! Run with `cargo run -p vkengine --example native_scene --features winit`.
 
-use ash::vk;
-use glam::{Affine2, Affine3A, Quat, Vec3};
+use glam::{Affine3A, Quat, Vec3};
 use std::error::Error;
 use vkengine::model::{
-    Aabb, Indices, MaterialDesc, MaterialId, MeshData, MeshId, MeshInstance, MeshPrimitive, ModelData, SceneData, TextureBinding,
-    TextureData, TextureId, TexturePixels, TextureSource, Vertex,
+    Aabb, Indices, MaterialDesc, MaterialId, MeshData, MeshId, MeshInstance, MeshPrimitive, ModelData, SceneData, Vertex,
 };
 use vkengine::scene::{Background, Frame, FrameOutcome, SceneRenderer};
 use vkengine::{Camera, MeshShading};
@@ -45,22 +43,8 @@ fn triangle_asset() -> ModelData {
         }],
         materials: vec![MaterialDesc {
             shading: MeshShading::Unlit,
-            base_color_texture: Some(TextureBinding {
-                texture: TextureId(0),
-                transform: Affine2::IDENTITY,
-            }),
             double_sided: true,
             ..MaterialDesc::default()
-        }],
-        textures: vec![TextureData {
-            name: Some("White".into()),
-            sampler: Default::default(),
-            source: TextureSource::Pixels(TexturePixels {
-                size: [1, 1],
-                format: vk::Format::R8G8B8A8_SRGB,
-                bytes: vec![255; 4],
-                options: Default::default(),
-            }),
         }],
         scenes: vec![SceneData {
             instances: vec![MeshInstance {
@@ -72,6 +56,7 @@ fn triangle_asset() -> ModelData {
             ..SceneData::default()
         }],
         default_scene: Some(0),
+        ..ModelData::default()
     }
 }
 

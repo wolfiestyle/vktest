@@ -77,7 +77,7 @@ impl ModelResources {
         Ok(Self {
             desc_pool,
             _uv_transforms: uv_transforms,
-            _default_textures: [engine.default_texture.storage.clone(), engine.default_normalmap.storage.clone()],
+            _default_textures: [engine.default_texture().storage.clone(), engine.default_normalmap().storage.clone()],
             _additional_textures: Vec::new(),
             textures,
             material_desc,

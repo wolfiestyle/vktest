@@ -164,6 +164,7 @@ pub struct TextureBinding {
     pub transform: Affine2,
 }
 
+/// Material parameters and optional texture bindings. Missing bindings use the renderer's fallback for that slot.
 #[derive(Debug, Clone)]
 pub struct MaterialDesc {
     pub name: Option<String>,
