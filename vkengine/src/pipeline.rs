@@ -2,7 +2,7 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::VulkanDevice;
 use crate::engine::VulkanEngine;
 use crate::swapchain::Swapchain;
-use crate::types::{ErrorDescription, VulkanResult};
+use crate::types::{ErrorDescription, VkError, VulkanResult};
 use crate::vertex::VertexInput;
 use ash::vk;
 use std::slice;
@@ -47,6 +47,7 @@ pub struct Pipeline {
     pub(crate) handle: VkOwned<vk::Pipeline>,
     pub(crate) layout: VkOwned<vk::PipelineLayout>,
     pub(crate) bind_point: vk::PipelineBindPoint,
+    layout_info: PipelineLayoutInfo,
 }
 
 impl Pipeline {
@@ -57,6 +58,99 @@ impl Pipeline {
     pub fn layout(&self) -> &VkOwned<vk::PipelineLayout> {
         &self.layout
     }
+
+    pub(crate) fn layout_info(&self) -> &PipelineLayoutInfo {
+        &self.layout_info
+    }
+}
+
+/// The layout and its non-overlapping push constant updates.
+#[derive(Clone)]
+pub(crate) struct PipelineLayoutInfo {
+    pub(crate) handle: vk::PipelineLayout,
+    push_constant_updates: Arc<[vk::PushConstantRange]>,
+}
+
+impl PipelineLayoutInfo {
+    fn new(handle: vk::PipelineLayout, ranges: &[vk::PushConstantRange]) -> Self {
+        Self {
+            handle,
+            push_constant_updates: push_constant_updates(ranges).into(),
+        }
+    }
+
+    /// # Safety
+    /// The live layout and actively recording command buffer must belong to `device`.
+    /// The caller must hold exclusive host access to the command buffer and pool.
+    pub(crate) unsafe fn push_constant_block<T: bytemuck::NoUninit>(
+        &self, device: &VulkanDevice, commands: vk::CommandBuffer, value: &T,
+    ) -> VulkanResult<()> {
+        let updates = &self.push_constant_updates;
+        let (first, last) = updates
+            .first()
+            .zip(updates.last())
+            .ok_or(VkError::InvalidArgument("the bound pipeline has no push constant ranges"))?;
+        let bytes = bytemuck::bytes_of(value);
+        let block_size = (last.offset + last.size - first.offset) as usize;
+        if bytes.len() != block_size {
+            return Err(VkError::InvalidArgument(
+                "push constant value size does not match the pipeline block",
+            ));
+        }
+        for update in updates.iter() {
+            let start = (update.offset - first.offset) as usize;
+            let end = start + update.size as usize;
+            // SAFETY: The caller supplies the live layout and active recording. Each update
+            // covers bytes declared for exactly these shader stages.
+            unsafe { device.cmd_push_constants(commands, self.handle, update.stage_flags, update.offset, &bytes[start..end]) };
+        }
+        Ok(())
+    }
+}
+
+fn push_constant_updates(ranges: &[vk::PushConstantRange]) -> Vec<vk::PushConstantRange> {
+    if ranges.len() <= 1 {
+        return ranges.to_vec();
+    }
+    let mut boundaries: Vec<_> = ranges.iter().flat_map(|range| [range.offset, range.offset + range.size]).collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    // Between consecutive boundaries the set of shader stages covering each byte is constant.
+    let mut updates = Vec::new();
+    for segment in boundaries.windows(2) {
+        let start = segment[0];
+        let end = segment[1];
+        let stages = ranges
+            .iter()
+            .filter(|range| range.offset <= start && start < range.offset + range.size)
+            .fold(vk::ShaderStageFlags::empty(), |stages, range| stages | range.stage_flags);
+        if !stages.is_empty() {
+            updates.push(vk::PushConstantRange::default().stage_flags(stages).offset(start).size(end - start));
+        }
+    }
+    updates
+}
+
+#[cfg(test)]
+#[test]
+fn push_constant_updates_split_overlaps_and_skip_gaps() {
+    let vertex = vk::ShaderStageFlags::VERTEX;
+    let fragment = vk::ShaderStageFlags::FRAGMENT;
+    let compute = vk::ShaderStageFlags::COMPUTE;
+    let ranges = [
+        vk::PushConstantRange::default().stage_flags(compute).offset(20).size(4),
+        vk::PushConstantRange::default().stage_flags(fragment).offset(8).size(8),
+        vk::PushConstantRange::default().stage_flags(vertex).offset(4).size(8),
+    ];
+    let updates: Vec<_> = push_constant_updates(&ranges)
+        .iter()
+        .map(|range| (range.offset, range.size, range.stage_flags))
+        .collect();
+    assert_eq!(
+        updates,
+        [(4, 4, vertex), (8, 4, vertex | fragment), (12, 4, fragment), (20, 4, compute)]
+    );
 }
 
 impl VkOwned<vk::Pipeline> {
@@ -376,11 +470,13 @@ impl<'a> GraphicsPipelineBuilder<'a> {
             .push_constant_ranges(self.push_constants);
         // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
         let layout = unsafe { info.create_owned(&engine.device) }?;
+        let layout_info = PipelineLayoutInfo::new(*layout, self.push_constants);
         let handle = Pipeline::create_graphics_pipeline(engine, *layout, self)?;
         Ok(Pipeline {
             handle,
             layout,
             bind_point: vk::PipelineBindPoint::GRAPHICS,
+            layout_info,
         })
     }
 }
@@ -434,11 +530,13 @@ impl<'a> ComputePipelineBuilder<'a> {
             .push_constant_ranges(self.push_constants);
         // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
         let layout = unsafe { info.create_owned(&engine.device) }?;
+        let layout_info = PipelineLayoutInfo::new(*layout, self.push_constants);
         let handle = Pipeline::create_compute_pipeline(engine, *layout, self)?;
         Ok(Pipeline {
             handle,
             layout,
             bind_point: vk::PipelineBindPoint::COMPUTE,
+            layout_info,
         })
     }
 }

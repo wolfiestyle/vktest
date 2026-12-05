@@ -284,9 +284,7 @@ impl Baker {
                     image_view: **view,
                     ..prefmap.info
                 };
-                self.prefilter_pipeline
-                    .layout
-                    .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&level));
+                compute.push_constant_block(&level)?;
                 compute.push_descriptor_set(
                     0,
                     &[vk::WriteDescriptorSet::default()

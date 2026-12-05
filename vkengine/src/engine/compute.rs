@@ -86,6 +86,13 @@ impl<'ring> ComputeCommands<'ring> {
         unsafe { self.recording.push_descriptor_set(set, writes) }
     }
 
+    /// Pushes a value matching the shader's layout across the bound pipeline's declared ranges.
+    /// The value's first byte corresponds to the lowest declared offset. Include explicit
+    /// padding for gaps between ranges, which are skipped when recording updates.
+    pub fn push_constant_block<T: bytemuck::NoUninit>(&mut self, value: &T) -> VulkanResult<()> {
+        self.recording.push_constant_block(value)
+    }
+
     /// Records a dispatch using the currently bound compute pipeline.
     ///
     /// # Safety

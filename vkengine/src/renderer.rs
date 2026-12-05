@@ -635,12 +635,7 @@ impl<V: 'static> MeshDrawResources<'_, V> {
                     slice::from_ref(&submesh.descriptor),
                     &[],
                 );
-                layout.cmd_push_constants(
-                    cmd_buffer,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    bytemuck::bytes_of(&submesh.material_data),
-                );
+                recording.push_constant_block(&submesh.material_data)?;
                 // SAFETY: The caller guarantees that the offset fits in i32 and the draw stays within the uploaded buffers.
                 self.device.cmd_draw_indexed(
                     cmd_buffer,
@@ -1069,12 +1064,7 @@ impl SkyboxRenderer {
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(slice::from_ref(&cubemap.info))],
             )?;
-            self.pipeline.layout.cmd_push_constants(
-                cmd_buffer,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&params),
-            );
+            recording.push_constant_block(&params)?;
             self.device.cmd_draw(cmd_buffer, 3, 1, 0, 0);
         }
 

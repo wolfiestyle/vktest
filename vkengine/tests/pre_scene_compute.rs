@@ -41,7 +41,8 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
         "#version 450
         layout(local_size_x = 1) in;
         layout(set = 0, binding = 0, std430) buffer Output { uint value; };
-        void main() { value += 21; }",
+        layout(push_constant) uniform Params { layout(offset = 16) uint increment; };
+        void main() { value += increment; }",
         comp,
         glsl
     );
@@ -53,11 +54,18 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
     let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
         .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
         .bindings(slice::from_ref(&binding));
-    // SAFETY: The shader has a single storage buffer, matching the push descriptor layout.
+    let range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .offset(16)
+        .size(size_of::<u32>() as u32);
+    // SAFETY: The descriptor layout and push constant range match the shader's bindings.
     let (layout, pipeline) = unsafe {
         let shader = vk::ShaderModuleCreateInfo::default().code(shader_code).create_owned(device)?;
         let layout = layout_info.create_owned(device)?;
-        let pipeline = context.build_pipeline(Pipeline::builder_compute(*shader).descriptor_layouts(slice::from_ref(&*layout)))?;
+        let builder = Pipeline::builder_compute(*shader)
+            .descriptor_layout(&layout)
+            .push_constants(slice::from_ref(&range));
+        let pipeline = context.build_pipeline(builder)?;
         (Arc::new(layout), Arc::new(pipeline))
     };
     let mut buffer = device.allocate_cpu_buffer(size_of::<u32>() as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
@@ -94,6 +102,8 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
                 Err(VkError::InvalidArgument(_))
             ));
             commands.bind_pipeline(&pipeline)?;
+            assert!(matches!(commands.push_constant_block(&21_u64), Err(VkError::InvalidArgument(_))));
+            commands.push_constant_block(&21_u32)?;
             commands.push_descriptor_set(0, &[write])?;
             commands.dispatch([1, 1, 1])?;
             if query == 1 {

@@ -323,11 +323,7 @@ impl UiDrawResources<'_> {
             scale: self.scale,
             _unused: Default::default(),
         };
-        unsafe {
-            self.pipeline
-                .layout()
-                .cmd_push_constants(cmd_buffer, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&constants));
-        }
+        recording.push_constant_block(&constants)?;
 
         let mut buffers_bound = false;
         let mut vert_offset = 0;

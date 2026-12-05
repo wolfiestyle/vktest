@@ -1,12 +1,12 @@
 use super::VulkanDevice;
-use crate::pipeline::Pipeline;
+use crate::pipeline::{Pipeline, PipelineLayoutInfo};
 use crate::types::{VkError, VulkanResult};
 use ash::vk;
 
 pub(crate) struct ComputeRecording<'a> {
     device: &'a VulkanDevice,
     buffer: vk::CommandBuffer,
-    bound_layout: Option<vk::PipelineLayout>,
+    bound_layout: Option<PipelineLayoutInfo>,
 }
 
 impl<'a> ComputeRecording<'a> {
@@ -34,7 +34,7 @@ impl<'a> ComputeRecording<'a> {
         // SAFETY: The recorder has exclusive access. The checks establish the device and
         // bind point, and the caller retains the pipeline.
         unsafe { pipeline.handle().cmd_bind(self.buffer, vk::PipelineBindPoint::COMPUTE) };
-        self.bound_layout = Some(**pipeline.layout());
+        self.bound_layout = Some(pipeline.layout_info().clone());
         Ok(())
     }
 
@@ -45,6 +45,7 @@ impl<'a> ComputeRecording<'a> {
     pub(crate) unsafe fn push_descriptor_set(&mut self, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> VulkanResult<()> {
         let layout = self
             .bound_layout
+            .as_ref()
             .ok_or(VkError::InvalidArgument("bind a compute pipeline before pushing descriptors"))?;
         if writes.is_empty() {
             return Err(VkError::InvalidArgument("push descriptor writes must not be empty"));
@@ -54,9 +55,18 @@ impl<'a> ComputeRecording<'a> {
         unsafe {
             self.device
                 .pushdesc_fn()
-                .cmd_push_descriptor_set(self.buffer, vk::PipelineBindPoint::COMPUTE, layout, set, writes)
+                .cmd_push_descriptor_set(self.buffer, vk::PipelineBindPoint::COMPUTE, layout.handle, set, writes)
         };
         Ok(())
+    }
+
+    pub(crate) fn push_constant_block<T: bytemuck::NoUninit>(&mut self, value: &T) -> VulkanResult<()> {
+        let layout = self
+            .bound_layout
+            .as_ref()
+            .ok_or(VkError::InvalidArgument("bind a compute pipeline before pushing constants"))?;
+        // SAFETY: The bound pipeline remains live, and the recorder owns the active recording.
+        unsafe { layout.push_constant_block(self.device, self.buffer, value) }
     }
 
     /// # Safety

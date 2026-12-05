@@ -796,9 +796,19 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
             ),
         )?;
         let context = engine.overlay_context();
+        let ranges = [
+            vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .offset(8)
+                .size(8),
+            vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::VERTEX)
+                .offset(4)
+                .size(8),
+        ];
         (
             Arc::new(context.build_pipeline(Pipeline::builder_graphics(&shader))?),
-            Arc::new(context.build_pipeline(Pipeline::builder_graphics(&shader))?),
+            Arc::new(context.build_pipeline(Pipeline::builder_graphics(&shader).push_constants(&ranges))?),
         )
     };
     let retained_vertices = Arc::downgrade(&vertices);
@@ -826,6 +836,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     ));
     recording.bind_pipeline(&pipeline)?;
     recording.bind_pipeline(&next_pipeline)?;
+    recording.push_constant_block(&[1_u32, 2, 3])?;
     recording.bind_vertex_buffer(&vertices, 0, 0)?;
     recording.bind_index_buffer(&indices, 0, vk::IndexType::UINT32)?;
     let retained_slot = Arc::downgrade(recording.slot);
@@ -1169,6 +1180,22 @@ impl RecordingDrawCommands<'_> {
                 .cmd_push_descriptor_set(self.slot.buffer, vk::PipelineBindPoint::GRAPHICS, set, writes)
         };
         Ok(())
+    }
+
+    /// Pushes a value matching the shader's layout across the bound pipeline's declared ranges.
+    /// The value's first byte corresponds to the lowest declared offset. Include explicit
+    /// padding for gaps between ranges, which are skipped when recording updates.
+    pub fn push_constant_block<T: bytemuck::NoUninit>(&mut self, value: &T) -> VulkanResult<()> {
+        let pipeline = self
+            .bound_pipeline
+            .as_ref()
+            .ok_or(VkError::InvalidArgument("bind a graphics pipeline before pushing constants"))?;
+        // SAFETY: The recorder owns the active recording and retains the bound pipeline.
+        unsafe {
+            pipeline
+                .layout_info()
+                .push_constant_block(self.slot.pool.device(), self.slot.buffer, value)
+        }
     }
 
     /// Binds a vertex buffer from this device and retains it through GPU completion.
