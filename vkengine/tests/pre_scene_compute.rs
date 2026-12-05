@@ -1,0 +1,143 @@
+#![cfg(all(feature = "scene", feature = "winit", any(target_os = "windows", target_os = "linux")))]
+
+use ash::vk;
+use inline_spirv::inline_spirv;
+use std::slice;
+use std::sync::Arc;
+use vkengine::model::{ModelData, SceneData};
+use vkengine::scene::{Frame, FrameOutcome, SceneRenderer};
+use vkengine::{Camera, CmdBufferRing, CreateFromInfo, Pipeline};
+#[cfg(target_os = "windows")]
+use winit::platform::windows::EventLoopBuilderExtWindows as _;
+#[cfg(target_os = "linux")]
+use winit::platform::x11::EventLoopBuilderExtX11 as _;
+use winit::{event_loop::EventLoop, window::Window};
+
+#[test]
+#[ignore = "requires a Vulkan device, validation layers and a window system"]
+#[allow(deprecated)]
+fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std::error::Error>> {
+    let events = EventLoop::builder().with_any_thread(true).build()?;
+    let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    let mut renderer = SceneRenderer::new(window, "Pre-scene compute", Default::default())?;
+    let model = renderer.upload_model(&ModelData {
+        scenes: vec![SceneData::default()],
+        ..ModelData::default()
+    })?;
+    let scene = renderer.scene_id(model, 0)?;
+    let camera = Camera::default();
+    let frame = || Frame {
+        scene,
+        camera: &camera,
+        lights: &[],
+        environment: None,
+        background: Default::default(),
+        overlay: None,
+    };
+
+    let context = renderer.compute_context();
+    let device = context.device();
+    let shader_code = inline_spirv!(
+        "#version 450
+        layout(local_size_x = 1) in;
+        layout(set = 0, binding = 0, std430) buffer Output { uint value; };
+        void main() { value += 21; }",
+        comp,
+        glsl
+    );
+    let binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(0)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+        .bindings(slice::from_ref(&binding));
+    // SAFETY: The shader has a single storage buffer, matching the push descriptor layout.
+    let (layout, pipeline) = unsafe {
+        let shader = vk::ShaderModuleCreateInfo::default().code(shader_code).create_owned(device)?;
+        let layout = layout_info.create_owned(device)?;
+        let pipeline = context.build_pipeline(Pipeline::builder_compute(*shader).descriptor_layouts(slice::from_ref(&*layout)))?;
+        (Arc::new(layout), Arc::new(pipeline))
+    };
+    let mut buffer = device.allocate_cpu_buffer(size_of::<u32>() as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    buffer.map()?.write_object(&0_u32, 0);
+    let buffer = Arc::new(buffer);
+    let retained_buffer = Arc::downgrade(&buffer);
+    let retained_pipeline = Arc::downgrade(&pipeline);
+    let queries = if device.dev_info().timestamp_valid_bits != 0 {
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2);
+        // SAFETY: The queue supports timestamps and the pool has a nonzero count.
+        Some(Arc::new(unsafe { info.create_owned(device) }?))
+    } else {
+        None
+    };
+    let mut ring = CmdBufferRing::new(device)?;
+    let mut passes = Vec::new();
+    for query in 0..2 {
+        let mut commands = context.begin_compute(&mut ring)?;
+        commands.keep_alive(layout.clone());
+        commands.keep_alive(buffer.clone());
+        commands.bind_pipeline(&pipeline)?;
+        let command_buffer = commands.command_buffer();
+        let descriptor = buffer.descriptor();
+        let write = vk::WriteDescriptorSet::default()
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(slice::from_ref(&descriptor));
+        // SAFETY: The shader increments one initialized uint in the retained buffer. Frame submission places
+        // a memory barrier between both passes, which each use a separate query slot.
+        unsafe {
+            pipeline
+                .layout()
+                .cmd_push_descriptor_set(command_buffer, vk::PipelineBindPoint::COMPUTE, 0, &[write]);
+            commands.dispatch([1, 1, 1])?;
+            if query == 1 {
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+            }
+            if let Some(pool) = &queries {
+                commands.keep_alive(pool.clone());
+                pool.cmd_reset(command_buffer, query, 1);
+                pool.cmd_write_timestamp(command_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, query);
+            }
+        }
+        passes.push(commands.finish()?);
+    }
+    drop((ring, pipeline, layout, buffer));
+
+    assert_eq!(renderer.render_with_compute(frame(), passes)?, FrameOutcome::Presented);
+    let buffer = retained_buffer.upgrade().expect("the submitted frame retains the storage buffer");
+    assert!(retained_pipeline.upgrade().is_some());
+    if let Some(pool) = &queries {
+        renderer.device().device_wait_idle()?;
+        let mut timestamps = [0_u64; 2];
+        // SAFETY: The idle wait completed both timestamp writes. An unexecuted pass would
+        // leave its query unavailable, so read without WAIT to avoid blocking on a regression.
+        unsafe { pool.get_results(0, &mut timestamps, vk::QueryResultFlags::TYPE_64) }?;
+    }
+    // Submit enough frames to recycle the slot that retained these passes.
+    for _ in 0..8 {
+        assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
+    }
+    assert!(retained_pipeline.upgrade().is_none());
+    let mut buffer = Arc::try_unwrap(buffer).expect("the completed frame released the storage buffer");
+    let mut result = [0; size_of::<u32>()];
+    // SAFETY: The buffer was initialized in host-coherent memory. The second pass made its
+    // writes visible to the host, and the frame waited for both dispatches before releasing it.
+    unsafe { buffer.map()?.read_bytes(&mut result, 0) };
+    assert_eq!(u32::from_ne_bytes(result), 42, "both compute passes should increment the buffer");
+    Ok(())
+}

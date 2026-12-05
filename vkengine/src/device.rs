@@ -1427,6 +1427,15 @@ pub struct MappedMemory<'a> {
 }
 
 impl MappedMemory<'_> {
+    /// Copies bytes from this mapping into `bytes`.
+    ///
+    /// # Safety
+    /// The range must be initialized and visible to the host, and any device writes to it
+    /// must be synchronized with this read. Invalidate non-coherent memory before reading it.
+    pub unsafe fn read_bytes(&self, bytes: &mut [u8], offset: usize) {
+        bytes.copy_from_slice(&self.mapped[offset..offset + bytes.len()]);
+    }
+
     #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8], offset: usize) {
         self.mapped[offset..offset + bytes.len()].copy_from_slice(bytes);

@@ -18,11 +18,11 @@ use glam::Affine3A;
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::model::{MeshId, ModelData};
 use crate::{
-    Baker, Camera, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError, VulkanDevice,
-    VulkanEngine, VulkanResult,
+    Baker, Camera, ComputePayload, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError,
+    VulkanDevice, VulkanEngine, VulkanResult,
 };
 
-pub use crate::OverlayContext;
+pub use crate::{ComputeContext, OverlayContext};
 pub use material::ModelResources;
 pub(crate) use mesh::UploadedMesh;
 pub use mesh::{BlendRenderer, Scene, SceneMesh, SceneModel};
@@ -453,6 +453,19 @@ impl SceneRenderer {
     }
 
     pub fn render(&mut self, frame: Frame<'_>) -> VulkanResult<FrameOutcome> {
+        self.render_with_compute(frame, [])
+    }
+
+    /// Access the compute recorder for passes submitted with [`Self::render_with_compute`].
+    pub fn compute_context(&self) -> ComputeContext<'_> {
+        self.engine.compute_context()
+    }
+
+    /// Runs one-shot compute passes in order before rendering the scene in the same submission.
+    /// A frame skipped before submission drops its unsubmitted passes.
+    pub fn render_with_compute(
+        &mut self, frame: Frame<'_>, compute_passes: impl IntoIterator<Item = ComputePayload>,
+    ) -> VulkanResult<FrameOutcome> {
         self.scene(frame.scene)?;
         let environment = match frame.environment {
             Some(id) if id.renderer != self.id => return Err(VkError::InvalidArgument("environment belongs to another renderer")),
@@ -544,7 +557,7 @@ impl SceneRenderer {
                     None
                 }
             });
-        match self.engine.submit_draw_commands_with_clear(draws, clear_color)? {
+        match self.engine.submit_frame_with_compute(compute_passes, draws, clear_color)? {
             true => {
                 self.last_primitive_visibility = Some((frame.scene, visibility));
                 Ok(FrameOutcome::Presented)

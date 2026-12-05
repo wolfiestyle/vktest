@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod compute;
+pub use compute::{ComputeCommands, ComputeContext, ComputePayload};
+
 const SWAPCHAIN_IMAGE_COUNT: u32 = 3;
 pub(crate) const DEFAULT_MSAA_SAMPLES: u32 = 4;
 pub(crate) const DEFAULT_VSYNC: bool = true;
@@ -235,6 +238,11 @@ impl VulkanEngine {
         OverlayContext { engine: self }
     }
 
+    /// Access the device and recording entry point for pre-scene compute passes.
+    pub fn compute_context(&self) -> ComputeContext<'_> {
+        ComputeContext { engine: self }
+    }
+
     /// Number of mesh pipeline variants currently cached across render targets.
     pub fn cached_mesh_pipeline_count(&self) -> usize {
         self.mesh_pipelines.lock().unwrap().len()
@@ -425,8 +433,8 @@ impl VulkanEngine {
     }
 
     fn record_primary_command_buffer(
-        &self, cmd_buffer: vk::CommandBuffer, draw_cmds: &[DrawPayload], image_idx: usize, frame: &CompletedFrame<'_>,
-        clear_color: Option<[f32; 4]>,
+        &self, cmd_buffer: vk::CommandBuffer, compute_passes: &[ComputePayload], draw_cmds: &[DrawPayload], image_idx: usize,
+        frame: &CompletedFrame<'_>, clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<()> {
         let begin_info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
@@ -440,6 +448,9 @@ impl VulkanEngine {
             // SAFETY: This frame slot has completed its previous submission.
             unsafe { pool.cmd_reset(cmd_buffer) };
         }
+
+        // SAFETY: This primary buffer is recording outside rendering on the passes' device.
+        unsafe { ComputePayload::execute_passes(&self.device, cmd_buffer, compute_passes) };
 
         // SAFETY: The primary command buffer is exclusively recording on this device,
         // and the source stage matches the acquire semaphore's wait stage for this image.
@@ -573,6 +584,16 @@ impl VulkanEngine {
     pub fn submit_draw_commands_with_clear(
         &mut self, draw_commands: impl IntoIterator<Item = DrawPayload>, clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<bool> {
+        self.submit_frame_with_compute([], draw_commands, clear_color)
+    }
+
+    /// Executes the compute passes in order before scene rendering on the graphics queue.
+    /// Submitted resources are retained through the frame's GPU completion. If the frame
+    /// is skipped before submission, the passes are dropped and must be recorded again.
+    pub fn submit_frame_with_compute(
+        &mut self, compute_passes: impl IntoIterator<Item = ComputePayload>, draw_commands: impl IntoIterator<Item = DrawPayload>,
+        clear_color: Option<[f32; 4]>,
+    ) -> VulkanResult<bool> {
         if self.swapchain_needs_recreate {
             // Callers that skipped prepare_frame may have recorded with the old extent.
             self.prepare_frame()?;
@@ -581,6 +602,10 @@ impl VulkanEngine {
         let draw_cmds: Vec<_> = draw_commands.into_iter().collect();
         if draw_cmds.iter().any(|draw| draw.swapchain_generation != self.swapchain_generation) {
             return Err(VkError::InvalidArgument("draw was recorded for a different engine or swapchain"));
+        }
+        let compute_passes: Vec<_> = compute_passes.into_iter().collect();
+        if compute_passes.iter().any(|pass| !Arc::ptr_eq(pass.device(), self.device())) {
+            return Err(VkError::InvalidArgument("compute pass belongs to another device"));
         }
         let frame_idx = (self.current_frame % self.frame_state.len() as u64) as usize;
         let frame = &self.frame_state[frame_idx];
@@ -617,7 +642,7 @@ impl VulkanEngine {
                 .reset_command_buffer(command_buffer, Default::default())
                 .describe_err("Failed to reset command buffer")?;
         }
-        self.record_primary_command_buffer(command_buffer, &draw_cmds, image_idx as _, &completed, clear_color)?;
+        self.record_primary_command_buffer(command_buffer, &compute_passes, &draw_cmds, image_idx as _, &completed, clear_color)?;
         let timestamps = completed.timestamps();
 
         // cleanup previous frame resources
@@ -649,6 +674,7 @@ impl VulkanEngine {
 
         frame.wait_frame = next_frame;
         frame.payload = draw_cmds;
+        frame.compute_passes = compute_passes;
         self.current_frame += 1;
         self.uploaded_light_count = 0;
 
@@ -901,26 +927,29 @@ impl CmdBufferRing {
     }
 
     pub(crate) fn begin_draw(&mut self, engine: &VulkanEngine) -> VulkanResult<RecordingDrawCommands<'_>> {
+        let slot = self.reset_secondary_slot(engine)?;
+        // SAFETY: The slot is reset and its ring is exclusively borrowed while recording.
+        unsafe { engine.begin_secondary_draw_commands(slot.buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT) }?;
+        Ok(RecordingDrawCommands {
+            slot,
+            swapchain_generation: engine.swapchain_generation,
+            resources: Vec::new(),
+        })
+    }
+
+    fn reset_secondary_slot(&mut self, engine: &VulkanEngine) -> VulkanResult<&mut Arc<CommandSlot>> {
         let index = (engine.current_frame % self.slots.len() as u64) as usize;
         if !Arc::ptr_eq(self.slots[index].pool.device(), engine.device()) {
             return Err(VkError::InvalidArgument("command pool belongs to another device"));
         }
-        // A caller can hold an unsubmitted draw across ring wrap, or record twice in one frame.
+        // A caller can hold an unsubmitted pass across ring wrap, or record twice in one frame.
         if Arc::strong_count(&self.slots[index]) != 1 {
             *self = Self::new(engine.device())?;
         }
-        let cmd_buffer = self.slots[index].buffer;
-        // SAFETY: The slot is unretained, so no outstanding payload can submit or still be using
-        // it. The renderer exclusively owns this ring throughout recording.
-        unsafe {
-            engine.device.reset_command_buffer(cmd_buffer, Default::default())?;
-            engine.begin_secondary_draw_commands(cmd_buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)?;
-        }
-        Ok(RecordingDrawCommands {
-            slot: &mut self.slots[index],
-            swapchain_generation: engine.swapchain_generation,
-            resources: Vec::new(),
-        })
+        let slot = &mut self.slots[index];
+        // SAFETY: The slot is unretained, and the mutable ring borrow excludes other recording.
+        unsafe { engine.device.reset_command_buffer(slot.buffer, Default::default()) }?;
+        Ok(slot)
     }
 
     /// Resets the current ring slot for an externally managed recording.
@@ -1327,6 +1356,7 @@ struct FrameState {
     time_query: Option<TimestampQueryPool>,
     wait_frame: u64,
     payload: Vec<DrawPayload>,
+    compute_passes: Vec<ComputePayload>,
 }
 
 impl FrameState {
@@ -1341,6 +1371,7 @@ impl FrameState {
             in_flight_sem,
             wait_frame: 0,
             payload: vec![],
+            compute_passes: vec![],
             time_query,
         })
     }
@@ -1356,6 +1387,7 @@ impl FrameState {
                 f(self.in_flight_sem.device())
             }
         }
+        self.compute_passes.clear();
     }
 }
 
