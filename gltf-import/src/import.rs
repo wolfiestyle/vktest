@@ -7,6 +7,7 @@ use gltf::Document;
 use image::{DynamicImage, ImageFormat};
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{self, BufReader};
 use std::ops;
 use std::path::Path;
@@ -29,14 +30,15 @@ pub struct GltfData {
 impl GltfData {
     pub fn from_file(path: impl AsRef<Path>) -> ImportResult<Self> {
         let path = path.as_ref();
-        let name = path.file_name().ok_or_else(|| {
-            ImportError::Io(
+        if path.file_name().is_none() {
+            return Err(ImportError::Io(
                 io::Error::new(io::ErrorKind::InvalidInput, "expected a model filename"),
                 path.into(),
-            )
-        })?;
+            ));
+        }
         let directory = ModelDirectory::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
-        let file = directory.open_file(Path::new(name))?;
+        // The caller selects the model path. Only URIs from the model are confined to its directory.
+        let file = File::open(path).map_err(|err| ImportError::Io(err, path.into()))?;
         let gltf = gltf::Gltf::from_reader(BufReader::new(file))?;
         Self::import_gltf(gltf, Some(&directory))
     }

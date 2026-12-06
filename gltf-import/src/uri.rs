@@ -159,6 +159,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn loads_a_model_symlink_with_assets_relative_to_the_supplied_path() {
+        let layout = Layout::new("model-symlink");
+        let target = layout.root.join("target.glb");
+        gltf::binary::Glb {
+            header: gltf::binary::Header {
+                magic: *b"glTF",
+                version: 2,
+                length: 0,
+            },
+            json: Cow::Borrowed(br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":6,"uri":"textures/inside.bin"}]}"#),
+            bin: None,
+        }
+        .to_writer(std::fs::File::create(&target).unwrap())
+        .unwrap();
+        let path = layout.model().join("model.glb");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let model = crate::GltfData::from_file(path).unwrap();
+        assert_eq!(model.buffers[0].data, b"inside");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rejects_symlinks_that_point_outside_the_model_directory() {
         let layout = Layout::new("symlink");
         std::os::unix::fs::symlink(layout.root.join("secret.bin"), layout.model().join("link.bin")).unwrap();
