@@ -117,6 +117,7 @@ pub struct FrameStats {
     pub frame_count: u64,
     pub timestamp: Instant,
     pub frame_time: Duration,
+    /// CPU frame preparation and primary command recording, excluding the frame-slot wait and image acquisition.
     pub cpu_time: Duration,
     /// Zero until a GPU timing sample is available or when timestamps are unsupported.
     pub gpu_time: Duration,

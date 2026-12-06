@@ -70,7 +70,7 @@ pub struct VulkanEngine {
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     prev_frame_time: Instant,
     last_frame_time: Instant,
-    cpu_time_start: Instant,
+    cpu_preparation_started: Option<Instant>,
     cpu_time: Duration,
     gpu_time: Option<u64>,
     pub camera: Camera,
@@ -185,7 +185,7 @@ impl VulkanEngine {
             pbr_desc_layout: image_desc_layout,
             prev_frame_time: now,
             last_frame_time: now,
-            cpu_time_start: now,
+            cpu_preparation_started: None,
             cpu_time: Default::default(),
             gpu_time: None,
             camera,
@@ -296,7 +296,7 @@ impl VulkanEngine {
     }
 
     /// Refreshes the swapchain before recording draw commands. Returns false when
-    /// the surface has no drawable extent yet.
+    /// the surface has no drawable extent yet. Starts timing CPU preparation on success.
     pub fn prepare_frame(&mut self) -> VulkanResult<bool> {
         self.prepare_frame_with_settings(self.swapchain.samples, self.swapchain.vsync)
     }
@@ -377,6 +377,7 @@ impl VulkanEngine {
     }
 
     pub(crate) fn prepare_frame_with_settings(&mut self, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<bool> {
+        self.cpu_preparation_started = None;
         if !self.swapchain_rebuild_reasons.is_empty() || samples != self.swapchain.samples || vsync != self.swapchain.vsync {
             match self.recreate_swapchain(samples, vsync) {
                 Ok(()) => (),
@@ -387,6 +388,7 @@ impl VulkanEngine {
                 Err(err) => return Err(err),
             }
         }
+        self.cpu_preparation_started = Some(Instant::now());
         Ok(true)
     }
 
@@ -424,6 +426,8 @@ impl VulkanEngine {
         (self.swapchain_generation, self.current_frame)
     }
 
+    /// CPU preparation time for the last submitted frame, including primary command recording.
+    /// The frame-slot wait, swapchain image acquisition and presentation are excluded.
     #[inline]
     pub fn get_cpu_time(&self) -> Duration {
         self.cpu_time
@@ -641,7 +645,7 @@ impl VulkanEngine {
     }
 
     pub fn update(&mut self) {
-        self.cpu_time_start = Instant::now();
+        self.cpu_preparation_started.get_or_insert_with(Instant::now);
         let view = self.camera.get_view_transform();
         self.projection = self.camera.get_projection(self.swapchain.aspect(), self.reverse_depth);
         self.view_proj = self.projection * view;
@@ -673,9 +677,12 @@ impl VulkanEngine {
         &mut self, compute_passes: impl IntoIterator<Item = ComputePayload>, draw_commands: impl IntoIterator<Item = DrawPayload>,
         clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<bool> {
+        let preparation_started = self.cpu_preparation_started.take().unwrap_or_else(Instant::now);
         if !self.swapchain_rebuild_reasons.is_empty() {
             // Callers that skipped prepare_frame may have recorded with the old extent.
-            if self.prepare_frame()? {
+            let ready = self.prepare_frame();
+            self.cpu_preparation_started = None;
+            if ready? {
                 self.log_frame_skip(FrameSkipReason::SwapchainRebuiltBeforeSubmission);
             }
             return Ok(false);
@@ -701,8 +708,7 @@ impl VulkanEngine {
         let image_avail_sem = *frame.image_avail_sem;
         let in_flight_sem = frame.in_flight_sem.handle();
         let command_buffer = self.main_cmd_buffers[self.current_frame];
-        // we have to sample time here so presentation doesn't get in the way
-        self.cpu_time = Instant::now() - self.cpu_time_start;
+        let cpu_preparation = preparation_started.elapsed();
 
         // wait for previous frame finished, so we can modify or reuse resources
         let completed = frame.wait_for_completion()?;
@@ -724,6 +730,7 @@ impl VulkanEngine {
                 Err(e) => return Err(VkError::VulkanMsg("Failed to acquire swapchain image", e)),
             }
         };
+        let recording_started = Instant::now();
         let render_finish_sem = self.swapchain.render_finished_semaphore(image_idx as usize);
 
         // ..that's all the info we need to record a new command buffer
@@ -733,6 +740,7 @@ impl VulkanEngine {
                 .describe_err("Failed to reset command buffer")?;
         }
         self.record_primary_command_buffer(command_buffer, &compute_passes, &draw_cmds, image_idx as _, &completed, clear_color)?;
+        let cpu_time = cpu_preparation + recording_started.elapsed();
         let timestamps = completed.timestamps();
 
         // cleanup previous frame resources
@@ -762,6 +770,7 @@ impl VulkanEngine {
                 .describe_err("Failed to submit draw command buffer")?
         }
 
+        self.cpu_time = cpu_time;
         frame.wait_frame = next_frame;
         frame.payload = draw_cmds;
         frame.compute_passes = compute_passes;
