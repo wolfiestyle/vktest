@@ -29,6 +29,9 @@ pub enum ImportError {
     #[error("External file unavailable: {0}")]
     ExternalFile(PathBuf),
 
+    #[error("External file is outside the model directory: {0}")]
+    PathOutsideModel(PathBuf),
+
     #[error("Unsupported Uri: {0}")]
     UnsupportedUri(String),
 
