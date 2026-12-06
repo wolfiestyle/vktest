@@ -372,7 +372,8 @@ mod tests {
 
     #[test]
     fn out_of_range_image_views_become_missing_images() {
-        for (offset, length) in [(8, 8), (13, 0), (u64::MAX - 3, 8)] {
+        // gltf-json requires each field to fit in usize before we check their sum.
+        for (offset, length) in [(8, 8), (13, 0), (usize::MAX as u64 - 3, 8)] {
             let gltf = with_image_view(offset, length);
             let ImageData::Missing(err) = &gltf.images[0].data else {
                 panic!("view {offset}+{length} should be missing, got {:?}", gltf.images[0].data);

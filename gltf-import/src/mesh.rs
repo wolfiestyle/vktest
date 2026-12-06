@@ -4,8 +4,9 @@ use crate::types::{ImportError, ImportResult};
 use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Vec3, Vec3A};
-use gltf::Semantic;
+use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::{BoundingBox, Mode, util::ReadIndices};
+use gltf::{Accessor, Semantic, buffer::View};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -234,20 +235,23 @@ impl MeshData {
             primitive,
             reason: reason.into(),
         };
-        let vertex_count = u32::try_from(prims.positions.len()).map_err(|_| invalid("vertex count exceeds the 32-bit index range"))?;
-        let index_count = prims.indices.len() as u32;
         let vert_offset = self.vertices.len();
         let idx_offset = self.indices.len();
-        let extra_uv_count = prims.extra_uvs.len() as u32;
-        let extra_uv_offset = if extra_uv_count == 0 {
+        let (vertex_offset, vertex_count) =
+            mesh_range(vert_offset, prims.positions.len()).ok_or_else(|| invalid("vertex buffer exceeds the 32-bit index range"))?;
+        let (index_offset, index_count) =
+            mesh_range(idx_offset, prims.indices.len()).ok_or_else(|| invalid("index buffer exceeds the 32-bit index range"))?;
+        let extra_uv_count = u32::try_from(prims.extra_uvs.len()).map_err(|_| invalid("extra UV count exceeds the 32-bit index range"))?;
+        let extra_uv_offset = if prims.extra_uvs.is_empty() {
             0
         } else {
-            let offset = self.extra_uvs.len() as u32;
-            extra_uv_count
-                .checked_mul(vertex_count)
-                .and_then(|count| offset.checked_add(count))
+            let (offset, _) = prims
+                .extra_uvs
+                .len()
+                .checked_mul(prims.positions.len())
+                .and_then(|count| mesh_range(self.extra_uvs.len(), count))
                 .ok_or_else(|| invalid("extra UV buffer exceeds the 32-bit index range"))?;
-            for vertex in 0..vertex_count as usize {
+            for vertex in 0..prims.positions.len() {
                 self.extra_uvs.extend(prims.extra_uvs.iter().map(|coords| coords[vertex]));
             }
             offset
@@ -275,9 +279,9 @@ impl MeshData {
         self.idx_offset = idx_offset;
 
         self.primitives.push(Primitives {
-            index_offset: idx_offset as u32,
+            index_offset,
             index_count,
-            vertex_offset: vert_offset as u32,
+            vertex_offset,
             vertex_count,
             position_bounds: prims.position_bounds,
             mode: prims.mode,
@@ -289,6 +293,13 @@ impl MeshData {
         });
         Ok(())
     }
+}
+
+fn mesh_range(offset: usize, count: usize) -> Option<(u32, u32)> {
+    let offset = u32::try_from(offset).ok()?;
+    let count = u32::try_from(count).ok()?;
+    offset.checked_add(count)?;
+    Some((offset, count))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -330,6 +341,24 @@ impl PrimData {
                     accessor.count()
                 )));
             }
+            // The reader uses fixed Rust types for some attributes when calculating byte ranges.
+            let layout = (accessor.data_type(), accessor.dimensions());
+            let compatible_layout = match semantic {
+                Semantic::Positions | Semantic::Normals => layout == (DataType::F32, Dimensions::Vec3),
+                Semantic::Tangents => layout == (DataType::F32, Dimensions::Vec4),
+                Semantic::TexCoords(_) => matches!(layout, (DataType::F32 | DataType::U8 | DataType::U16, Dimensions::Vec2)),
+                Semantic::Colors(0) => {
+                    matches!(
+                        layout,
+                        (DataType::F32 | DataType::U8 | DataType::U16, Dimensions::Vec3 | Dimensions::Vec4)
+                    )
+                }
+                _ => true,
+            };
+            if !compatible_layout {
+                return Err(invalid(format!("{semantic:?} accessor has an unsupported element type")));
+            }
+            validate_accessor(&accessor, buffers).map_err(|reason| invalid(format!("unreadable {semantic:?} accessor: {reason}")))?;
             match semantic {
                 Semantic::Positions => attribs.position = true,
                 Semantic::Normals => attribs.normal = true,
@@ -391,9 +420,14 @@ impl PrimData {
             .map_or(UvTransform::IDENTITY, |texture| texture.transform)
             .affine();
 
-        let reader = prim.reader(|buffer| buffers.get(buffer.index()).map(|buf| buf.data.as_slice()));
+        let reader = prim.reader(|buffer| buffers.get(buffer.index())?.data.get(..buffer.length()));
 
         let indices = if let Some(accessor) = prim.indices() {
+            if accessor.dimensions() != Dimensions::Scalar || !matches!(accessor.data_type(), DataType::U8 | DataType::U16 | DataType::U32)
+            {
+                return Err(invalid("unreadable index accessor: expected unsigned scalar indices".into()));
+            }
+            validate_accessor(&accessor, buffers).map_err(|reason| invalid(format!("unreadable index accessor: {reason}")))?;
             let indices = match reader.read_indices().ok_or_else(|| invalid("unreadable index accessor".into()))? {
                 ReadIndices::U8(indices) => Indices::U16(indices.map(u16::from).collect()),
                 ReadIndices::U16(indices) => Indices::U16(indices.collect()),
@@ -570,6 +604,45 @@ impl PrimData {
     }
 }
 
+fn validate_accessor(accessor: &Accessor<'_>, buffers: &[BufferData]) -> Result<(), String> {
+    let count = accessor.count();
+    if count == 0 || u32::try_from(count).is_err() {
+        return Err("element count is outside the supported range".into());
+    }
+
+    let validate_range = |view: View<'_>, offset: usize, count: usize, element_size: usize| {
+        let bytes = BufferData::view_slice(buffers, &view).map_err(|error| error.to_string())?;
+        let stride = view.stride().unwrap_or(element_size);
+        if stride < element_size {
+            return Err(format!("element size exceeds the stride of buffer view {}", view.index()));
+        }
+        // Check the same endpoint calculation that the glTF reader performs.
+        let end = (count - 1)
+            .checked_mul(stride)
+            .and_then(|last| offset.checked_add(last))
+            .and_then(|last| last.checked_add(element_size));
+        if end.is_none_or(|end| end > bytes.len()) {
+            return Err(format!("element range is outside buffer view {}", view.index()));
+        }
+        Ok(())
+    };
+
+    if let Some(view) = accessor.view() {
+        validate_range(view, accessor.offset(), count, accessor.size())?;
+    }
+    if let Some(sparse) = accessor.sparse() {
+        let sparse_count = sparse.count();
+        if sparse_count == 0 || sparse_count > count {
+            return Err("sparse element count is outside the accessor range".into());
+        }
+        let indices = sparse.indices();
+        validate_range(indices.view(), indices.offset(), sparse_count, indices.index_type().size())?;
+        let values = sparse.values();
+        validate_range(values.view(), values.offset(), sparse_count, accessor.size())?;
+    }
+    Ok(())
+}
+
 fn list_topology(mode: Mode, count: usize) -> Result<(PrimitiveMode, usize), String> {
     let (list_mode, list_count) = match mode {
         Mode::Points if count > 0 => (PrimitiveMode::Points, Some(count)),
@@ -696,7 +769,18 @@ fn linear_to_srgb_approx([x, y, z, a]: [f32; 4]) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::Indices;
+    use super::{Indices, mesh_range};
+
+    #[test]
+    fn checks_accumulated_mesh_ranges_at_the_u32_boundary() {
+        let limit = u32::MAX as usize;
+        assert_eq!(mesh_range(limit - 1, 1), Some((u32::MAX - 1, 1)));
+        assert_eq!(mesh_range(limit, 1), None);
+        if let Some(oversized) = limit.checked_add(1) {
+            assert_eq!(mesh_range(oversized, 0), None);
+            assert_eq!(mesh_range(0, oversized), None);
+        }
+    }
 
     #[test]
     fn generates_sequential_indices_at_the_u16_boundary() {

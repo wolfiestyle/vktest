@@ -71,6 +71,52 @@ fn reports_malformed_triangle_indices() {
 }
 
 #[test]
+fn mesh_views_must_fit_the_declared_buffer_length() {
+    let model = triangle_model(&[0, 1, 2], 3, r#"{"attributes":{"POSITION":0},"indices":3}"#);
+    // The payload still has all 99 bytes, but the declaration excludes the last index.
+    let model = model.replacen(r#""byteLength": 99"#, r#""byteLength": 98"#, 1);
+    let error = GltfData::from_memory(model.as_bytes()).unwrap_err();
+    assert!(
+        matches!(&error, ImportError::InvalidPrimitive { mesh: 0, primitive: 0, reason } if reason.contains("Buffer view 3 is outside its buffer")),
+        "{error}"
+    );
+}
+
+#[test]
+fn sparse_mesh_accessor_values_must_fit_their_buffer_view() {
+    for (value_length, valid) in [(12, true), (11, false)] {
+        let encoded = STANDARD.encode([0; 16]);
+        let model = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"uri": "data:application/octet-stream;base64,{encoded}", "byteLength": 16}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteLength": 1}},
+                    {{"buffer": 0, "byteOffset": 4, "byteLength": {value_length}}}
+                ],
+                "accessors": [{{
+                    "componentType": 5126, "count": 1, "type": "VEC3", "min": [0,0,0], "max": [0,0,0],
+                    "sparse": {{
+                        "count": 1, "indices": {{"bufferView": 0, "componentType": 5121}},
+                        "values": {{"bufferView": 1}}
+                    }}
+                }}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "mode": 0}}]}}]
+            }}"#
+        );
+        let result = GltfData::from_memory(model.as_bytes());
+        if valid {
+            assert_eq!(result.unwrap().meshes[0].vertices[0].position, [0.0; 3]);
+        } else {
+            assert!(
+                matches!(result, Err(ImportError::InvalidPrimitive { ref reason, .. }) if reason.contains("element range is outside buffer view 1")),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn expands_mixed_primitive_modes_and_preserves_offsets() {
     let strip = [0u32, 1, 2, 0].map(u32::to_le_bytes).concat();
     let model = triangle_model_with_accessors(
