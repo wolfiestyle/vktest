@@ -24,6 +24,25 @@ pub(crate) const DEFAULT_VSYNC: bool = true;
 pub const QUEUE_DEPTH: usize = 3;
 pub const MAX_LIGHTS: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapchainRebuildReason {
+    WindowResized,
+    MsaaChangeRequested,
+    VsyncChangeRequested,
+    AcquireOutOfDate,
+    PresentOutOfDate,
+    AcquireSuboptimal,
+    PresentSuboptimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameSkipReason {
+    SurfaceNotDrawable,
+    SwapchainRebuiltBeforeSubmission,
+    AcquireOutOfDate,
+    PresentOutOfDate,
+}
+
 fn next_swapchain_generation() -> u64 {
     // Payloads can cross engine boundaries, so all engines share the counter.
     static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -36,8 +55,9 @@ fn next_swapchain_generation() -> u64 {
 pub struct VulkanEngine {
     pub(crate) device: Arc<VulkanDevice>,
     window_size: UVec2,
-    swapchain_needs_recreate: bool,
+    swapchain_rebuild_reasons: Vec<SwapchainRebuildReason>,
     swapchain_generation: u64,
+    last_frame_skip_reason: Option<FrameSkipReason>,
     pub(crate) swapchain: Swapchain,
     pub(crate) reverse_depth: bool,
     main_cmd_buffers: CmdBufferRing,
@@ -150,8 +170,9 @@ impl VulkanEngine {
         Ok(Self {
             device,
             window_size,
-            swapchain_needs_recreate: false,
+            swapchain_rebuild_reasons: Vec::new(),
             swapchain_generation: next_swapchain_generation(),
+            last_frame_skip_reason: None,
             swapchain,
             reverse_depth,
             main_cmd_buffers,
@@ -262,10 +283,10 @@ impl VulkanEngine {
 
     pub fn resize(&mut self, width: u32, height: u32) {
         let new_size = UVec2::new(width, height);
-        tracing::debug!(width, height, "Window resize requested");
         if new_size != self.window_size {
+            tracing::debug!(width, height, "Window resize requested");
             self.window_size = new_size;
-            self.swapchain_needs_recreate = true;
+            self.request_swapchain_rebuild(SwapchainRebuildReason::WindowResized);
         }
     }
 
@@ -280,12 +301,50 @@ impl VulkanEngine {
         self.prepare_frame_with_settings(self.swapchain.samples, self.swapchain.vsync)
     }
 
+    fn request_swapchain_rebuild(&mut self, reason: SwapchainRebuildReason) {
+        if !self.swapchain_rebuild_reasons.contains(&reason) {
+            self.swapchain_rebuild_reasons.push(reason);
+        }
+    }
+
     fn recreate_swapchain(&mut self, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<()> {
-        self.swapchain_needs_recreate = true;
+        if samples != self.swapchain.samples {
+            self.request_swapchain_rebuild(SwapchainRebuildReason::MsaaChangeRequested);
+        }
+        if vsync != self.swapchain.vsync {
+            self.request_swapchain_rebuild(SwapchainRebuildReason::VsyncChangeRequested);
+        }
+        let old_extent = self.swapchain.extent;
+        let started = Instant::now();
         self.swapchain.recreate(self.window_size, samples, vsync)?;
         self.swapchain_generation = next_swapchain_generation();
-        self.swapchain_needs_recreate = false;
+        tracing::debug!(
+            reasons = ?self.swapchain_rebuild_reasons,
+            swapchain_generation = self.swapchain_generation,
+            old_width = old_extent.width,
+            old_height = old_extent.height,
+            width = self.swapchain.extent.width,
+            height = self.swapchain.extent.height,
+            present_mode = ?self.swapchain.present_mode,
+            msaa_samples = self.swapchain.samples.as_raw(),
+            vsync = self.swapchain.vsync,
+            elapsed = ?started.elapsed(),
+            "Rebuilt swapchain"
+        );
+        self.swapchain_rebuild_reasons.clear();
         Ok(())
+    }
+
+    fn log_frame_skip(&mut self, reason: FrameSkipReason) {
+        if self.last_frame_skip_reason != Some(reason) {
+            tracing::debug!(
+                ?reason,
+                submitted_frames = self.current_frame,
+                swapchain_generation = self.swapchain_generation,
+                "Skipped frame"
+            );
+            self.last_frame_skip_reason = Some(reason);
+        }
     }
 
     #[inline]
@@ -318,10 +377,13 @@ impl VulkanEngine {
     }
 
     pub(crate) fn prepare_frame_with_settings(&mut self, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<bool> {
-        if self.swapchain_needs_recreate || samples != self.swapchain.samples || vsync != self.swapchain.vsync {
+        if !self.swapchain_rebuild_reasons.is_empty() || samples != self.swapchain.samples || vsync != self.swapchain.vsync {
             match self.recreate_swapchain(samples, vsync) {
                 Ok(()) => (),
-                Err(VkError::SurfaceNotDrawable) => return Ok(false),
+                Err(VkError::SurfaceNotDrawable) => {
+                    self.log_frame_skip(FrameSkipReason::SurfaceNotDrawable);
+                    return Ok(false);
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -606,9 +668,11 @@ impl VulkanEngine {
         &mut self, compute_passes: impl IntoIterator<Item = ComputePayload>, draw_commands: impl IntoIterator<Item = DrawPayload>,
         clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<bool> {
-        if self.swapchain_needs_recreate {
+        if !self.swapchain_rebuild_reasons.is_empty() {
             // Callers that skipped prepare_frame may have recorded with the old extent.
-            self.prepare_frame()?;
+            if self.prepare_frame()? {
+                self.log_frame_skip(FrameSkipReason::SwapchainRebuiltBeforeSubmission);
+            }
             return Ok(false);
         }
         let draw_cmds: Vec<_> = draw_commands.into_iter().collect();
@@ -648,7 +712,8 @@ impl VulkanEngine {
             match acquire_res {
                 Ok(image) => image,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    self.swapchain_needs_recreate = true;
+                    self.request_swapchain_rebuild(SwapchainRebuildReason::AcquireOutOfDate);
+                    self.log_frame_skip(FrameSkipReason::AcquireOutOfDate);
                     return Ok(false);
                 }
                 Err(e) => return Err(VkError::VulkanMsg("Failed to acquire swapchain image", e)),
@@ -705,13 +770,20 @@ impl VulkanEngine {
         let present_result = self
             .device
             .with_queues(|_, present| unsafe { self.device.swapchain_fn().queue_present(present, &present_info) });
+        if acquire_suboptimal && matches!(present_result, Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)) {
+            self.request_swapchain_rebuild(SwapchainRebuildReason::AcquireSuboptimal);
+        }
         match present_result {
             Ok(suboptimal) => {
-                self.swapchain_needs_recreate = suboptimal || acquire_suboptimal;
+                if suboptimal {
+                    self.request_swapchain_rebuild(SwapchainRebuildReason::PresentSuboptimal);
+                }
+                self.last_frame_skip_reason = None;
                 Ok(true)
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.swapchain_needs_recreate = true;
+                self.request_swapchain_rebuild(SwapchainRebuildReason::PresentOutOfDate);
+                self.log_frame_skip(FrameSkipReason::PresentOutOfDate);
                 Ok(false)
             }
             Err(err) => Err(VkError::VulkanMsg("Failed to present queue", err)),

@@ -21,6 +21,7 @@ pub struct SwapchainState {
     render_finished_sems: Vec<VkOwned<vk::Semaphore>>,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
+    pub(crate) present_mode: vk::PresentModeKHR,
     pub samples: vk::SampleCountFlags,
     pub msaa_image: Option<VkImage>,
     msaa_imgview: Option<VkOwned<vk::ImageView>>,
@@ -46,6 +47,7 @@ impl Swapchain {
         let mut state = SwapchainState::create(device, &surface, win_size.x, win_size.y, image_count, vsync, None)?;
         state.create_msaa_attachment(samples)?;
         state.create_depth_attachment(depth_format)?;
+        tracing::debug!(present_mode = ?state.present_mode, width = state.extent.width, height = state.extent.height, "Configured swapchain");
         Ok(Self { state, surface })
     }
 
@@ -91,7 +93,6 @@ impl SwapchainState {
         let extent = surface_info.calc_extent(width, height).ok_or(VkError::SurfaceNotDrawable)?;
         let surface_format = surface_info.find_surface_format();
         let present_mode = surface_info.find_present_mode(vsync);
-        tracing::debug!(?present_mode, width = extent.width, height = extent.height, "Configured swapchain");
         let img_count = surface_info.calc_image_count(image_count);
         let img_sharing_mode = if device.dev_info().unique_families.len() > 1 {
             vk::SharingMode::CONCURRENT
@@ -137,6 +138,7 @@ impl SwapchainState {
             render_finished_sems: Vec::new(),
             format: surface_format.format,
             extent,
+            present_mode,
             samples: vk::SampleCountFlags::TYPE_1,
             msaa_image: None,
             msaa_imgview: None,
