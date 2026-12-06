@@ -215,14 +215,25 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
     ModelResources::new(engine, textures, &bindings, missing_textures)
 }
 
+/// A texture source this device cannot use. The failure handler decides whether
+/// loading continues without it.
+enum SourceFailure {
+    /// The Basis data could not be transcoded for this device.
+    Basis { has_fallback: bool },
+    /// The pixel format cannot be filtered linearly as the sampler requires.
+    Unfilterable,
+}
+
 pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2]) -> VulkanResult<Texture> {
-    upload_texture_source(engine, id, data, &data.source, [linear, srgb], |reason, has_fallback| {
+    upload_texture_source(engine, id, data, &data.source, [linear, srgb], |failure, reason| {
         let error = VkError::ModelTexture { texture: id, reason };
-        if !has_fallback {
-            return Err(error);
+        match failure {
+            SourceFailure::Basis { has_fallback: true } => {
+                eprintln!("{error}. Using the decoded texture fallback.");
+                Ok(())
+            }
+            SourceFailure::Basis { has_fallback: false } | SourceFailure::Unfilterable => Err(error),
         }
-        eprintln!("{error}. Using the decoded texture fallback.");
-        Ok(())
     })?
     .ok_or(VkError::EngineError("strict texture upload returned no texture"))
 }
@@ -244,8 +255,12 @@ fn upload_material_texture(
                 return Ok(None);
             }
         };
-        return upload_texture_source(engine, id, data, source, usage, |reason, _| {
-            let image = imported.basis_image.ok_or(VkError::EngineError("missing Basis image index"))?;
+        // Report the failed image once and continue with its fallback, or without the texture.
+        return upload_texture_source(engine, id, data, source, usage, |failure, reason| {
+            let image = match failure {
+                SourceFailure::Basis { .. } => imported.basis_image.ok_or(VkError::EngineError("missing Basis image index"))?,
+                SourceFailure::Unfilterable => imported.pixel_image.ok_or(VkError::EngineError("missing decoded image index"))?,
+            };
             GltfImageFailure { image, reason }.report_once(reported);
             Ok(())
         });
@@ -255,7 +270,7 @@ fn upload_material_texture(
 
 fn upload_texture_source(
     engine: &VulkanEngine, id: TextureId, data: &TextureData, source: &TextureSource, [linear, srgb]: [bool; 2],
-    mut on_basis_failure: impl FnMut(String, bool) -> VulkanResult<()>,
+    mut on_failure: impl FnMut(SourceFailure, String) -> VulkanResult<()>,
 ) -> VulkanResult<Option<Texture>> {
     let device = engine.device();
     let pixels = match source {
@@ -276,19 +291,30 @@ fn upload_texture_source(
             match BasisUpload::prepare(device, bytes, (linear || srgb).then_some(srgb).or(*expected_srgb)) {
                 Ok(upload) => return upload.upload(device, data.sampler).map(Some),
                 Err(reason) => {
-                    on_basis_failure(reason, fallback.is_some())?;
+                    on_failure(SourceFailure::Basis { has_fallback: fallback.is_some() }, reason)?;
                     let Some(pixels) = fallback else { return Ok(None) };
                     pixels
                 }
             }
         }
     };
+    // Material textures are bound to float samplers. Recheck here because not every
+    // caller validates the whole model first.
+    pixels.validate().map_err(|reason| VkError::ModelTexture {
+        texture: id,
+        reason: reason.into(),
+    })?;
     let TexturePixels {
         size,
         format,
         bytes,
         options,
     } = pixels;
+    if data.sampler.uses_linear_filtering() && !device.supports_linear_sampling(*format) {
+        let reason = format!("{format:?} does not support linear filtering on this device; use a nearest-filtering sampler");
+        on_failure(SourceFailure::Unfilterable, reason)?;
+        return Ok(None);
+    }
     let block = FormatInfo::try_from(*format)?.block_extent;
     if block.width != 1 || block.height != 1 {
         if options.gen_mipmaps && *size != [1, 1] {

@@ -251,6 +251,8 @@ pub enum TextureSource {
 pub struct GltfTextureSource {
     pub(crate) source: Result<Box<TextureSource>, GltfImageFailure>,
     pub(crate) basis_image: Option<usize>,
+    /// The image decoded into pixels, directly or as a Basis fallback.
+    pub(crate) pixel_image: Option<usize>,
     pub(crate) warnings: Vec<GltfImageFailure>,
 }
 

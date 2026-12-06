@@ -188,7 +188,7 @@ impl TextureSource {
 }
 
 impl TexturePixels {
-    fn validate(&self) -> Result<(), &'static str> {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
         let [width, height] = self.size;
         if width == 0 || height == 0 {
             return Err("texture dimensions must be nonzero");
@@ -197,6 +197,9 @@ impl TexturePixels {
             return Err("expected a single-plane color texture format");
         }
         let format = FormatInfo::try_from(self.format).map_err(|_| "unsupported texture format")?;
+        if !format.float_sampled_color {
+            return Err("material textures must use a format sampled as floating-point color");
+        }
         let width = width.div_ceil(format.block_extent.width) as usize;
         let height = height.div_ceil(format.block_extent.height) as usize;
         let size = width.checked_mul(height).and_then(|blocks| blocks.checked_mul(format.size));
@@ -358,5 +361,21 @@ mod tests {
             pixels.validate(),
             Err("texture byte count does not match its dimensions and format")
         );
+    }
+
+    #[test]
+    fn rejects_texture_formats_not_sampled_as_float_color() {
+        let mut pixels = TexturePixels {
+            size: [1, 1],
+            format: vk::Format::R8G8B8A8_UINT,
+            bytes: vec![0; 4],
+            options: TextureOptions::default(),
+        };
+        assert_eq!(
+            pixels.validate(),
+            Err("material textures must use a format sampled as floating-point color")
+        );
+        pixels.format = vk::Format::R8G8B8A8_UNORM;
+        assert_eq!(pixels.validate(), Ok(()));
     }
 }

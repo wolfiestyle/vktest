@@ -1510,6 +1510,14 @@ pub struct SamplerOptions {
 }
 
 impl SamplerOptions {
+    /// Whether sampling needs the format's linear-filter feature, matching the sampler `create_sampler` builds.
+    #[cfg(feature = "scene")]
+    pub(crate) fn uses_linear_filtering(&self) -> bool {
+        self.mag_filter == vk::Filter::LINEAR
+            || self.min_filter == vk::Filter::LINEAR
+            || (self.mipmapping && self.mipmap_mode == vk::SamplerMipmapMode::LINEAR)
+    }
+
     pub(crate) fn create_sampler(&self, device: &VulkanDevice) -> VulkanResult<vk::Sampler> {
         if ![self.mag_filter, self.min_filter]
             .into_iter()
@@ -1583,5 +1591,31 @@ impl From<vk::SamplerAddressMode> for SamplerOptions {
             wrap_v: wrap,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(all(test, feature = "scene"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_filtering_follows_the_created_sampler() {
+        let nearest = SamplerOptions {
+            mag_filter: vk::Filter::NEAREST,
+            min_filter: vk::Filter::NEAREST,
+            mipmap_mode: vk::SamplerMipmapMode::NEAREST,
+            ..SamplerOptions::default()
+        };
+        assert!(!nearest.uses_linear_filtering());
+        assert!(SamplerOptions::default().uses_linear_filtering());
+        assert!(SamplerOptions { mag_filter: vk::Filter::LINEAR, ..nearest }.uses_linear_filtering());
+        assert!(SamplerOptions { min_filter: vk::Filter::LINEAR, ..nearest }.uses_linear_filtering());
+        let linear_mips = SamplerOptions {
+            mipmap_mode: vk::SamplerMipmapMode::LINEAR,
+            ..nearest
+        };
+        assert!(linear_mips.uses_linear_filtering());
+        // create_sampler uses nearest mip selection when mipmapping is off.
+        assert!(!SamplerOptions { mipmapping: false, ..linear_mips }.uses_linear_filtering());
     }
 }

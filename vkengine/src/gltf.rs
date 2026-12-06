@@ -373,7 +373,8 @@ fn convert_texture(
     gltf: &GltfData, texture: &gltf_import::Texture, expected_srgb: Option<bool>, policy: GltfImagePolicy, reported: &mut HashSet<usize>,
 ) -> VulkanResult<TextureData> {
     let mut warnings = Vec::new();
-    let source = convert_texture_source(gltf, texture, expected_srgb, &mut warnings);
+    let mut pixel_image = None;
+    let source = convert_texture_source(gltf, texture, expected_srgb, &mut warnings, &mut pixel_image);
     let source = match policy {
         GltfImagePolicy::Strict => {
             for warning in warnings {
@@ -381,21 +382,20 @@ fn convert_texture(
             }
             source?
         }
+        // Keep the glTF wrapper so that upload can treat an image the device cannot use as missing.
         GltfImagePolicy::Fallback => match source {
-            Ok(source @ TextureSource::BasisKtx2 { .. }) => TextureSource::Gltf(GltfTextureSource {
-                source: Ok(Box::new(source)),
-                basis_image: texture.basis_image.map(|id| id.0),
-                warnings,
-            }),
-            Ok(source) if warnings.is_empty() => source,
             Ok(source) => TextureSource::Gltf(GltfTextureSource {
+                basis_image: matches!(source, TextureSource::BasisKtx2 { .. })
+                    .then(|| texture.basis_image.map(|id| id.0))
+                    .flatten(),
                 source: Ok(Box::new(source)),
-                basis_image: None,
+                pixel_image,
                 warnings,
             }),
             Err(VkError::GltfImage { image, reason }) => TextureSource::Gltf(GltfTextureSource {
                 source: Err(GltfImageFailure { image, reason }),
                 basis_image: None,
+                pixel_image: None,
                 warnings,
             }),
             Err(error) => return Err(error),
@@ -410,9 +410,11 @@ fn convert_texture(
 
 fn convert_texture_source(
     gltf: &GltfData, texture: &gltf_import::Texture, expected_srgb: Option<bool>, warnings: &mut Vec<GltfImageFailure>,
+    pixel_image: &mut Option<usize>,
 ) -> VulkanResult<TextureSource> {
-    let to_pixels = |warnings: &mut Vec<GltfImageFailure>| -> VulkanResult<TexturePixels> {
-        let (image, srgb) = decoded_gltf_texture(texture, gltf, warnings)?;
+    let mut to_pixels = |warnings: &mut Vec<GltfImageFailure>| -> VulkanResult<TexturePixels> {
+        let (image, srgb, id) = decoded_gltf_texture(texture, gltf, warnings)?;
+        *pixel_image = Some(id);
         let pixels = decoded_pixels(image, expected_srgb.unwrap_or(srgb));
         Ok(TexturePixels {
             size: pixels.size,
@@ -508,9 +510,10 @@ impl SamplerOptions {
     }
 }
 
+/// Returns the decoded image, whether it is sRGB, and its glTF image index.
 fn decoded_gltf_texture<'a>(
     texture: &gltf_import::Texture, gltf: &'a GltfData, warnings: &mut Vec<GltfImageFailure>,
-) -> VulkanResult<(&'a gltf_import::DynamicImage, bool)> {
+) -> VulkanResult<(&'a gltf_import::DynamicImage, bool, usize)> {
     let decode = |id: gltf_import::ImageId, webp: bool| {
         let info = gltf
             .images
@@ -518,7 +521,7 @@ fn decoded_gltf_texture<'a>(
             .ok_or(VkError::InvalidArgument("glTF texture references missing image"))?;
         let reason = match &info.data {
             gltf_import::ImageData::Decoded(image) if !webp || info.mime_type.as_deref() == Some("image/webp") => {
-                return Ok((image, texture.srgb.unwrap_or(info.srgb)));
+                return Ok((image, texture.srgb.unwrap_or(info.srgb), id.0));
             }
             gltf_import::ImageData::Missing(error) => error.to_string(),
             gltf_import::ImageData::Uri(uri) => format!("unsupported image URI: {uri}"),
@@ -974,7 +977,10 @@ mod tests {
             (&model.textures[0], vk::Format::R8G8B8A8_SRGB, &[64, 64, 64, 128][..]),
             (&model.textures[1], vk::Format::R8G8_UNORM, &[64, 128][..]),
         ] {
-            let TextureSource::Pixels(pixels) = &texture.source else {
+            let TextureSource::Gltf(GltfTextureSource { source: Ok(source), pixel_image: Some(0), .. }) = &texture.source else {
+                panic!("expected a glTF source decoded from image 0");
+            };
+            let TextureSource::Pixels(pixels) = &**source else {
                 panic!("expected decoded pixels");
             };
             assert_eq!(pixels.format, format);
