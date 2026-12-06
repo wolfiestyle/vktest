@@ -19,6 +19,18 @@ fn exits_with_a_model_import_diagnostic_for_an_out_of_range_index() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.contains(&0x1b), "{stderr}");
+    let mut parts = stderr.splitn(4, ' ');
+    let date = parts.next().expect("missing log date");
+    let time = parts.next().expect("missing log time");
+    let offset = parts.next().expect("missing local offset");
+    let (seconds, millis) = time.split_once('.').expect("missing milliseconds");
+    assert_eq!(date.len(), 10, "{date}");
+    assert_eq!(seconds.len(), 8, "{seconds}");
+    assert!(millis.len() == 3 && millis.bytes().all(|digit| digit.is_ascii_digit()), "{millis}");
+    assert!(
+        matches!(offset.as_bytes(), [b'+' | b'-', b'0'..=b'9', b'0'..=b'9', b':', b'0'..=b'9', b'0'..=b'9']),
+        "{offset}"
+    );
     assert_eq!(stderr.matches("Model operation failed").count(), 1, "{stderr}");
     assert!(stderr.contains("Model operation failed operation=\"load model\" path="), "{stderr}");
     assert!(stderr.contains("invalid-index.gltf"), "{stderr}");

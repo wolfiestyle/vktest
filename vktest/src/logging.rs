@@ -6,7 +6,7 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::fmt::format::{FormatFields, Writer};
-use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
+use tracing_subscriber::fmt::time::{ChronoLocal, FormatTime};
 
 const DEFAULT_FILTER: &str = if cfg!(debug_assertions) {
     "info,vkengine=debug,vkengine_egui=debug,gltf_import=debug,vktest=debug,native_scene=debug"
@@ -29,22 +29,22 @@ pub fn init() {
         .with_env_filter(filter)
         .with_writer(Mutex::new(anstream::AutoStream::new(stderr, color)))
         .with_ansi(color != anstream::ColorChoice::Never)
-        .with_timer(GreyTime)
+        .with_timer(GreyTime(ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f %:z".into())))
         .fmt_fields(CyanKeys)
         .init();
 }
 
-struct GreyTime;
+struct GreyTime(ChronoLocal);
 
 impl FormatTime for GreyTime {
     fn format_time(&self, writer: &mut Writer<'_>) -> fmt::Result {
         if !writer.has_ansi_escapes() {
-            return SystemTime.format_time(writer);
+            return self.0.format_time(writer);
         }
         // The default event formatter dims the timer. Reset that before choosing grey.
         let grey = AnsiColor::BrightBlack.on_default();
         write!(writer, "{Reset}{grey}")?;
-        let result = SystemTime.format_time(writer);
+        let result = self.0.format_time(writer);
         write!(writer, "{}", grey.render_reset())?;
         result
     }
