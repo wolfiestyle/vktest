@@ -264,11 +264,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             };
 
             gui.run(&window, |ui| {
-                egui::Panel::left("main")
-                    .frame(egui::Frame::default().fill(egui::Color32::from_black_alpha(225)))
-                    .resizable(false)
-                    .show_collapsible(ui, &mut show_gui, |ui| {
-                        ui.heading("VKtest 3D engine");
+                egui::Window::new("VKtest 3D engine")
+                    .open(&mut show_gui)
+                    .default_pos([12.0, 12.0])
+                    .frame(egui::Frame::window(ui.style()).fill(egui::Color32::from_black_alpha(225)))
+                    .auto_sized()
+                    .vscroll(true)
+                    .show(ui.ctx(), |ui| {
                         ui.label(format!("{fps} fps"));
                         ui.label(format!("cpu time: {:?}", cpu_time));
                         ui.label(format!("gpu time: {:?}", gpu_time));
