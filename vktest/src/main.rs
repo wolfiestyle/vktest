@@ -1,7 +1,7 @@
 mod args;
 mod logging;
 
-use args::Arguments;
+use args::{Arguments, Placement};
 use clap::Parser;
 use glam::Affine3A;
 use std::error::Error;
@@ -17,7 +17,7 @@ use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightTyp
 use vkengine_egui::{EguiOverlay, egui};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
-use winit::event_loop::EventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window};
 
@@ -68,7 +68,41 @@ fn run() -> Result<(), Box<dyn Error>> {
     })?;
 
     let event_loop = EventLoop::new()?;
+    let mut initialize = Some(|elwt: &ActiveEventLoop| initialize_renderer(elwt, &args, placements, model_path, image_policy, data));
+    let mut handle_event = None;
+    let mut error = None;
+
     #[allow(deprecated)]
+    event_loop.run(|event, elwt| match event {
+        Event::Resumed => {
+            if let Some(initialize) = initialize.take() {
+                match initialize(elwt) {
+                    Ok(handler) => handle_event = Some(handler),
+                    Err(err) => {
+                        error = Some(err);
+                        elwt.exit();
+                    }
+                }
+            }
+        }
+        Event::LoopExiting => {
+            // Drop the renderer and window while winit can still handle AppKit events.
+            handle_event = None;
+        }
+        _ if !elwt.exiting() => {
+            if let Some(handle_event) = &mut handle_event {
+                handle_event(event, elwt, &mut error);
+            }
+        }
+        _ => (),
+    })?;
+    error.map_or(Ok(()), Err)
+}
+
+fn initialize_renderer<'a>(
+    event_loop: &ActiveEventLoop, args: &'a Arguments, placements: Vec<Placement<'_>>, model_path: &Path, image_policy: GltfImagePolicy,
+    data: ModelData,
+) -> Result<impl FnMut(Event<()>, &ActiveEventLoop, &mut Option<Box<dyn Error>>) + use<'a>, Box<dyn Error>> {
     let window = Arc::new(
         event_loop.create_window(
             Window::default_attributes()
@@ -143,7 +177,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut clear_rgb = [0.02; 3];
     let mut skybox_lod = 0.0;
     let mut should_exit = false;
-    let mut render_error = None;
     let mut camera_input = CameraInput::default();
 
     // Vulkan needs a window handle during setup. Show the window once loading
@@ -151,8 +184,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     window.set_visible(true);
     window.request_redraw();
 
-    #[allow(deprecated)]
-    event_loop.run(|event, elwt| match event {
+    let handle_event = move |event, elwt: &ActiveEventLoop, error: &mut Option<Box<dyn Error>>| match event {
         Event::WindowEvent { event, .. } => {
             if let WindowEvent::Resized(size) = &event {
                 renderer.resize(size.width, size.height);
@@ -221,7 +253,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }
                         Ok(FrameOutcome::Skipped) => return,
                         Err(err) => {
-                            render_error = Some(err);
+                            *error = Some(err.into());
                             elwt.exit();
                             return;
                         }
@@ -421,7 +453,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     });
             });
             if let Err(err) = renderer.set_settings(settings) {
-                render_error = Some(err);
+                *error = Some(err.into());
                 elwt.exit();
                 return;
             }
@@ -429,11 +461,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             window.request_redraw();
         }
         _ => (),
-    })?;
-    if let Some(err) = render_error {
-        return Err(err.into());
-    }
-    Ok(())
+    };
+    Ok(handle_event)
 }
 
 fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
