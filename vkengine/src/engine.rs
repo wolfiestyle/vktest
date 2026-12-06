@@ -1582,10 +1582,11 @@ impl TimestampQueryPool {
     /// The command buffer must be recording on a graphics queue on this device that supports
     /// timestamps. The query must have been reset, and the pool must outlive the submission.
     unsafe fn cmd_write(&self, commands: vk::CommandBuffer, timestamp: FrameTimestamp) {
-        unsafe {
-            self.0
-                .cmd_write_timestamp(commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, timestamp as u32)
+        let stage = match timestamp {
+            FrameTimestamp::Start => vk::PipelineStageFlags::TOP_OF_PIPE,
+            FrameTimestamp::End => vk::PipelineStageFlags::BOTTOM_OF_PIPE,
         };
+        unsafe { self.0.cmd_write_timestamp(commands, stage, timestamp as u32) };
     }
 
     /// # Safety
