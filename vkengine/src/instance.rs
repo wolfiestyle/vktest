@@ -59,7 +59,6 @@ impl VulkanInstance {
                 .enumerate_instance_layer_properties()
                 .describe_err("Failed to enumerate instance layer properties")?
         };
-        //eprintln!("Supported instance layers: {supported_layers:#?}");
         supported_layers
             .iter()
             .map(|layer| layer.layer_name_as_c_str().unwrap_or_default())
@@ -73,10 +72,10 @@ impl VulkanInstance {
     ) -> VulkanResult<(ash::Instance, bool)> {
         let version = unsafe { entry.try_enumerate_instance_version()?.unwrap_or(vk::API_VERSION_1_0) };
         if version < VULKAN_VERSION {
-            eprintln!(
-                "Instance supported Vulkan version {} is lower than required version {}",
-                VkVersion(version),
-                VkVersion(VULKAN_VERSION)
+            tracing::debug!(
+                available_version = %VkVersion(version),
+                required_version = %VkVersion(VULKAN_VERSION),
+                "Vulkan instance version is below the minimum"
             );
             return Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER.into());
         }
@@ -101,10 +100,10 @@ impl VulkanInstance {
         if debug_utils_enabled {
             extension_names.push(ext::debug_utils::NAME.as_ptr());
         } else if DEBUG_UTILS_REQUESTED {
-            eprintln!("VK_EXT_debug_utils is unavailable. Vulkan debug labels are disabled.");
+            tracing::warn!(extension = "VK_EXT_debug_utils", "Vulkan debug labels are disabled");
         }
         for &name in &extension_names {
-            eprintln!("Using instance extension: {:?}", unsafe { CStr::from_ptr(name) });
+            tracing::debug!(extension = ?unsafe { CStr::from_ptr(name) }, "Enabling Vulkan instance extension");
         }
 
         let layer_names = [VALIDATION_LAYER.as_ptr()];
@@ -123,7 +122,7 @@ impl VulkanInstance {
             .enabled_extension_names(&extension_names);
         if VALIDATION_ENABLED {
             instance_ci = instance_ci.enabled_layer_names(&layer_names).push_next(&mut dbg_messenger_ci);
-            eprintln!("Using instance layer {VALIDATION_LAYER:?}");
+            tracing::debug!(layer = ?VALIDATION_LAYER, "Enabling Vulkan instance layer");
         }
 
         let instance = unsafe { entry.create_instance(&instance_ci, None) }.describe_err("Failed to create instance")?;
@@ -176,10 +175,11 @@ impl VulkanInstance {
         let dev_type = props.device_type.into();
         let name = props.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
         if props.api_version < VULKAN_VERSION {
-            eprintln!(
-                "Device '{name}' supports Vulkan {}, but Vulkan {} is required",
-                VkVersion(props.api_version),
-                VkVersion(VULKAN_VERSION)
+            tracing::debug!(
+                device = %name,
+                available_version = %VkVersion(props.api_version),
+                required_version = %VkVersion(VULKAN_VERSION),
+                "Skipping device below the minimum Vulkan version"
             );
             return Err(VkError::UnsuitableDevice);
         }
@@ -209,19 +209,23 @@ impl VulkanInstance {
         let texture_compression_astc_ldr = features.features.texture_compression_astc_ldr != vk::FALSE;
         let texture_compression_etc2 = features.features.texture_compression_etc2 != vk::FALSE;
         if features.features.sampler_anisotropy == vk::FALSE {
-            eprintln!("Device '{name}' doesn't support sampler anisotropy");
+            tracing::debug!(device = %name, required_feature = "samplerAnisotropy", "Skipping device missing a required feature");
             return Err(VkError::UnsuitableDevice);
         }
         if features.features.shader_storage_image_write_without_format == vk::FALSE {
-            eprintln!("Device '{name}' doesn't support shader storage image write without format");
+            tracing::debug!(
+                device = %name,
+                required_feature = "shaderStorageImageWriteWithoutFormat",
+                "Skipping device missing a required feature"
+            );
             return Err(VkError::UnsuitableDevice);
         }
         if features12.timeline_semaphore == vk::FALSE {
-            eprintln!("Device '{name}' doesn't support timeline semaphore");
+            tracing::debug!(device = %name, required_feature = "timelineSemaphore", "Skipping device missing a required feature");
             return Err(VkError::UnsuitableDevice);
         }
         if features13.dynamic_rendering == vk::FALSE {
-            eprintln!("Device '{name}' doesn't support dynamic rendering");
+            tracing::debug!(device = %name, required_feature = "dynamicRendering", "Skipping device missing a required feature");
             return Err(VkError::UnsuitableDevice);
         }
 
@@ -249,7 +253,7 @@ impl VulkanInstance {
             }
         }
         let (Some(graphics_idx), Some(present_idx)) = (graphics_idx, present_idx) else {
-            eprintln!("Device '{name}' has incomplete queues (graphics: {graphics_idx:?}, present: {present_idx:?})",);
+            tracing::debug!(device = %name, graphics_queue = ?graphics_idx, present_queue = ?present_idx, "Skipping device with incomplete queues");
             return Err(VkError::UnsuitableDevice);
         };
         let timestamp_valid_bits = queue_families[graphics_idx as usize].timestamp_valid_bits;
@@ -267,19 +271,18 @@ impl VulkanInstance {
             .iter()
             .map(|ext| ext.extension_name_as_c_str().unwrap_or_default().to_owned())
             .collect();
-        //eprintln!("Supported device extensions: {extensions:#?}");
         let missing_ext: Vec<_> = DEVICE_EXTENSIONS
             .into_iter()
             .filter_map(|(name, required)| required.then_some(name))
             .filter(|&ext_name| !extensions.contains(ext_name))
             .collect();
         if !missing_ext.is_empty() {
-            eprintln!("Device '{name}' has missing required extensions: {missing_ext:?}");
+            tracing::debug!(device = %name, missing_extensions = ?missing_ext, "Skipping device missing required extensions");
             return Err(VkError::UnsuitableDevice);
         }
 
         if extensions.contains(khr::portability_subset::NAME) && portability.image_view_format_swizzle == vk::FALSE {
-            eprintln!("Device '{name}' doesn't support image view format swizzle (portability)");
+            tracing::debug!(device = %name, required_feature = "imageViewFormatSwizzle", "Skipping device missing a required portability feature");
             return Err(VkError::UnsuitableDevice);
         }
 
@@ -369,7 +372,7 @@ impl VulkanInstance {
                     .then_some(name)
                     .or_else(|| dev_info.extensions.contains(name).then_some(name))
             })
-            .inspect(|&name| eprintln!("Using device extension {name:?}"))
+            .inspect(|&name| tracing::debug!(extension = ?name, "Enabling Vulkan device extension"))
             .map(CStr::as_ptr)
             .collect();
 

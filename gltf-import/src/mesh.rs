@@ -531,7 +531,7 @@ impl PrimData {
         let source_indices = if flat_normals {
             let corner_count = u32::try_from(primdata.indices.len())
                 .map_err(|_| invalid("triangle corner count exceeds the 32-bit index range".into()))?;
-            eprintln!("Generating flat normals for {corner_count} triangle corners");
+            tracing::debug!(triangle_corners = corner_count, "Generating flat normals");
             Some(primdata.split_triangle_corners(corner_count))
         } else {
             None
@@ -540,10 +540,10 @@ impl PrimData {
         if mode == PrimitiveMode::Triangles && !attribs.tangent {
             let vert_count = primdata.positions.len();
             if prim.get(&Semantic::TexCoords(tangent_uv_set)).is_none() {
-                eprintln!("Generating improvised tangents for {vert_count} vertices");
+                tracing::debug!(vertices = vert_count, "Generating fallback tangents");
                 primdata.generate_tangents_fallback();
             } else {
-                eprintln!("Generating MikkTSpace tangents for {vert_count} vertices");
+                tracing::debug!(vertices = vert_count, "Generating MikkTSpace tangents");
                 let source_coords;
                 let texcoords = match inline_uvs {
                     [source, _] if source == tangent_uv_set => &primdata.texcoords0,

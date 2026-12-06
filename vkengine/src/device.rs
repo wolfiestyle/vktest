@@ -48,7 +48,7 @@ impl VulkanDevice {
     pub(crate) fn new(surface: &crate::window_surface::Surface, selection: DeviceSelection) -> VulkanResult<Self> {
         let instance = Arc::clone(&surface.instance);
         let dev_info = instance.pick_physical_device(surface.handle(), selection)?;
-        eprintln!("Selected device: {}\nDriver: {}", dev_info.name, dev_info.driver);
+        tracing::info!(device = %dev_info.name, driver = %dev_info.driver, "Selected Vulkan device");
         let device = CreationGuard::new(instance.create_logical_device(&dev_info)?, |device| unsafe {
             device.destroy_device(None)
         });
@@ -942,11 +942,10 @@ fn wait_for_transfer(
         Err(wait_error) => match wait_idle() {
             result @ (Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) => result,
             Err(idle_error) => {
-                use std::io::Write;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "Cannot establish Vulkan transfer completion. Fence wait returned {wait_error:?}, queue wait returned {idle_error:?}."
-                );
+                // Resources may still be in use. A subscriber panic must not bypass the abort.
+                let _report = std::panic::catch_unwind(|| {
+                    tracing::error!(fence_error = ?wait_error, queue_error = ?idle_error, "Cannot establish Vulkan transfer completion");
+                });
                 std::process::abort();
             }
         },

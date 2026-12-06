@@ -229,7 +229,7 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
         let error = VkError::ModelTexture { texture: id, reason };
         match failure {
             SourceFailure::Basis { has_fallback: true } => {
-                eprintln!("{error}. Using the decoded texture fallback.");
+                tracing::warn!(texture = ?id, error = %error, fallback = "decoded pixels", "Using texture fallback");
                 Ok(())
             }
             SourceFailure::Basis { has_fallback: false } | SourceFailure::Pixels => Err(error),

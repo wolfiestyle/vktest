@@ -185,7 +185,7 @@ impl Baker {
 
     pub fn generate_irradiance_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
         cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE, "Baker::generate_irradiance_map", "cubemap")?;
-        eprintln!("generating irradiance map..");
+        tracing::info!("Generating irradiance map");
         let params = ImageParams {
             width: IRRMAP_SIZE,
             height: IRRMAP_SIZE,
@@ -233,7 +233,7 @@ impl Baker {
 
     pub fn generate_prefilter_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
         cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE, "Baker::generate_prefilter_map", "cubemap")?;
-        eprintln!("generating prefiltered map..");
+        tracing::info!("Generating prefiltered environment map");
         let params = ImageParams {
             width: PREFILTERED_SIZE,
             height: PREFILTERED_SIZE,
@@ -304,7 +304,7 @@ impl Baker {
     }
 
     pub fn generate_brdf_lut(&self) -> VulkanResult<Texture> {
-        eprintln!("generating BRDF lut..");
+        tracing::info!("Generating BRDF lookup table");
         let params = ImageParams {
             width: BRDFLUT_SIZE,
             height: BRDFLUT_SIZE,
@@ -350,7 +350,11 @@ impl Baker {
                 "cubemap face size must be nonzero",
             ));
         }
-        eprintln!("converting equirect to cubemap ({size}x{size})..");
+        tracing::info!(
+            face_size = size,
+            generate_mipmaps = gen_mipmaps,
+            "Converting equirectangular texture to cubemap"
+        );
         let params = ImageParams {
             width: size,
             height: size,

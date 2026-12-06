@@ -13,4 +13,5 @@ egui = { workspace = true, features = ["bytemuck", "default_fonts"] }
 egui-winit = { workspace = true }
 glam = { workspace = true, features = ["bytemuck"] }
 inline-spirv = { workspace = true }
+tracing = { workspace = true }
 winit = { workspace = true }

@@ -4,6 +4,9 @@ use std::{path::Path, process::Command};
 fn exits_with_a_model_import_diagnostic_for_an_out_of_range_index() {
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/invalid-index.gltf");
     let output = Command::new(env!("CARGO_BIN_EXE_vktest"))
+        .env_remove("RUST_LOG")
+        .env_remove("NO_COLOR")
+        .env("CLICOLOR_FORCE", "1")
         .arg("--model")
         .arg(&model)
         // Keep the subprocess headless even if a regression lets the model load.
@@ -14,5 +17,10 @@ fn exits_with_a_model_import_diagnostic_for_an_out_of_range_index() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.contains(&0x1b), "{stderr}");
+    assert_eq!(stderr.matches("Model operation failed").count(), 1, "{stderr}");
+    assert!(stderr.contains("Model operation failed operation=\"load model\" path="), "{stderr}");
+    assert!(stderr.contains("invalid-index.gltf"), "{stderr}");
     assert!(stderr.contains("index 3 at element 2 is outside the 3 vertices"), "{stderr}");
 }

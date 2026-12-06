@@ -180,8 +180,18 @@ extern "system" fn vulkan_debug_utils_callback(
     msg_severity: vk::DebugUtilsMessageSeverityFlagsEXT, msg_type: vk::DebugUtilsMessageTypeFlagsEXT,
     cb_data: *const vk::DebugUtilsMessengerCallbackDataEXT, _user_data: *mut c_void,
 ) -> vk::Bool32 {
-    let message = unsafe { CStr::from_ptr((*cb_data).p_message) }.to_string_lossy();
-    eprintln!("{msg_severity:?} [{msg_type:?}]: {message}");
+    // A host subscriber must not unwind across the Vulkan callback boundary.
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Vulkan keeps the callback data and its message alive until this call returns.
+        let data = unsafe { &*cb_data };
+        let message = unsafe { CStr::from_ptr(data.p_message) }.to_string_lossy();
+        let message_id = data.message_id_number;
+        if msg_severity == vk::DebugUtilsMessageSeverityFlagsEXT::ERROR {
+            tracing::error!(target: "vkengine::vulkan::validation", message_type = ?msg_type, message_id, "{message}");
+        } else {
+            tracing::warn!(target: "vkengine::vulkan::validation", message_type = ?msg_type, message_id, "{message}");
+        }
+    });
     vk::FALSE
 }
 

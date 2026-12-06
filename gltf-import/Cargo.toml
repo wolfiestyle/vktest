@@ -13,5 +13,6 @@ cap-std = "4.0.3"
 glam = { workspace = true }
 bevy_mikktspace = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 bytemuck = { workspace = true }
 bytemuck_derive = { workspace = true }

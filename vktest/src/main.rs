@@ -1,11 +1,12 @@
 mod args;
+mod logging;
 
 use args::Arguments;
 use clap::Parser;
 use glam::Affine3A;
 use std::error::Error;
-use std::fmt::Display;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use vkengine::gltf::GltfImagePolicy;
@@ -20,7 +21,37 @@ use winit::event_loop::EventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window};
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> ExitCode {
+    logging::init();
+
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if let Some(model_error) = error.downcast_ref::<ModelFileError>() {
+                tracing::error!(
+                    operation = model_error.operation,
+                    path = %model_error.path.display(),
+                    error = %model_error.source,
+                    "Model operation failed"
+                );
+            } else {
+                tracing::error!(error = %error, "vktest failed");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to {operation} {}: {source}", path.display())]
+struct ModelFileError {
+    operation: &'static str,
+    path: PathBuf,
+    #[source]
+    source: VkError,
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args = Arguments::parse();
     let placements = args.placements().unwrap_or_else(|error| error.exit());
 
@@ -29,11 +60,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         GltfImagePolicy::Fallback
     };
-    let data = load_model(
-        args.model.as_deref().unwrap_or(Path::new("data/model.glb")),
-        "loaded model",
-        image_policy,
-    )?;
+    let model_path = args.model.as_deref().unwrap_or(Path::new("data/model.glb"));
+    let data = load_model(model_path, "primary", image_policy).map_err(|source| ModelFileError {
+        operation: "load model",
+        path: model_path.to_owned(),
+        source,
+    })?;
 
     let event_loop = EventLoop::new()?;
     #[allow(deprecated)]
@@ -48,7 +80,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut settings = args.render_settings();
     let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), settings)?;
-    let model = renderer.upload_model(&data)?;
+    let model = renderer.upload_model(&data).map_err(|source| ModelFileError {
+        operation: "upload model",
+        path: model_path.to_owned(),
+        source,
+    })?;
     drop(data);
 
     let mut cur_scene = match args.scene {
@@ -56,17 +92,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => renderer.default_scene(model)?,
     };
     for placement in placements {
-        let result = load_model(
-            placement.path,
-            format_args!("loaded placed model {}", placement.path.display()),
-            image_policy,
-        )
-        .and_then(|data| renderer.upload_model(&data))
-        .and_then(|model| renderer.default_scene(model))
-        .and_then(|source| renderer.place_scene(cur_scene, source, Affine3A::from_translation(placement.translation)));
-        result.map_err(|error| format!("Failed to place {} ({error})", placement.path.display()))?;
+        load_model(placement.path, "placement", image_policy)
+            .and_then(|data| renderer.upload_model(&data))
+            .and_then(|model| renderer.default_scene(model))
+            .and_then(|source| renderer.place_scene(cur_scene, source, Affine3A::from_translation(placement.translation)))
+            .map_err(|source| ModelFileError {
+                operation: "place model",
+                path: placement.path.to_owned(),
+                source,
+            })?;
     }
-    println!("mesh pipeline variants: {}", renderer.cached_mesh_pipeline_count());
+    tracing::info!(variants = renderer.cached_mesh_pipeline_count(), "Cached mesh pipeline variants");
 
     let scene = renderer.scene(cur_scene)?;
     let mut camera_index = args.camera.map_or(0, |number| (number - 1) as usize);
@@ -148,7 +184,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 } => match keycode {
                     KeyCode::Escape => show_gui = !show_gui,
                     KeyCode::F1 => {
-                        eprintln!("{}", renderer.memory_info());
+                        tracing::info!(report = %renderer.memory_info(), "Vulkan memory report");
                     }
                     KeyCode::F11 => {
                         fullscreen = !fullscreen;
@@ -391,18 +427,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn load_model(path: &Path, label: impl Display, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
+fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
     let gltf = GltfData::from_file(path)?;
     if gltf.scenes.is_empty() {
         return Err(VkError::GltfNoScenes);
     }
-    println!(
-        "{label}: meshes: {} images: {}, materials: {} cameras: {}, lights: {}",
-        gltf.meshes.len(),
-        gltf.images.len(),
-        gltf.materials.len(),
-        gltf.cameras.len(),
-        gltf.lights.len(),
+    tracing::info!(
+        path = %path.display(),
+        model_role,
+        meshes = gltf.meshes.len(),
+        images = gltf.images.len(),
+        materials = gltf.materials.len(),
+        cameras = gltf.cameras.len(),
+        lights = gltf.lights.len(),
+        "Imported glTF model"
     );
     ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)
 }

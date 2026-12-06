@@ -212,7 +212,7 @@ impl EguiOverlay {
                 if let Some(tex) = textures.get_mut(&id) {
                     tex.update(pos.map(|n| n as u32).into(), size, bytes)?;
                 } else {
-                    eprintln!("Error: received ImageDelta update on undefined texture {id:?}");
+                    tracing::warn!(texture = ?id, "Ignoring update for an undefined egui texture");
                 }
             }
         }
@@ -363,7 +363,7 @@ impl UiDrawResources<'_> {
                     idx_offset += n_idx;
                 }
                 Primitive::Callback(cb) => {
-                    eprintln!("Unimplemented: paint callback: {cb:?}");
+                    tracing::warn!(callback = ?cb, "Ignoring an unsupported egui paint callback");
                 }
             }
         }

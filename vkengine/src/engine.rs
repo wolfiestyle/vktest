@@ -91,10 +91,7 @@ impl VulkanEngine {
             vsync,
         )?;
         let reverse_depth = swapchain.has_float_depth();
-        eprintln!(
-            "color_format: {:?}, depth_format: {depth_format:?}, reverse_depth: {reverse_depth}",
-            swapchain.format
-        );
+        tracing::debug!(color_format = ?swapchain.format, ?depth_format, reverse_depth, "Configured render target formats");
 
         let main_cmd_buffers = CmdBufferRing::new_with_level(&device, vk::CommandBufferLevel::PRIMARY)?;
         let gpu_timing = device.dev_info().timestamp_valid_bits != 0;
@@ -250,7 +247,7 @@ impl VulkanEngine {
 
     pub fn resize(&mut self, width: u32, height: u32) {
         let new_size = UVec2::new(width, height);
-        eprintln!("window size: {new_size}");
+        tracing::debug!(width, height, "Window resize requested");
         if new_size != self.window_size {
             self.window_size = new_size;
             self.swapchain_needs_recreate = true;

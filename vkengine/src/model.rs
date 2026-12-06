@@ -268,7 +268,7 @@ pub(crate) struct GltfImageFailure {
 impl GltfImageFailure {
     pub(crate) fn report_once(&self, reported: &mut std::collections::HashSet<usize>) {
         if reported.insert(self.image) {
-            eprintln!("Failed to load glTF image {}: {}", self.image, self.reason);
+            tracing::warn!(image = self.image, reason = %self.reason, "Failed to load glTF image");
         }
     }
 }

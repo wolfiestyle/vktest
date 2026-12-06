@@ -572,7 +572,7 @@ impl SceneRenderer {
             .filter_map(|result| match result {
                 Ok(draw) => Some(draw),
                 Err(err) => {
-                    eprintln!("Skipping draw commands: {err}");
+                    tracing::warn!(error = %err, "Skipping draw commands");
                     None
                 }
             });

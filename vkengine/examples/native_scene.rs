@@ -1,7 +1,11 @@
 //! Run with `cargo run -p vkengine --example native_scene --features winit`.
 
+#[path = "../../vktest/src/logging.rs"]
+mod logging;
+
 use glam::{Affine3A, Quat, Vec3};
 use std::error::Error;
+use std::process::ExitCode;
 use vkengine::model::{
     Aabb, Indices, MaterialDesc, MaterialId, MeshData, MeshId, MeshInstance, MeshPrimitive, ModelData, SceneData, Vertex,
 };
@@ -83,8 +87,20 @@ fn second_transform(raised: bool) -> Affine3A {
 }
 
 // Use the same winit entry points as vktest.
+fn main() -> ExitCode {
+    logging::init();
+
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(error = %error, "Native scene example failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[allow(deprecated)]
-fn main() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;
     let window =
         event_loop.create_window(Window::default_attributes().with_title("vkengine native scene (Space: move, Delete: toggle)"))?;
@@ -163,7 +179,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let pair = (counts.visible, counts.total);
                     if last_counts != Some(pair) {
                         last_counts = Some(pair);
-                        println!("Visible primitives {} / {}", counts.visible, counts.total);
+                        tracing::info!(visible = counts.visible, total = counts.total, "Updated primitive visibility");
                     }
                 }
                 Ok(FrameOutcome::Skipped) if !renderer.is_window_hidden() => window.request_redraw(),
