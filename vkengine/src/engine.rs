@@ -72,7 +72,7 @@ pub struct VulkanEngine {
     last_frame_time: Instant,
     cpu_time_start: Instant,
     cpu_time: Duration,
-    gpu_time: u64,
+    gpu_time: Option<u64>,
     pub camera: Camera,
     pub projection: Mat4,
     pub view_proj: Mat4,
@@ -187,7 +187,7 @@ impl VulkanEngine {
             last_frame_time: now,
             cpu_time_start: now,
             cpu_time: Default::default(),
-            gpu_time: 0,
+            gpu_time: None,
             camera,
             projection: Mat4::IDENTITY,
             view_proj: Mat4::IDENTITY,
@@ -432,7 +432,12 @@ impl VulkanEngine {
     /// Returns the last measured GPU duration, or zero until a sample is available
     /// or when the graphics queue does not support timestamps.
     pub fn get_gpu_time(&self) -> Duration {
-        Duration::from_nanos((self.gpu_time as f64 * self.device.dev_info().timestamp_period as f64) as u64)
+        self.gpu_time_sample().unwrap_or_default()
+    }
+
+    pub(crate) fn gpu_time_sample(&self) -> Option<Duration> {
+        self.gpu_time
+            .map(|ticks| Duration::from_nanos((ticks as f64 * self.device.dev_info().timestamp_period as f64) as u64))
     }
 
     pub fn get_sampler(&self, params: SamplerOptions) -> VulkanResult<vk::Sampler> {
@@ -735,7 +740,7 @@ impl VulkanEngine {
         frame.execute_on_finish();
 
         if let Some(timestamps) = timestamps {
-            self.gpu_time = elapsed_timestamp_ticks(timestamps, self.device.dev_info().timestamp_valid_bits);
+            self.gpu_time = Some(elapsed_timestamp_ticks(timestamps, self.device.dev_info().timestamp_valid_bits));
         }
         self.prev_frame_time = self.last_frame_time;
         self.last_frame_time = Instant::now();
@@ -999,12 +1004,13 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     engine.frame_state = (0..QUEUE_DEPTH)
         .map(|_| FrameState::new(engine.device(), false))
         .collect::<VulkanResult<_>>()?;
-    engine.gpu_time = 0;
+    engine.gpu_time = None;
     assert!(engine.frame_state.iter().all(|frame| frame.time_query.is_none()));
     for _ in 0..=QUEUE_DEPTH {
         assert!(engine.submit_draw_commands([])?);
     }
     assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_none());
+    assert_eq!(engine.gpu_time_sample(), None);
     assert_eq!(engine.get_gpu_time(), Duration::ZERO);
     Ok(())
 }

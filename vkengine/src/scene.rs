@@ -30,6 +30,8 @@ use placement::{Placements, world_transforms};
 use upload::ModelAssets;
 
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(0);
+const FRAME_PERFORMANCE_TARGET: &str = "vkengine::frame_performance";
+const FRAME_PERFORMANCE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelId {
@@ -169,8 +171,16 @@ struct Environment {
     prefiltered: Texture,
 }
 
+struct FramePerformanceWindow {
+    started: Instant,
+    presented_frames: u64,
+}
+
 /// Owns uploaded scenes, environments, and the standard scene passes. Keep the
 /// window alive until after the renderer and any overlays have been dropped.
+///
+/// Enable `vkengine::frame_performance=trace` for once-per-second performance
+/// summaries with presented FPS, the latest CPU and GPU timings, and culling counts.
 pub struct SceneRenderer {
     id: u64,
     models: Vec<RegisteredModel>,
@@ -183,6 +193,7 @@ pub struct SceneRenderer {
     pool: yastl::Pool,
     mesh_draws: Vec<Option<VulkanResult<Option<DrawPayload>>>>,
     last_primitive_visibility: Option<(SceneId, PrimitiveVisibility)>,
+    frame_performance_window: Option<FramePerformanceWindow>,
     settings: RenderSettings,
     engine: VulkanEngine,
 }
@@ -228,6 +239,7 @@ impl SceneRenderer {
             pool: yastl::Pool::new(workers),
             mesh_draws: Vec::new(),
             last_primitive_visibility: None,
+            frame_performance_window: None,
             settings,
             engine,
         })
@@ -579,9 +591,49 @@ impl SceneRenderer {
         match self.engine.submit_frame_with_compute(compute_passes, draws, clear_color)? {
             true => {
                 self.last_primitive_visibility = Some((frame.scene, visibility));
+                self.log_frame_performance(visibility);
                 Ok(FrameOutcome::Presented)
             }
             false => Ok(FrameOutcome::Skipped),
         }
+    }
+
+    fn log_frame_performance(&mut self, visibility: PrimitiveVisibility) {
+        if !tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE) {
+            self.frame_performance_window = None;
+            return;
+        }
+
+        let now = Instant::now();
+        let Some(window) = self.frame_performance_window.as_mut() else {
+            self.frame_performance_window = Some(FramePerformanceWindow {
+                started: now,
+                presented_frames: 0,
+            });
+            return;
+        };
+        window.presented_frames += 1;
+        let elapsed = now.duration_since(window.started);
+        if elapsed < FRAME_PERFORMANCE_INTERVAL {
+            return;
+        }
+
+        let fps = (window.presented_frames as f64 / elapsed.as_secs_f64() * 10.0).round() / 10.0;
+        *window = FramePerformanceWindow {
+            started: now,
+            presented_frames: 0,
+        };
+        let gpu_time = self.engine.gpu_time_sample();
+        tracing::trace!(
+            target: FRAME_PERFORMANCE_TARGET,
+            renderer_id = self.id,
+            fps,
+            cpu_time = ?self.engine.get_cpu_time(),
+            gpu_time = gpu_time.map(tracing::field::debug),
+            gpu_timing = gpu_time.is_none().then_some("unavailable"),
+            visible_primitives = visibility.visible,
+            total_primitives = visibility.total,
+            "Frame performance"
+        );
     }
 }
