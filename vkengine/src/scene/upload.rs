@@ -11,6 +11,7 @@ use ash::vk;
 use glam::Affine2;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) struct ModelAssets {
     pub(super) meshes: Vec<Arc<UploadedMesh>>,
@@ -26,6 +27,7 @@ impl SceneModel {
 }
 
 pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<(SceneModel, ModelAssets)> {
+    let started = Instant::now();
     data.validate()?;
     let resources = Arc::new(upload_materials(engine, data)?);
     let default = MaterialDesc::default();
@@ -62,6 +64,13 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
         })
         .collect::<VulkanResult<Vec<_>>>()?;
 
+    tracing::info!(
+        scenes = scenes.len(),
+        meshes = meshes.len(),
+        textures = data.textures.len(),
+        elapsed = ?started.elapsed(),
+        "Uploaded model"
+    );
     Ok((
         SceneModel {
             scenes,

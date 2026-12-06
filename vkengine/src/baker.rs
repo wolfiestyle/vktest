@@ -9,6 +9,7 @@ use inline_spirv::include_spirv;
 use std::mem::size_of;
 use std::slice;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct Baker {
     device: Arc<VulkanDevice>,
@@ -184,8 +185,8 @@ impl Baker {
     }
 
     pub fn generate_irradiance_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
+        let started = Instant::now();
         cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE, "Baker::generate_irradiance_map", "cubemap")?;
-        tracing::info!("Generating irradiance map");
         let params = ImageParams {
             width: IRRMAP_SIZE,
             height: IRRMAP_SIZE,
@@ -228,12 +229,13 @@ impl Baker {
         unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
         commands.submit_and_wait()?;
+        tracing::info!(elapsed = ?started.elapsed(), "Generated irradiance map");
         Ok(irrmap)
     }
 
     pub fn generate_prefilter_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
+        let started = Instant::now();
         cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE, "Baker::generate_prefilter_map", "cubemap")?;
-        tracing::info!("Generating prefiltered environment map");
         let params = ImageParams {
             width: PREFILTERED_SIZE,
             height: PREFILTERED_SIZE,
@@ -300,11 +302,12 @@ impl Baker {
         unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
         commands.submit_and_wait()?;
+        tracing::info!(elapsed = ?started.elapsed(), "Generated prefiltered environment map");
         Ok(prefmap)
     }
 
     pub fn generate_brdf_lut(&self) -> VulkanResult<Texture> {
-        tracing::info!("Generating BRDF lookup table");
+        let started = Instant::now();
         let params = ImageParams {
             width: BRDFLUT_SIZE,
             height: BRDFLUT_SIZE,
@@ -334,10 +337,12 @@ impl Baker {
         unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
         drop(label);
         commands.submit_and_wait()?;
+        tracing::info!(elapsed = ?started.elapsed(), "Generated BRDF lookup table");
         Ok(brdf_lut)
     }
 
     pub fn equirect_to_cubemap(&self, equirect: &Texture, gen_mipmaps: bool, max_size: Option<u32>) -> VulkanResult<Texture> {
+        let started = Instant::now();
         equirect.validate_linear_sampled(&self.device, vk::ImageViewType::TYPE_2D, "Baker::equirect_to_cubemap", "equirect")?;
         let mut size = equirect.image().props().size().min_element();
         if let Some(max) = max_size {
@@ -350,11 +355,6 @@ impl Baker {
                 "cubemap face size must be nonzero",
             ));
         }
-        tracing::info!(
-            face_size = size,
-            generate_mipmaps = gen_mipmaps,
-            "Converting equirectangular texture to cubemap"
-        );
         let params = ImageParams {
             width: size,
             height: size,
@@ -410,6 +410,12 @@ impl Baker {
         }
         drop(label);
         commands.submit_and_wait()?;
+        tracing::info!(
+            face_size = size,
+            generate_mipmaps = gen_mipmaps,
+            elapsed = ?started.elapsed(),
+            "Converted equirectangular texture to cubemap"
+        );
         Ok(cubemap)
     }
 }

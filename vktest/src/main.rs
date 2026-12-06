@@ -8,7 +8,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
 use vkengine::model::ModelData;
@@ -428,6 +428,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
+    let started = Instant::now();
     let gltf = GltfData::from_file(path)?;
     if gltf.scenes.is_empty() {
         return Err(VkError::GltfNoScenes);
@@ -440,6 +441,7 @@ fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> V
         materials = gltf.materials.len(),
         cameras = gltf.cameras.len(),
         lights = gltf.lights.len(),
+        elapsed = ?started.elapsed(),
         "Imported glTF model"
     );
     ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)
