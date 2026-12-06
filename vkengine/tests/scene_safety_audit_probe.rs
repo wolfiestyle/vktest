@@ -32,11 +32,9 @@ fn caller_can_mutate_a_parsed_scene_to_have_an_invalid_root() {
 }
 
 #[test]
-fn file_supplied_cycle_repeats_without_termination() {
+fn import_rejects_cyclic_scene_nodes() {
     let document = br#"{"asset":{"version":"2.0"},"nodes":[{"children":[0]}],"scenes":[{"nodes":[0]}],"scene":0}"#;
-    let data = GltfData::from_memory(document).unwrap();
-    let repeated: Vec<_> = data.scenes[0].nodes(&data).take(10).map(|node| node.id).collect();
-    assert_eq!(repeated, vec![NodeId(0); 10]);
+    assert!(matches!(GltfData::from_memory(document), Err(ImportError::NodeCycle)));
 }
 
 #[test]

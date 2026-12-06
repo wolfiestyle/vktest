@@ -44,6 +44,12 @@ pub enum ImportError {
     #[error("Buffer view {id} is outside its buffer")]
     BufferViewRange { id: usize },
 
+    #[error("glTF node hierarchy contains a cycle")]
+    NodeCycle,
+
+    #[error("glTF node {node} references missing child node {child}")]
+    InvalidChildNode { node: usize, child: usize },
+
     #[error("Invalid mesh {mesh} primitive {primitive}: {reason}")]
     InvalidPrimitive { mesh: usize, primitive: usize, reason: String },
 

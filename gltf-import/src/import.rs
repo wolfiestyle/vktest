@@ -87,6 +87,7 @@ impl GltfData {
             lights,
         };
 
+        this.validate_node_hierarchy()?;
         this.set_node_parents();
         this.update_transforms();
         this.set_srgb_images();
@@ -94,15 +95,38 @@ impl GltfData {
         Ok(this)
     }
 
+    fn validate_node_hierarchy(&self) -> ImportResult<()> {
+        // Count every child edge before assigning parents. A single parent per node
+        // would hide cycles in malformed graphs that give a node multiple parents.
+        let mut incoming = vec![0usize; self.nodes.len()];
+        for (node, data) in self.nodes.iter().enumerate() {
+            for &NodeId(child) in &data.children {
+                let count = incoming.get_mut(child).ok_or(ImportError::InvalidChildNode { node, child })?;
+                *count += 1;
+            }
+        }
+        let mut ready: VecDeque<_> = incoming.iter().enumerate().filter_map(|(node, &count)| (count == 0).then_some(node)).collect();
+        let mut resolved = 0;
+        while let Some(node) = ready.pop_front() {
+            resolved += 1;
+            for &NodeId(child) in &self.nodes[node].children {
+                incoming[child] -= 1;
+                if incoming[child] == 0 {
+                    ready.push_back(child);
+                }
+            }
+        }
+        if resolved != self.nodes.len() {
+            return Err(ImportError::NodeCycle);
+        }
+        Ok(())
+    }
+
     fn set_node_parents(&mut self) {
         let mut parents = vec![None; self.nodes.len()];
         for node in &self.nodes {
             for child_id in &node.children {
-                // a malformed file may name a child node that isn't in the node array
-                match parents.get_mut(child_id.0) {
-                    Some(parent) => *parent = Some(node.id),
-                    None => eprintln!("Node {} references unknown child node {}", node.id.0, child_id.0),
-                }
+                parents[child_id.0] = Some(node.id);
             }
         }
         for (node, parent) in self.nodes.iter_mut().zip(parents) {
@@ -123,9 +147,7 @@ impl GltfData {
             }
         }
 
-        let mut resolved = 0;
         while let Some(i) = ready.pop_front() {
-            resolved += 1;
             let local_transform = self.nodes[i].local_transform;
             let parent_transform = match self.nodes[i].parent {
                 Some(NodeId(parent_id)) => Some(self.nodes[parent_id].transform),
@@ -133,13 +155,6 @@ impl GltfData {
             };
             self.nodes[i].transform = parent_transform.map_or(local_transform, |parent| parent * local_transform);
             ready.extend(children[i].iter().copied());
-        }
-        if resolved < node_count {
-            // nodes in a parenting cycle can't have a world transform, they keep their own
-            eprintln!(
-                "Couldn't compute transforms for {} circularly parented node(s)",
-                node_count - resolved
-            );
         }
     }
 
