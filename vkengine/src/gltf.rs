@@ -375,36 +375,32 @@ fn convert_texture(
     let mut warnings = Vec::new();
     let mut pixel_image = None;
     let source = convert_texture_source(gltf, texture, expected_srgb, &mut warnings, &mut pixel_image);
-    let source = match policy {
-        GltfImagePolicy::Strict => {
-            for warning in warnings {
-                warning.report_once(reported);
-            }
-            source?
+    let allow_missing = matches!(policy, GltfImagePolicy::Fallback);
+    if !allow_missing {
+        for warning in warnings.drain(..) {
+            warning.report_once(reported);
         }
-        // Keep the glTF wrapper so that upload can treat an image the device cannot use as missing.
-        GltfImagePolicy::Fallback => match source {
-            Ok(source) => TextureSource::Gltf(GltfTextureSource {
-                basis_image: matches!(source, TextureSource::BasisKtx2 { .. })
-                    .then(|| texture.basis_image.map(|id| id.0))
-                    .flatten(),
-                source: Ok(Box::new(source)),
-                pixel_image,
-                warnings,
-            }),
-            Err(VkError::GltfImage { image, reason }) => TextureSource::Gltf(GltfTextureSource {
-                source: Err(GltfImageFailure { image, reason }),
-                basis_image: None,
-                pixel_image: None,
-                warnings,
-            }),
-            Err(error) => return Err(error),
-        },
+    }
+    let basis_image = if matches!(source, Ok(TextureSource::BasisKtx2 { .. })) {
+        texture.basis_image.map(|id| id.0)
+    } else {
+        None
+    };
+    let source = match source {
+        Ok(source) => Ok(Box::new(source)),
+        Err(VkError::GltfImage { image, reason }) if allow_missing => Err(GltfImageFailure { image, reason }),
+        Err(error) => return Err(error),
     };
     Ok(TextureData {
         name: texture.name.clone(),
         sampler: SamplerOptions::from_gltf(texture),
-        source,
+        source: TextureSource::Gltf(GltfTextureSource {
+            source,
+            allow_missing,
+            basis_image,
+            pixel_image,
+            warnings,
+        }),
     })
 }
 
@@ -907,7 +903,15 @@ mod tests {
             match expected_width {
                 Some(width) => {
                     let model = resolved.unwrap();
-                    let TextureSource::Pixels(pixels) = &model.textures[0].source else {
+                    let TextureSource::Gltf(GltfTextureSource {
+                        source: Ok(source),
+                        allow_missing: false,
+                        ..
+                    }) = &model.textures[0].source
+                    else {
+                        panic!("expected a strict glTF source");
+                    };
+                    let TextureSource::Pixels(pixels) = &**source else {
                         panic!("expected decoded pixels");
                     };
                     assert_eq!(pixels.size[0], width);
@@ -977,7 +981,12 @@ mod tests {
             (&model.textures[0], vk::Format::R8G8B8A8_SRGB, &[64, 64, 64, 128][..]),
             (&model.textures[1], vk::Format::R8G8_UNORM, &[64, 128][..]),
         ] {
-            let TextureSource::Gltf(GltfTextureSource { source: Ok(source), pixel_image: Some(0), .. }) = &texture.source else {
+            let TextureSource::Gltf(GltfTextureSource {
+                source: Ok(source),
+                pixel_image: Some(0),
+                ..
+            }) = &texture.source
+            else {
                 panic!("expected a glTF source decoded from image 0");
             };
             let TextureSource::Pixels(pixels) = &**source else {
@@ -1009,11 +1018,19 @@ mod tests {
             gltf.images[0].data = gltf_import::ImageData::Ktx2(vec![1, 2, 3]);
             gltf.images[1].data = gltf_import::ImageData::Decoded(image::DynamicImage::new_rgba8(1, 1));
             let model = ModelData::from_owned_gltf_with_image_policy(gltf, GltfImagePolicy::Strict).unwrap();
+            let TextureSource::Gltf(GltfTextureSource {
+                source: Ok(source),
+                allow_missing: false,
+                ..
+            }) = &model.textures[0].source
+            else {
+                panic!("expected a strict glTF source");
+            };
             let TextureSource::BasisKtx2 {
                 bytes,
                 fallback,
                 expected_srgb,
-            } = &model.textures[0].source
+            } = &**source
             else {
                 panic!("expected a Basis source");
             };

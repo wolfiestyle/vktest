@@ -7,7 +7,7 @@ rust-version = "1.95"
 
 [features]
 default = ["scene"]
-gltf = ["dep:gltf-import", "scene"]
+gltf = ["dep:gltf-import", "dep:half", "scene"]
 gpu-markers = []
 image = ["dep:image"]
 scene = ["dep:basisu", "dep:ktx2", "dep:yastl", "image"]
@@ -17,6 +17,7 @@ ash = { workspace = true }
 bitfield-struct = "0.13.0"
 basisu = { version = "0.1.0", optional = true }
 ktx2 = { version = "0.5", optional = true }
+half = { version = "2.7", optional = true }
 image = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, features = ["std"] }
 inline-spirv = { workspace = true }

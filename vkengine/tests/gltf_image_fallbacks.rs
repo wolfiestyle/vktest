@@ -13,12 +13,30 @@ use winit::{event_loop::EventLoop, window::Window};
 
 const SCENE: &[u8] = include_bytes!("fixtures/missing-images.gltf");
 
+fn check_decoded_texture_mip_levels(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
+    use vkengine::VulkanEngine;
+    use vkengine::gltf::import::{ImageData, MinFilter};
+
+    let engine = VulkanEngine::new(window, "glTF mip levels", Default::default())?;
+    let mut gltf = GltfData::from_memory(
+        br#"{"asset":{"version":"2.0"},"images":[{"uri":"data:application/octet-stream;base64,AA=="}],"textures":[{"source":0}]}"#,
+    )?;
+    gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+    for (filter, expected_levels) in [(MinFilter::Linear, 1), (MinFilter::LinearMipmapLinear, 3)] {
+        gltf.textures[0].min_filter = filter;
+        let texture = engine.create_gltf_texture(&gltf.textures[0], &gltf)?;
+        assert_eq!(texture.image().props().mip_levels, expected_levels);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a Vulkan device, validation layers and a window system"]
 #[allow(deprecated)]
 fn scene_renders_with_missing_images_but_strict_loading_rejects_them() -> Result<(), Box<dyn std::error::Error>> {
     let events = EventLoop::builder().with_any_thread(true).build()?;
     let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    check_decoded_texture_mip_levels(window.clone())?;
     let mut renderer = SceneRenderer::new(window, "glTF image fallback", Default::default())?;
     let mut gltf = GltfData::from_memory(SCENE)?;
     assert!(matches!(

@@ -523,6 +523,30 @@ impl VulkanDevice {
     const MIP_UPLOAD_USAGE: vk::ImageUsageFlags =
         vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw());
 
+    const BASE_UPLOAD_USAGE: vk::ImageUsageFlags =
+        vk::ImageUsageFlags::from_raw(Self::MIP_UPLOAD_USAGE.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
+
+    #[cfg(feature = "gltf")]
+    pub(crate) fn supports_texture_upload(
+        &self, size: UVec2, format: vk::Format, mip_levels: u32, linear_filtering: bool,
+    ) -> VulkanResult<bool> {
+        if (linear_filtering && !self.supports_linear_sampling(format)) || (mip_levels > 1 && !self.supports_mipmap_blits(format)) {
+            return Ok(false);
+        }
+        let params = ImageParams {
+            width: size.x,
+            height: size.y,
+            format,
+            mip_levels,
+            ..Default::default()
+        };
+        match self.validate_image_creation(params, vk::ImageCreateFlags::empty(), Self::BASE_UPLOAD_USAGE) {
+            Ok(()) => Ok(true),
+            Err(VkError::InvalidArgument(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     #[cfg(feature = "scene")]
     pub(crate) fn supports_sampled_mips(&self, size: UVec2, format: vk::Format, levels: u32) -> bool {
         let params = ImageParams {
@@ -544,12 +568,7 @@ impl VulkanDevice {
             return VkError::InvalidArgument("Image and data layer count doesn't match").into();
         }
         // create destination image that will be usable from shaders
-        let mut tex_image = self.allocate_image(
-            params,
-            flags,
-            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            MemoryLocation::GpuOnly,
-        )?;
+        let mut tex_image = self.allocate_image(params, flags, Self::BASE_UPLOAD_USAGE, MemoryLocation::GpuOnly)?;
         if params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
             return VkError::EngineError("Image format does not support linear mipmap blits").into();
         }
