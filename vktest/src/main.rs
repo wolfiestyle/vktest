@@ -132,11 +132,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut gui = (!args.no_gui).then(|| EguiOverlay::new(&window, renderer.device())).transpose()?;
     let mut show_gui = true;
 
-    let mut prev_time = renderer.stats().timestamp;
-    let mut prev_frame_count = 0;
-    let mut fps = 0;
-    let mut cpu_time = Default::default();
-    let mut gpu_time = Default::default();
+    let mut sample_start = None;
+    let mut timings = None;
 
     let mut fullscreen = false;
     let mut remaining_frames = args.frame_limit;
@@ -222,7 +219,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 }
                             }
                         }
-                        Ok(FrameOutcome::Skipped) => (),
+                        Ok(FrameOutcome::Skipped) => return,
                         Err(err) => {
                             render_error = Some(err);
                             elwt.exit();
@@ -231,13 +228,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
 
                     let stats = renderer.stats();
-                    let dt = stats.timestamp - prev_time;
-                    if dt >= Duration::from_millis(500) {
-                        fps = (stats.frame_count - prev_frame_count) * 1000 / dt.as_millis() as u64;
-                        gpu_time = stats.gpu_time;
-                        cpu_time = stats.cpu_time;
-                        prev_time = stats.timestamp;
-                        prev_frame_count = stats.frame_count;
+                    let start = sample_start.get_or_insert(stats);
+                    let elapsed = stats.timestamp - start.timestamp;
+                    let frames = stats.frame_count - start.frame_count;
+                    if elapsed >= Duration::from_millis(500) && frames > 0 {
+                        let elapsed_secs = elapsed.as_secs_f64();
+                        let fps = frames as f64 / elapsed_secs;
+                        let frame_ms = elapsed_secs * 1000.0 / frames as f64;
+                        timings = Some((fps, frame_ms, stats.cpu_time.as_secs_f64() * 1000.0, stats.gpu_time));
+                        *start = stats;
                     }
                 }
                 _ => (),
@@ -271,9 +270,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .auto_sized()
                     .vscroll(true)
                     .show(ui.ctx(), |ui| {
-                        ui.label(format!("{fps} fps"));
-                        ui.label(format!("cpu time: {:?}", cpu_time));
-                        ui.label(format!("gpu time: {:?}", gpu_time));
+                        if let Some((fps, frame_ms, cpu_ms, gpu_time)) = timings {
+                            ui.label(format!("{fps:.1} FPS · {frame_ms:.3} ms/frame"));
+                            let gpu = if gpu_time.is_zero() {
+                                "—".to_owned()
+                            } else {
+                                format!("{:.3} ms", gpu_time.as_secs_f64() * 1000.0)
+                            };
+                            ui.label(format!("CPU {cpu_ms:.3} ms · GPU {gpu}"));
+                        } else {
+                            ui.label("Collecting timing…");
+                        }
                         if let Some(visibility) = renderer.primitive_visibility(cur_scene) {
                             ui.label(format!("Visible primitives {} / {}", visibility.visible, visibility.total));
                         }
@@ -545,8 +552,9 @@ fn camera_controls(ui: &mut egui::Ui, camera: &mut Camera, controller: &mut Came
 }
 
 struct ClipPlaneInputs {
-    near: String,
-    far: String,
+    near: f32,
+    far: f32,
+    infinite_far: bool,
 }
 
 impl ClipPlaneInputs {
@@ -556,8 +564,9 @@ impl ClipPlaneInputs {
             CameraProjection::Orthographic { near, far, .. } => (near, Some(far)),
         };
         Self {
-            near: near.to_string(),
-            far: far.map_or_else(String::new, |far| far.to_string()),
+            near,
+            far: far.unwrap_or(1000.0),
+            infinite_far: far.is_none(),
         }
     }
 
@@ -565,13 +574,19 @@ impl ClipPlaneInputs {
         let perspective = matches!(projection, CameraProjection::Perspective { .. });
         ui.horizontal(|ui| {
             ui.label("Near");
-            ui.add(egui::TextEdit::singleline(&mut self.near).desired_width(55.0));
+            ui.add(egui::DragValue::new(&mut self.near).speed(0.01));
             ui.label("Far");
-            let mut far = egui::TextEdit::singleline(&mut self.far).desired_width(55.0);
-            if perspective {
-                far = far.hint_text("∞");
+            ui.add_enabled(!self.infinite_far, egui::DragValue::new(&mut self.far).speed(0.1));
+            if perspective
+                && ui
+                    .checkbox(&mut self.infinite_far, "∞")
+                    .on_hover_text("Infinite far plane")
+                    .changed()
+                && !self.infinite_far
+                && (!self.far.is_finite() || self.far <= self.near)
+            {
+                self.far = (self.near * 2.0).clamp(1000.0, f32::MAX);
             }
-            ui.add(far);
         });
         if let Err(message) = self.apply(projection) {
             ui.colored_label(ui.visuals().error_fg_color, message);
@@ -580,7 +595,7 @@ impl ClipPlaneInputs {
 
     fn apply(&self, projection: &mut CameraProjection) -> Result<(), &'static str> {
         let perspective = matches!(projection, CameraProjection::Perspective { .. });
-        let near = self.near.trim().parse::<f32>().map_err(|_| "Enter a number for the near plane.")?;
+        let near = self.near;
         if !near.is_finite() || near < 0.0 || (perspective && near == 0.0) {
             return Err(if perspective {
                 "Near must be positive and finite."
@@ -589,16 +604,10 @@ impl ClipPlaneInputs {
             });
         }
 
-        let far_text = self.far.trim();
-        let far = if perspective && far_text.is_empty() {
-            None
-        } else {
-            let far = far_text.parse::<f32>().map_err(|_| "Enter a number for the far plane.")?;
-            if !far.is_finite() || far <= near {
-                return Err("Far must be finite and greater than near.");
-            }
-            Some(far)
-        };
+        let infinite_far = perspective && self.infinite_far;
+        if !infinite_far && (!self.far.is_finite() || self.far <= near) {
+            return Err("Far must be finite and greater than near.");
+        }
 
         match projection {
             CameraProjection::Perspective {
@@ -607,7 +616,7 @@ impl ClipPlaneInputs {
                 ..
             } => {
                 *camera_near = near;
-                *camera_far = far;
+                *camera_far = (!infinite_far).then_some(self.far);
             }
             CameraProjection::Orthographic {
                 near: camera_near,
@@ -615,7 +624,7 @@ impl ClipPlaneInputs {
                 ..
             } => {
                 *camera_near = near;
-                *camera_far = far.unwrap();
+                *camera_far = self.far;
             }
         }
         Ok(())
@@ -639,8 +648,10 @@ mod tests {
     fn clip_plane_inputs_update_only_valid_projections() {
         let mut projection = Camera::default().projection;
         let mut inputs = ClipPlaneInputs::new(projection);
-        inputs.near = "0.5".to_owned();
-        inputs.far = "25".to_owned();
+        assert!(inputs.infinite_far);
+        inputs.near = 0.5;
+        inputs.far = 25.0;
+        inputs.infinite_far = false;
         inputs.apply(&mut projection).unwrap();
         assert!(matches!(
             projection,
@@ -652,15 +663,19 @@ mod tests {
         ));
 
         let valid = projection;
-        for invalid_far in ["1e", "0.25", "inf"] {
-            inputs.far = invalid_far.to_owned();
+        for invalid_far in [f32::NAN, 0.25, f32::INFINITY] {
+            inputs.far = invalid_far;
             assert!(inputs.apply(&mut projection).is_err());
             assert_eq!(projection, valid);
         }
-        inputs.far.clear();
+        inputs.far = 25.0;
+        inputs.infinite_far = true;
         inputs.apply(&mut projection).unwrap();
         assert!(matches!(projection, CameraProjection::Perspective { near: 0.5, far: None, .. }));
-        inputs.near = "0".to_owned();
+        inputs.infinite_far = false;
+        inputs.apply(&mut projection).unwrap();
+        assert_eq!(projection, valid);
+        inputs.near = 0.0;
         assert!(inputs.apply(&mut projection).is_err());
 
         let mut orthographic = CameraProjection::Orthographic {
@@ -669,8 +684,12 @@ mod tests {
             near: 0.5,
             far: 10.0,
         };
+        let mut inputs = ClipPlaneInputs::new(orthographic);
+        assert!(!inputs.infinite_far);
+        inputs.near = 0.0;
+        inputs.far = f32::INFINITY;
         assert!(inputs.apply(&mut orthographic).is_err());
-        inputs.far = "20".to_owned();
+        inputs.far = 20.0;
         inputs.apply(&mut orthographic).unwrap();
         assert!(matches!(orthographic, CameraProjection::Orthographic { near: 0.0, far: 20.0, .. }));
     }
