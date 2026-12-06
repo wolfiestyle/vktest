@@ -229,7 +229,7 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
         let error = VkError::ModelTexture { texture: id, reason };
         match failure {
             SourceFailure::Basis { has_fallback: true } => {
-                tracing::warn!(texture = ?id, error = %error, fallback = "decoded pixels", "Using texture fallback");
+                tracing::warn!(texture_id = id.0, error = %error, "Trying decoded pixels after Basis transcode failed");
                 Ok(())
             }
             SourceFailure::Basis { has_fallback: false } | SourceFailure::Pixels => Err(error),
@@ -288,9 +288,9 @@ fn upload_texture_source(
         source => (source, false),
     };
     #[cfg(not(feature = "gltf"))]
-    let source = &data.source;
-    let pixels = match source {
-        TextureSource::Pixels(pixels) => pixels,
+    let (source, imported) = (&data.source, false);
+    let (pixels, basis_fallback) = match source {
+        TextureSource::Pixels(pixels) => (pixels, false),
         #[cfg(feature = "gltf")]
         TextureSource::Gltf(_) => {
             return Err(VkError::internal(
@@ -310,7 +310,11 @@ fn upload_texture_source(
                 });
             }
             match BasisUpload::prepare(device, bytes, (linear || srgb).then_some(srgb).or(*expected_srgb)) {
-                Ok(upload) => return upload.upload(device, data.sampler).map(Some),
+                Ok(upload) => {
+                    let texture = upload.upload(device, data.sampler)?;
+                    trace_texture_selection(id, upload.source_format, "basis_transcode", false, &texture);
+                    return Ok(Some(texture));
+                }
                 Err(reason) => {
                     on_failure(
                         SourceFailure::Basis {
@@ -319,7 +323,7 @@ fn upload_texture_source(
                         reason,
                     )?;
                     let Some(pixels) = fallback else { return Ok(None) };
-                    pixels
+                    (pixels, true)
                 }
             }
         }
@@ -330,6 +334,7 @@ fn upload_texture_source(
         texture: id,
         reason: reason.into(),
     })?;
+    let source_format = pixels.format;
     #[cfg(feature = "gltf")]
     let converted;
     #[cfg(feature = "gltf")]
@@ -370,25 +375,54 @@ fn upload_texture_source(
         return Ok(None);
     }
     let block = FormatInfo::try_from(*format)?.block_extent;
-    if block.width != 1 || block.height != 1 {
+    let compressed = block.width != 1 || block.height != 1;
+    let texture = if compressed {
         if options.gen_mipmaps && *size != [1, 1] {
             return Err(VkError::ModelTexture {
                 texture: id,
                 reason: "cannot generate mipmaps from compressed pixels".into(),
             });
         }
-        return Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], Some(data.sampler), options.swizzle)
-            .map(Some);
-    }
-    Texture::new(
-        device,
-        (*size).into(),
-        *format,
-        ImageData::Single(bytes),
-        Some(data.sampler),
-        options,
-    )
-    .map(Some)
+        Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], Some(data.sampler), options.swizzle)?
+    } else {
+        Texture::new(
+            device,
+            (*size).into(),
+            *format,
+            ImageData::Single(bytes),
+            Some(data.sampler),
+            options,
+        )?
+    };
+    let upload_path = if *format != source_format {
+        "pixel_conversion"
+    } else if compressed {
+        "compressed_pixels"
+    } else if imported || basis_fallback {
+        "decoded_pixels"
+    } else {
+        "native_pixels"
+    };
+    trace_texture_selection(id, source_format, upload_path, basis_fallback, &texture);
+    Ok(Some(texture))
+}
+
+fn trace_texture_selection(
+    id: TextureId, source_format: impl std::fmt::Debug, upload_path: &'static str, basis_fallback: bool, texture: &Texture,
+) {
+    let image = texture.image().props();
+    tracing::trace!(
+        target: "vkengine::texture::selection",
+        texture_id = id.0,
+        ?source_format,
+        selected_format = ?image.format,
+        width = image.width,
+        height = image.height,
+        mip_levels = image.mip_levels,
+        upload_path,
+        basis_fallback,
+        "Selected texture format"
+    );
 }
 
 #[cfg(feature = "gltf")]

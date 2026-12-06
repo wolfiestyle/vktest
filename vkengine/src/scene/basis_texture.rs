@@ -13,6 +13,7 @@ struct BasisTexture<'a> {
 }
 
 pub(crate) struct BasisUpload {
+    pub(super) source_format: SourceFormat,
     size: UVec2,
     format: vk::Format,
     levels: Vec<Vec<u8>>,
@@ -24,6 +25,7 @@ impl BasisUpload {
         let texture = BasisTexture::read(bytes, expected_srgb)?;
         let (target, format) = texture.target(device)?;
         Ok(Self {
+            source_format: texture.transcoder.source_format(),
             size: texture.size,
             format,
             levels: texture.transcode(target)?,
