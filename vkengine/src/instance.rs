@@ -18,7 +18,7 @@ const DEVICE_EXTENSIONS: [(&CStr, bool); 3] = [
     (khr::portability_subset::NAME, false),
     (khr::push_descriptor::NAME, true),
 ];
-const VULKAN_VERSION: u32 = vk::API_VERSION_1_3;
+pub(crate) const VULKAN_VERSION: u32 = vk::API_VERSION_1_3;
 
 pub(crate) struct VulkanInstance {
     entry: ash::Entry,
@@ -575,7 +575,7 @@ impl From<DeviceType> for DeviceSelection<'_> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct VkVersion(u32);
+pub(crate) struct VkVersion(pub(crate) u32);
 
 impl std::fmt::Display for VkVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

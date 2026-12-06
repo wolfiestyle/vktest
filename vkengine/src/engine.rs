@@ -1,7 +1,7 @@
 use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, TimelineSemaphore, VkBuffer, VulkanDevice};
-use crate::instance::DeviceSelection;
+use crate::instance::{DeviceSelection, VULKAN_VERSION, VkVersion};
 use crate::pipeline::{GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline};
 use crate::renderer::{LightData, MeshPipelineCache};
 use crate::swapchain::Swapchain;
@@ -79,8 +79,24 @@ impl VulkanEngine {
         let window_size = window.window_size().into();
         let surface = Surface::new(window, app_name)?;
         let device = Arc::new(VulkanDevice::new(&surface, device_selection)?);
+        let dev_info = device.dev_info();
         let depth_format = device.find_depth_format(false)?;
-        let msaa_samples = Self::checked_msaa_samples(msaa_samples, device.dev_info().msaa_support)?;
+        let msaa_samples = Self::checked_msaa_samples(msaa_samples, dev_info.msaa_support)?;
+        let gpu_timing = dev_info.timestamp_valid_bits != 0;
+        tracing::debug!(
+            device = %dev_info.name,
+            instance_api_version = %VkVersion(VULKAN_VERSION),
+            device_api_version = %VkVersion({
+                // SAFETY: The selected physical device belongs to this instance.
+                unsafe { device.instance.get_physical_device_properties(dev_info.phys_dev) }.api_version
+            }),
+            graphics_queue_family = dev_info.graphics_idx,
+            present_queue_family = dev_info.present_idx,
+            supported_msaa_samples = ?dev_info.msaa_support,
+            msaa_samples = msaa_samples.as_raw(),
+            gpu_timing,
+            "Configured Vulkan device"
+        );
         let swapchain = Swapchain::new(
             &device,
             surface,
@@ -94,7 +110,6 @@ impl VulkanEngine {
         tracing::debug!(color_format = ?swapchain.format, ?depth_format, reverse_depth, "Configured render target formats");
 
         let main_cmd_buffers = CmdBufferRing::new_with_level(&device, vk::CommandBufferLevel::PRIMARY)?;
-        let gpu_timing = device.dev_info().timestamp_valid_bits != 0;
         let frame_state = (0..QUEUE_DEPTH)
             .map(|_| FrameState::new(&device, gpu_timing))
             .collect::<Result<Vec<_>, _>>()?;
