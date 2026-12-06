@@ -252,11 +252,18 @@ impl BufferData {
             .collect::<Result<_, _>>()
     }
 
-    pub fn view_slice<'a>(buffers: &'a [Self], view: &gltf::buffer::View) -> &'a [u8] {
-        let buffer = &buffers[view.buffer().index()];
-        let offset = view.offset();
-        let size = view.length();
-        &buffer.data[offset..offset + size]
+    /// The bytes of a buffer view. glTF parsing does not check view ranges, so a
+    /// malformed file can describe a view outside its buffer.
+    pub fn view_slice<'a>(buffers: &'a [Self], view: &gltf::buffer::View) -> ImportResult<&'a [u8]> {
+        let range_error = || ImportError::BufferViewRange { id: view.index() };
+        let buffer = buffers.get(view.buffer().index()).ok_or_else(range_error)?;
+        let start = view.offset();
+        let end = start.checked_add(view.length()).ok_or_else(range_error)?;
+        // Data can be longer than the declared length; views must stay within the declaration.
+        if end > view.buffer().length() {
+            return Err(range_error());
+        }
+        buffer.data.get(start..end).ok_or_else(range_error)
     }
 }
 
@@ -316,10 +323,10 @@ impl ImageData {
                     Err(err) => (Self::Missing(err.into()), mtype.map(str::to_string)),
                 }
             }
-            Source::View { view, mime_type } => {
-                let data = BufferData::view_slice(buffers, &view);
-                Self::decode(Some(mime_type), data.into())
-            }
+            Source::View { view, mime_type } => match BufferData::view_slice(buffers, &view) {
+                Ok(data) => Self::decode(Some(mime_type), data.into()),
+                Err(err) => (Self::Missing(err.into()), Some(mime_type.to_string())),
+            },
         }
     }
 
@@ -345,5 +352,42 @@ impl ImageData {
             Self::Raw(data.into_owned())
         };
         (image, actual_mime)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_image_view(byte_offset: u64, byte_length: u64) -> GltfData {
+        // A 12-byte buffer of zeros.
+        let document = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"byteLength":12,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAA"}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":{byte_offset},"byteLength":{byte_length}}}],
+            "images":[{{"bufferView":0,"mimeType":"image/png"}}]}}"#
+        );
+        GltfData::from_memory(document.as_bytes()).expect("malformed image views must not fail the import")
+    }
+
+    #[test]
+    fn out_of_range_image_views_become_missing_images() {
+        for (offset, length) in [(8, 8), (13, 0), (u64::MAX - 3, 8)] {
+            let gltf = with_image_view(offset, length);
+            let ImageData::Missing(err) = &gltf.images[0].data else {
+                panic!("view {offset}+{length} should be missing, got {:?}", gltf.images[0].data);
+            };
+            assert!(matches!(**err, ImportError::BufferViewRange { id: 0 }), "{err}");
+        }
+    }
+
+    #[test]
+    fn in_range_image_views_are_decoded() {
+        // The bytes are not a PNG, so decoding fails, but the view itself is read.
+        let gltf = with_image_view(4, 8);
+        let ImageData::Missing(err) = &gltf.images[0].data else {
+            panic!("expected a decode failure, got {:?}", gltf.images[0].data);
+        };
+        assert!(matches!(**err, ImportError::Image(_)), "{err}");
     }
 }
