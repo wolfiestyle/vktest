@@ -105,6 +105,8 @@ impl ModelData {
     }
 
     fn from_gltf_document(gltf: &GltfData, policy: GltfImagePolicy) -> VulkanResult<Self> {
+        // The caller can edit node references after import.
+        gltf.validate_scene_graph()?;
         let (materials, textures) = convert_materials_and_textures(gltf, policy)?;
         let scenes = gltf
             .scenes

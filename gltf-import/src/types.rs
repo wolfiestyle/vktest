@@ -50,6 +50,9 @@ pub enum ImportError {
     #[error("glTF node {node} references missing child node {child}")]
     InvalidChildNode { node: usize, child: usize },
 
+    #[error("glTF scene {scene} references missing root node {node}")]
+    InvalidSceneRoot { scene: usize, node: usize },
+
     #[error("Invalid mesh {mesh} primitive {primitive}: {reason}")]
     InvalidPrimitive { mesh: usize, primitive: usize, reason: String },
 

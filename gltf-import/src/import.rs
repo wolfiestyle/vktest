@@ -87,7 +87,7 @@ impl GltfData {
             lights,
         };
 
-        this.validate_node_hierarchy()?;
+        this.validate_scene_graph()?;
         this.set_node_parents();
         this.update_transforms();
         this.set_srgb_images();
@@ -95,7 +95,16 @@ impl GltfData {
         Ok(this)
     }
 
-    fn validate_node_hierarchy(&self) -> ImportResult<()> {
+    /// Check root and child references and reject cycles in the node graph.
+    pub fn validate_scene_graph(&self) -> ImportResult<()> {
+        for (scene, data) in self.scenes.iter().enumerate() {
+            for &NodeId(node) in &data.root_nodes {
+                if node >= self.nodes.len() {
+                    return Err(ImportError::InvalidSceneRoot { scene, node });
+                }
+            }
+        }
+
         // Count every child edge before assigning parents. A single parent per node
         // would hide cycles in malformed graphs that give a node multiple parents.
         let mut incoming = vec![0usize; self.nodes.len()];
@@ -105,7 +114,11 @@ impl GltfData {
                 *count += 1;
             }
         }
-        let mut ready: VecDeque<_> = incoming.iter().enumerate().filter_map(|(node, &count)| (count == 0).then_some(node)).collect();
+        let mut ready: VecDeque<_> = incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(node, &count)| (count == 0).then_some(node))
+            .collect();
         let mut resolved = 0;
         while let Some(node) = ready.pop_front() {
             resolved += 1;

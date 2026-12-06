@@ -1,6 +1,7 @@
 #![cfg(feature = "gltf")]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use vkengine::VkError;
 use vkengine::gltf::import::{GltfData, ImageData, ImportError, NodeId};
 use vkengine::model::{ModelData, ModelError, TextureId};
 
@@ -24,11 +25,18 @@ fn malformed_image_view_is_recorded_as_missing_during_import() {
 }
 
 #[test]
-fn caller_can_mutate_a_parsed_scene_to_have_an_invalid_root() {
+fn model_conversion_rejects_a_mutated_scene_root() {
     let document = br#"{"asset":{"version":"2.0"},"nodes":[{}],"scenes":[{"nodes":[0]}],"scene":0}"#;
     let mut data = GltfData::from_memory(document).unwrap();
     data.scenes[0].root_nodes[0] = NodeId(1);
-    assert!(catch_unwind(AssertUnwindSafe(|| ModelData::from_gltf(&data))).is_err());
+    assert!(matches!(
+        ModelData::from_gltf(&data),
+        Err(VkError::GltfImport(ImportError::InvalidSceneRoot { scene: 0, node: 1 }))
+    ));
+    assert!(matches!(
+        ModelData::try_from(data),
+        Err(VkError::GltfImport(ImportError::InvalidSceneRoot { scene: 0, node: 1 }))
+    ));
 }
 
 #[test]
