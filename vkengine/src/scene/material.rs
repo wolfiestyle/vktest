@@ -26,10 +26,13 @@ impl ModelResources {
         engine: &VulkanEngine, textures: Vec<Texture>, bindings: &[MaterialBindings<'_>], missing_textures: HashSet<TextureId>,
     ) -> VulkanResult<Self> {
         let device = engine.device();
-        let count = u32::try_from(bindings.len()).map_err(|_| VkError::InvalidArgument("too many model materials"))?;
-        let image_count = count
-            .checked_mul(5)
-            .ok_or(VkError::InvalidArgument("too many model material texture bindings"))?;
+        let count = u32::try_from(bindings.len())
+            .map_err(|_| VkError::invalid_argument("model material upload", "bindings", "too many model materials"))?;
+        let image_count = count.checked_mul(5).ok_or(VkError::invalid_argument(
+            "model material upload",
+            "bindings",
+            "too many model material texture bindings",
+        ))?;
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -50,12 +53,19 @@ impl ModelResources {
 
         let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
         let stride = transform_size.next_multiple_of(device.dev_info().min_uniform_buffer_offset_alignment);
-        let buffer_size = stride
-            .checked_mul(u64::from(count))
-            .ok_or(VkError::InvalidArgument("model material UV buffer is too large"))?;
-        let stride_bytes = usize::try_from(stride).map_err(|_| VkError::InvalidArgument("model material UV buffer is too large"))?;
+        let buffer_size = stride.checked_mul(u64::from(count)).ok_or(VkError::invalid_argument(
+            "model material upload",
+            "bindings",
+            "model material UV buffer is too large",
+        ))?;
+        let stride_bytes = usize::try_from(stride)
+            .map_err(|_| VkError::invalid_argument("model material upload", "bindings", "model material UV buffer is too large"))?;
         if usize::try_from(buffer_size).is_err() {
-            return Err(VkError::InvalidArgument("model material UV buffer is too large"));
+            return Err(VkError::invalid_argument(
+                "model material upload",
+                "bindings",
+                "model material UV buffer is too large",
+            ));
         }
         let mut uv_transforms = device.allocate_cpu_buffer(buffer_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         {

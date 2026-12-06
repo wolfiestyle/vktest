@@ -235,7 +235,7 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
             SourceFailure::Basis { has_fallback: false } | SourceFailure::Pixels => Err(error),
         }
     })?
-    .ok_or(VkError::EngineError("strict texture upload returned no texture"))
+    .ok_or(VkError::internal("upload_texture", "strict texture upload returned no texture"))
 }
 
 fn upload_material_texture(
@@ -257,8 +257,12 @@ fn upload_material_texture(
         // Report the failed image once and continue with its fallback, or without the texture.
         return upload_texture_source(engine, id, data, usage, |failure, reason| {
             let image = match failure {
-                SourceFailure::Basis { .. } => imported.basis_image.ok_or(VkError::EngineError("missing Basis image index"))?,
-                SourceFailure::Pixels => imported.pixel_image.ok_or(VkError::EngineError("missing decoded image index"))?,
+                SourceFailure::Basis { .. } => imported
+                    .basis_image
+                    .ok_or(VkError::internal("upload_material_texture", "missing Basis image index"))?,
+                SourceFailure::Pixels => imported
+                    .pixel_image
+                    .ok_or(VkError::internal("upload_material_texture", "missing decoded image index"))?,
             };
             GltfImageFailure { image, reason }.report_once(reported);
             Ok(())
@@ -288,7 +292,12 @@ fn upload_texture_source(
     let pixels = match source {
         TextureSource::Pixels(pixels) => pixels,
         #[cfg(feature = "gltf")]
-        TextureSource::Gltf(_) => return Err(VkError::EngineError("expected resolved glTF texture source")),
+        TextureSource::Gltf(_) => {
+            return Err(VkError::internal(
+                "upload_texture_source",
+                "expected a resolved glTF texture source",
+            ));
+        }
         TextureSource::BasisKtx2 {
             bytes,
             fallback,
@@ -416,11 +425,15 @@ fn convert_gltf_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResu
     let target_size = FormatInfo::try_from(format)?.size;
     let size = (pixels.bytes.len() / source_size)
         .checked_mul(target_size)
-        .ok_or(VkError::InvalidArgument("converted glTF texture byte count overflows"))?;
+        .ok_or(VkError::invalid_argument(
+            "glTF pixel conversion",
+            "pixels / format",
+            "converted texture byte count overflows",
+        ))?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(size)
-        .map_err(|_| VkError::EngineError("failed to allocate converted glTF texture"))?;
+        .map_err(|source| VkError::GltfTextureAllocation { bytes: size, source })?;
     for texel in pixels.bytes.chunks_exact(source_size) {
         // Keep the original component swizzle. In particular, a second luma/alpha
         // component stays in G so the view still selects it as alpha.
@@ -444,7 +457,7 @@ fn convert_gltf_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResu
                     _ => bytes.extend_from_slice(bytemuck::bytes_of(&rgba.map(|channel| to_half_float_bits(normalize(channel))))),
                 }
             }
-            _ => return Err(VkError::EngineError("invalid decoded glTF texture conversion")),
+            _ => return Err(VkError::internal("convert_gltf_pixels", "unsupported conversion target selected")),
         }
     }
     Ok(TexturePixels {

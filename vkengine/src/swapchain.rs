@@ -214,7 +214,7 @@ impl SwapchainState {
 
     fn create_depth_attachment(&mut self, depth_format: vk::Format) -> VulkanResult<()> {
         if depth_format == vk::Format::UNDEFINED {
-            return VkError::EngineError("depth format undefined").into();
+            return VkError::internal("SwapchainState::create_depth_attachment", "depth format is undefined").into();
         }
         let mut depth_image = self.device.allocate_image(
             ImageParams {

@@ -254,7 +254,11 @@ impl EguiOverlay {
 
     fn prepare_pipeline(&mut self, context: &OverlayContext<'_>) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, context.device()) {
-            return Err(VkError::InvalidArgument("UI renderer belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "EguiOverlay::prepare_pipeline",
+                "context",
+                "UI renderer belongs to another device",
+            ));
         }
         let target = context.target();
         if self.pipeline.as_ref().is_none_or(|(current, _)| *current != target) {
@@ -583,7 +587,7 @@ mod tests {
         }
         let first_attempt = apply_texture_updates(&mut delta, |_, image| {
             if image.pos == Some([1, 0]) {
-                return Err(VkError::InvalidArgument("test upload failure"));
+                return Err(VkError::invalid_argument("texture upload test", "patch", "test upload failure"));
             }
             Ok(())
         });

@@ -40,16 +40,22 @@ fn rejects_incompatible_baker_and_skybox_textures() -> Result<(), Box<dyn std::e
     assert_eq!(brdf_lut.info().image_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     skybox.render(&engine, &cube)?;
 
-    assert!(matches!(baker.generate_irradiance_map(&panorama), Err(VkError::InvalidArgument(_))));
-    assert!(matches!(baker.generate_prefilter_map(&panorama), Err(VkError::InvalidArgument(_))));
+    assert!(matches!(
+        baker.generate_irradiance_map(&panorama),
+        Err(VkError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        baker.generate_prefilter_map(&panorama),
+        Err(VkError::InvalidArgument { .. })
+    ));
     assert!(matches!(
         baker.equirect_to_cubemap(&cube, false, None),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
-    assert!(matches!(skybox.render(&engine, &panorama), Err(VkError::InvalidArgument(_))));
+    assert!(matches!(skybox.render(&engine, &panorama), Err(VkError::InvalidArgument { .. })));
 
     let empty = Texture::new_empty(engine.device(), *cube.image().props(), vk::ImageCreateFlags::CUBE_COMPATIBLE, None)?;
-    assert!(matches!(skybox.render(&engine, &empty), Err(VkError::InvalidArgument(_))));
+    assert!(matches!(skybox.render(&engine, &empty), Err(VkError::InvalidArgument { .. })));
     let integer_cube = Texture::new(
         engine.device(),
         UVec2::ONE,
@@ -58,7 +64,10 @@ fn rejects_incompatible_baker_and_skybox_textures() -> Result<(), Box<dyn std::e
         None,
         Default::default(),
     )?;
-    assert!(matches!(skybox.render(&engine, &integer_cube), Err(VkError::InvalidArgument(_))));
+    assert!(matches!(
+        skybox.render(&engine, &integer_cube),
+        Err(VkError::InvalidArgument { .. })
+    ));
 
     let other_window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
     let other_engine = VulkanEngine::new(other_window, "Foreign texture device", Default::default())?;
@@ -69,8 +78,11 @@ fn rejects_incompatible_baker_and_skybox_textures() -> Result<(), Box<dyn std::e
     );
     assert!(matches!(
         baker.generate_irradiance_map(&foreign_cube),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
-    assert!(matches!(skybox.render(&engine, &foreign_cube), Err(VkError::InvalidArgument(_))));
+    assert!(matches!(
+        skybox.render(&engine, &foreign_cube),
+        Err(VkError::InvalidArgument { .. })
+    ));
     Ok(())
 }

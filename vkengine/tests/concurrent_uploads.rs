@@ -34,7 +34,7 @@ fn concurrent_uploads_and_presentation() -> Result<(), Box<dyn std::error::Error
     // SAFETY: The image is fresh, has no pending use, and is in UNDEFINED layout.
     let update =
         unsafe { sampled_only.update_from_data(vk::ImageLayout::UNDEFINED, UVec2::ZERO, UVec2::ONE, 0, ImageData::Single(&[0; 4])) };
-    assert!(matches!(update, Err(VkError::InvalidArgument(_))));
+    assert!(matches!(update, Err(VkError::InvalidArgument { .. })));
     let mut renderer = SkyboxRenderer::new(&engine)?;
     let start = Barrier::new(4);
 

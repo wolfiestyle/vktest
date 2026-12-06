@@ -97,7 +97,11 @@ impl MeshPipelineCache {
             }
         }
         if pipelines.is_empty() {
-            return Err(VkError::InvalidArgument("mesh needs at least one draw pipeline"));
+            return Err(VkError::invalid_argument(
+                "mesh pipeline creation",
+                "variants",
+                "mesh needs at least one draw pipeline",
+            ));
         }
         Ok(pipelines)
     }
@@ -116,7 +120,11 @@ impl MeshPipelineCache {
             _ => false,
         };
         if !supported {
-            return Err(VkError::InvalidArgument("unsupported mesh pipeline topology"));
+            return Err(VkError::invalid_argument(
+                "mesh pipeline creation",
+                "variant topology",
+                "unsupported mesh pipeline topology",
+            ));
         }
         let binding = V::binding_desc(0);
         let mut attributes = V::attr_desc(0);
@@ -265,7 +273,11 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
         I: IndexInput + bytemuck::NoUninit,
     {
         if size_of_val(extra_uvs) > device.dev_info().max_storage_buffer_range as usize {
-            return Err(VkError::InvalidArgument("mesh extra UVs exceed maxStorageBufferRange"));
+            return Err(VkError::invalid_argument(
+                "MeshGeometry::upload",
+                "extra_uvs",
+                "exceeds maxStorageBufferRange",
+            ));
         }
 
         let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
@@ -459,12 +471,18 @@ impl<V: VertexInput> MeshRenderer<V> {
             .clone()
             .any(|primitive| !self.pipelines.contains_key(&primitive.pipeline_key()))
         {
-            return Err(VkError::InvalidArgument(
-                "mesh draw uses a topology, shading, and alpha mode combination without a pipeline",
+            return Err(VkError::invalid_argument(
+                "MeshRenderer::render_draws",
+                "submeshes",
+                "draw uses a topology, shading, and alpha mode combination without a pipeline",
             ));
         }
         if self.geometry.extra_uv_buffer.is_none() && submeshes.clone().any(|draw| draw.material_data.extra_uv_count != 0) {
-            return Err(VkError::InvalidArgument("mesh draw uses extra UVs without a UV buffer"));
+            return Err(VkError::invalid_argument(
+                "MeshRenderer::render_draws",
+                "submeshes",
+                "draw uses extra UVs without a UV buffer",
+            ));
         }
         let has_draws = submeshes.clone().next().is_some();
         if has_draws {
@@ -548,7 +566,11 @@ impl<V: 'static> MeshDrawResources<'_, V> {
                 .iter()
                 .any(|texture| !Arc::ptr_eq(texture.device(), engine.device()))
         {
-            return Err(VkError::InvalidArgument("mesh draw resources belong to another device"));
+            return Err(VkError::invalid_argument(
+                "mesh draw recording",
+                "engine / irrmap / prefmap / brdf_lut",
+                "mesh and textures must belong to the engine device",
+            ));
         }
         let cmd_buffer = recording.command_buffer();
         recording.bind_vertex_buffer(&self.geometry.vertex_buffer, 0, 0)?;
@@ -669,7 +691,11 @@ impl<V: VertexInput> MeshRenderer<V> {
     /// Refresh the mesh pipelines for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
-            return Err(VkError::InvalidArgument("pipeline belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "MeshRenderer::rebuild_pipeline",
+                "engine",
+                "must use the same device as the pipeline",
+            ));
         }
         let target = GraphicsPipelineTarget::from_engine(engine);
         if self.pipeline_target != target {
@@ -850,7 +876,7 @@ impl PackedUvSets {
             .and_then(|packed| packed.with_normal_checked(normal))
             .and_then(|packed| packed.with_emissive_checked(emissive))
             .and_then(|packed| packed.with_occlusion_checked(occlusion))
-            .map_err(|_| VkError::InvalidArgument("local UV selector exceeds 63"))
+            .map_err(|_| VkError::invalid_argument("PackedUvSets::from_selectors", "selectors", "local UV selector exceeds 63"))
     }
 }
 
@@ -1029,7 +1055,7 @@ impl SkyboxRenderer {
     }
 
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
-        cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE)?;
+        cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE, "SkyboxRenderer::render", "cubemap")?;
         self.rebuild_pipeline(engine)?;
         let mut recording = self.cmd_buffers.begin_draw(engine)?;
         recording.keep_alive(cubemap.storage.clone());
@@ -1066,7 +1092,11 @@ impl SkyboxRenderer {
     /// Refresh the pipeline for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
-            return Err(VkError::InvalidArgument("pipeline belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "SkyboxRenderer::rebuild_pipeline",
+                "engine",
+                "must use the same device as the pipeline",
+            ));
         }
         let target = GraphicsPipelineTarget::from_engine(engine);
         if self.pipeline_target != target {

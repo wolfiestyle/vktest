@@ -300,7 +300,7 @@ impl TryFrom<vk::Format> for FormatInfo {
             | vk::Format::G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16
             | vk::Format::G16_B16_R16_3PLANE_444_UNORM
             | vk::Format::G16_B16R16_2PLANE_444_UNORM => Self::texel(6, 3),
-            _ => return Err(VkError::InvalidArgument("Unknown format")),
+            _ => return Err(VkError::invalid_argument("FormatInfo::try_from", "format", "unknown format")),
         })
     }
 }
@@ -429,7 +429,10 @@ mod tests {
                 "{format:?}"
             );
         }
-        assert!(matches!(FormatInfo::try_from(Format::UNDEFINED), Err(VkError::InvalidArgument(_))));
+        assert!(matches!(
+            FormatInfo::try_from(Format::UNDEFINED),
+            Err(VkError::InvalidArgument { .. })
+        ));
     }
 
     #[test]

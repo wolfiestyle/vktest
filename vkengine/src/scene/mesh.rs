@@ -136,11 +136,19 @@ impl SceneMesh {
 
     fn validate_draw_source(&self, engine: &VulkanEngine) -> VulkanResult<()> {
         if !self.mesh.materials.belongs_to(engine) {
-            return Err(crate::VkError::InvalidArgument("mesh materials belong to another device"));
+            return Err(crate::VkError::invalid_argument(
+                "mesh draw validation",
+                "engine",
+                "mesh materials belong to another device",
+            ));
         }
         // Callers can replace the public renderer. The uploaded ranges only apply to its original geometry.
         if !self.renderer.uses_geometry(&self.mesh.geometry) {
-            return Err(crate::VkError::InvalidArgument("mesh draws belong to different geometry"));
+            return Err(crate::VkError::invalid_argument(
+                "mesh draw validation",
+                "self",
+                "mesh draws belong to different geometry",
+            ));
         }
         Ok(())
     }
@@ -219,7 +227,11 @@ impl BlendRenderer {
                 .as_ref()
                 .is_some_and(|prepared| prepared.frame == frame && Arc::ptr_eq(&prepared.uniforms, mesh.renderer.object_uniforms(engine)))
             {
-                return Err(VkError::InvalidArgument("blended mesh was not prepared for the current frame"));
+                return Err(VkError::invalid_argument(
+                    "BlendRenderer::render",
+                    "meshes",
+                    "blended mesh was not prepared for the current frame",
+                ));
             }
             let model_view = view * mesh.renderer.model;
             draws.extend(mesh.visible_blended.iter().map(|&index| {

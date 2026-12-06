@@ -32,14 +32,61 @@ pub enum VkError {
     #[error("Raw window handle error: {0}")]
     WindowHandle(#[from] raw_window_handle::HandleError),
 
-    #[error("Invalid argument: {0}")]
-    InvalidArgument(&'static str),
+    /// An argument or receiver failed a precondition of the operation.
+    #[error("{operation}: invalid `{argument}`: {reason}")]
+    InvalidArgument {
+        operation: &'static str,
+        argument: &'static str,
+        reason: &'static str,
+    },
 
     #[error("Window surface has no drawable extent")]
     SurfaceNotDrawable,
 
-    #[error("{0}")]
-    EngineError(&'static str),
+    #[error("The Vulkan validation layer is unavailable")]
+    ValidationLayerUnavailable,
+
+    #[error("No suitable Vulkan device matches the selection")]
+    NoSuitableDevice,
+
+    #[error("Incomplete surface capabilities (formats available: {has_formats}, present modes available: {has_present_modes})")]
+    IncompleteSurfaceCapabilities { has_formats: bool, has_present_modes: bool },
+
+    #[error("No candidate format supports {features:?} with {tiling:?} tiling")]
+    NoSupportedFormat {
+        tiling: vk::ImageTiling,
+        features: vk::FormatFeatureFlags,
+    },
+
+    #[error("Format {format:?} does not support linear mipmap blits")]
+    UnsupportedMipmapBlit { format: vk::Format },
+
+    #[error("The allocation has no mapped host memory")]
+    MemoryNotMapped,
+
+    #[cfg(feature = "scene")]
+    #[error("Scene placement IDs are exhausted")]
+    PlacementIdsExhausted,
+
+    #[cfg(feature = "gltf")]
+    #[error("The glTF model has no scenes")]
+    GltfNoScenes,
+
+    #[cfg(feature = "gltf")]
+    #[error("The glTF texture has no decodable image source")]
+    GltfTextureMissingImageSource,
+
+    #[cfg(feature = "gltf")]
+    #[error("Failed to reserve {bytes} bytes for a converted glTF texture")]
+    GltfTextureAllocation {
+        bytes: usize,
+        #[source]
+        source: std::collections::TryReserveError,
+    },
+
+    /// An invariant in the engine failed.
+    #[error("{operation}: internal error: {reason}")]
+    Internal { operation: &'static str, reason: &'static str },
 
     #[cfg(feature = "gltf")]
     #[error("glTF import failed: {0}")]
@@ -71,6 +118,20 @@ pub enum VkError {
     UnfinishedJob, // used internally
 }
 
+impl VkError {
+    pub const fn invalid_argument(operation: &'static str, argument: &'static str, reason: &'static str) -> Self {
+        Self::InvalidArgument {
+            operation,
+            argument,
+            reason,
+        }
+    }
+
+    pub(crate) const fn internal(operation: &'static str, reason: &'static str) -> Self {
+        Self::Internal { operation, reason }
+    }
+}
+
 pub trait ErrorDescription<M> {
     type Output;
 
@@ -82,14 +143,6 @@ impl<T> ErrorDescription<&'static str> for ash::prelude::VkResult<T> {
 
     fn describe_err(self, msg: &'static str) -> VulkanResult<Self::Output> {
         self.map_err(|err| VkError::VulkanMsg(msg, err))
-    }
-}
-
-impl<T> ErrorDescription<&'static str> for Option<T> {
-    type Output = T;
-
-    fn describe_err(self, msg: &'static str) -> VulkanResult<Self::Output> {
-        self.ok_or(VkError::EngineError(msg))
     }
 }
 

@@ -175,7 +175,11 @@ impl VulkanDevice {
     /// Creates an owned binary semaphore or a timeline semaphore with initial value zero.
     pub fn make_semaphore(self: &Arc<Self>, sem_type: vk::SemaphoreType) -> VulkanResult<VkOwned<vk::Semaphore>> {
         if !matches!(sem_type, vk::SemaphoreType::BINARY | vk::SemaphoreType::TIMELINE) {
-            return Err(VkError::InvalidArgument("unsupported semaphore type"));
+            return Err(VkError::invalid_argument(
+                "VulkanDevice::make_semaphore",
+                "sem_type",
+                "unsupported semaphore type",
+            ));
         }
         let mut sem_type_ci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(sem_type);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type_ci);
@@ -278,7 +282,11 @@ impl VulkanDevice {
     /// Copies the entire source into a distinct destination buffer on this device.
     pub fn copy_buffer(&self, src_buffer: &VkBuffer, dst_buffer: &VkBuffer, dst_offset: u64) -> VulkanResult<()> {
         if !std::ptr::eq(self, src_buffer.device().as_ref()) {
-            return Err(VkError::InvalidArgument("copy buffers must belong to the submitting device"));
+            return Err(VkError::invalid_argument(
+                "VulkanDevice::copy_buffer",
+                "src_buffer",
+                "must belong to the submitting device",
+            ));
         }
         src_buffer.copy_to(dst_buffer, dst_offset)
     }
@@ -363,7 +371,11 @@ impl VulkanDevice {
         validate_image_create_params(params, flags, usage)?;
         let framebuffer = self.dev_info().max_framebuffer_extent;
         if usage.intersects(IMAGE_ATTACHMENT_USAGE) && (params.width > framebuffer.width || params.height > framebuffer.height) {
-            return Err(VkError::InvalidArgument("Image dimensions exceed framebuffer limits"));
+            return Err(VkError::invalid_argument(
+                "VulkanDevice::allocate_image",
+                "params.width / params.height",
+                "exceed framebuffer limits",
+            ));
         }
         // SAFETY: The format, usage and flags were validated above and the physical device belongs to this instance.
         let limits = unsafe {
@@ -379,8 +391,10 @@ impl VulkanDevice {
         let limits = match limits {
             Ok(limits) => limits,
             Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {
-                return Err(VkError::InvalidArgument(
-                    "Image format does not support the requested usage or flags",
+                return Err(VkError::invalid_argument(
+                    "VulkanDevice::allocate_image",
+                    "params.format / usage / flags",
+                    "format does not support the requested usage or flags",
                 ));
             }
             Err(err) => return Err(VkError::VulkanMsg("Failed to query image format properties", err)),
@@ -391,8 +405,10 @@ impl VulkanDevice {
             || params.mip_levels > limits.max_mip_levels
             || !limits.sample_counts.contains(params.samples)
         {
-            return Err(VkError::InvalidArgument(
-                "Image exceeds the device limits for the requested format, usage or flags",
+            return Err(VkError::invalid_argument(
+                "VulkanDevice::allocate_image",
+                "params",
+                "exceeds the device limits for the requested format, usage or flags",
             ));
         }
         Ok(())
@@ -542,7 +558,7 @@ impl VulkanDevice {
         };
         match self.validate_image_creation(params, vk::ImageCreateFlags::empty(), Self::BASE_UPLOAD_USAGE) {
             Ok(()) => Ok(true),
-            Err(VkError::InvalidArgument(_)) => Ok(false),
+            Err(VkError::InvalidArgument { .. }) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -565,12 +581,17 @@ impl VulkanDevice {
     ) -> VulkanResult<VkImage> {
         let (size, region) = image_base_copy_layout(params, UVec2::ZERO, params.size(), 0, data)?;
         if params.layers != region.image_subresource.layer_count {
-            return VkError::InvalidArgument("Image and data layer count doesn't match").into();
+            return VkError::invalid_argument(
+                "VulkanDevice::create_image_from_data",
+                "data",
+                "layer count must match params.layers",
+            )
+            .into();
         }
         // create destination image that will be usable from shaders
         let mut tex_image = self.allocate_image(params, flags, Self::BASE_UPLOAD_USAGE, MemoryLocation::GpuOnly)?;
         if params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
-            return VkError::EngineError("Image format does not support linear mipmap blits").into();
+            return VkError::UnsupportedMipmapBlit { format: params.format }.into();
         }
         let mut src_buffer = self.allocate_cpu_buffer(size as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC)?;
         // write image data to the staging buffer
@@ -612,7 +633,11 @@ impl VulkanDevice {
         &self, image: &VkImage, current_layout: vk::ImageLayout, pos: UVec2, dims: UVec2, base_layer: u32, data: ImageData,
     ) -> VulkanResult<()> {
         if !std::ptr::eq(self, image.device().as_ref()) {
-            return Err(VkError::InvalidArgument("Image belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "VulkanDevice::update_image_from_data",
+                "image",
+                "must belong to the updating device",
+            ));
         }
         unsafe { image.update_from_data(current_layout, pos, dims, base_layer, data) }
     }
@@ -652,7 +677,7 @@ impl VulkanDevice {
                     _ => panic!("Unsupported tiling mode"),
                 }
             })
-            .ok_or(VkError::EngineError("Failed to find supported image format"))
+            .ok_or(VkError::NoSupportedFormat { tiling, features })
     }
 
     pub fn find_depth_format(&self, stencil: bool) -> VulkanResult<vk::Format> {
@@ -1023,7 +1048,7 @@ impl<T: VulkanHandle, P, U> MemoryObject<T, P, U> {
     }
 
     pub fn map(&mut self) -> VulkanResult<MappedMemory<'_>> {
-        let mapped = self.memory.mapped_slice_mut().describe_err("Failed to map memory")?;
+        let mapped = self.memory.mapped_slice_mut().ok_or(VkError::MemoryNotMapped)?;
         Ok(MappedMemory { mapped })
     }
 }
@@ -1106,17 +1131,33 @@ impl MemoryObject<vk::Buffer, BufferParams> {
     /// Copies this entire buffer into a distinct buffer on the same device.
     pub fn copy_to(&self, dst_buffer: &Self, dst_offset: vk::DeviceSize) -> VulkanResult<()> {
         if !Arc::ptr_eq(self.device(), dst_buffer.device()) {
-            return Err(VkError::InvalidArgument("copy buffers must belong to the submitting device"));
+            return Err(VkError::invalid_argument(
+                "VkBuffer::copy_to",
+                "dst_buffer",
+                "must belong to the same device as the source",
+            ));
         }
         // Distinct VkBuffers own disjoint allocations. A full-source copy into itself always overlaps if it fits.
         if self.handle() == dst_buffer.handle() {
-            return Err(VkError::InvalidArgument("source and destination buffer overlap"));
+            return Err(VkError::invalid_argument(
+                "VkBuffer::copy_to",
+                "dst_buffer",
+                "overlaps the source buffer",
+            ));
         }
         if !self.props().usage.contains(vk::BufferUsageFlags::TRANSFER_SRC) {
-            return Err(VkError::InvalidArgument("source buffer requires TRANSFER_SRC usage"));
+            return Err(VkError::invalid_argument(
+                "VkBuffer::copy_to",
+                "self",
+                "source buffer requires TRANSFER_SRC usage",
+            ));
         }
         if !dst_buffer.props().usage.contains(vk::BufferUsageFlags::TRANSFER_DST) {
-            return Err(VkError::InvalidArgument("destination buffer requires TRANSFER_DST usage"));
+            return Err(VkError::invalid_argument(
+                "VkBuffer::copy_to",
+                "dst_buffer",
+                "requires TRANSFER_DST usage",
+            ));
         }
         let copy_region = buffer_copy_region(self.size(), dst_buffer.size(), dst_offset)?;
         let commands = self.device.begin_one_time_commands()?;
@@ -1153,7 +1194,11 @@ impl MemoryObject<vk::Buffer, BufferParams> {
         let mut new_props = self.props;
         if preserve_contents {
             if !self.props.usage.contains(vk::BufferUsageFlags::TRANSFER_SRC) {
-                return Err(VkError::InvalidArgument("preserving buffer contents requires TRANSFER_SRC usage"));
+                return Err(VkError::invalid_argument(
+                    "VkBuffer::resize",
+                    "preserve_contents",
+                    "preserving contents requires TRANSFER_SRC usage on the buffer",
+                ));
             }
             new_props.usage |= vk::BufferUsageFlags::TRANSFER_DST;
         }
@@ -1405,11 +1450,19 @@ impl VkImage {
             required_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
         }
         if !self.usage().contains(required_usage) {
-            return Err(VkError::InvalidArgument("Image is missing usage flags required for the update"));
+            return Err(VkError::invalid_argument(
+                "VkImage::update_from_data",
+                "self",
+                "image is missing usage flags required for the update",
+            ));
         }
         let (size, region) = image_base_copy_layout(params, pos, dims, base_layer, data)?;
         if params.mip_levels > 1 && !self.device.supports_mipmap_blits(params.format) {
-            return Err(VkError::InvalidArgument("Image format does not support mipmap regeneration"));
+            return Err(VkError::invalid_argument(
+                "VkImage::update_from_data",
+                "self",
+                "image format does not support mipmap regeneration",
+            ));
         }
 
         let mut src_buffer = self
@@ -1662,21 +1715,37 @@ impl ImageParams {
 
 fn buffer_copy_region(src_size: u64, dst_size: u64, dst_offset: u64) -> VulkanResult<vk::BufferCopy> {
     if src_size == 0 || dst_offset.checked_add(src_size).is_none_or(|end| end > dst_size) {
-        return Err(VkError::InvalidArgument("buffer copy is empty or exceeds the destination"));
+        return Err(VkError::invalid_argument(
+            "VkBuffer::copy_to",
+            "self / dst_buffer / dst_offset",
+            "buffer copy is empty or exceeds the destination",
+        ));
     }
     Ok(vk::BufferCopy::default().dst_offset(dst_offset).size(src_size))
 }
 
 fn validate_image_create_params(params: ImageParams, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags) -> VulkanResult<()> {
     if params.size().min_element() == 0 || params.layers == 0 {
-        return Err(VkError::InvalidArgument("Image dimensions and array layer count must be nonzero"));
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "params",
+            "width, height and array layer count must be nonzero",
+        ));
     }
     if params.mip_levels == 0 || params.mip_levels > params.size().max_element().ilog2() + 1 {
-        return Err(VkError::InvalidArgument("Image mip count is invalid for its dimensions"));
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "params.mip_levels",
+            "invalid for the image dimensions",
+        ));
     }
     let supported_flags = vk::ImageCreateFlags::CUBE_COMPATIBLE | vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::ALIAS;
     if !supported_flags.contains(flags) {
-        return Err(VkError::InvalidArgument("Unsupported image creation flags"));
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "flags",
+            "unsupported image creation flags",
+        ));
     }
     let supported_usage = IMAGE_ATTACHMENT_USAGE
         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -1685,51 +1754,78 @@ fn validate_image_create_params(params: ImageParams, flags: vk::ImageCreateFlags
         | vk::ImageUsageFlags::STORAGE
         | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
     if usage.is_empty() || !supported_usage.contains(usage) {
-        return Err(VkError::InvalidArgument("Unsupported image usage"));
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "usage",
+            "unsupported image usage",
+        ));
     }
     let cube = flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE);
     if cube && (params.width != params.height || params.layers < 6) {
-        return Err(VkError::InvalidArgument(
-            "Cube-compatible images must be square and have at least six layers",
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "params",
+            "cube-compatible images must be square and have at least six layers",
         ));
     }
     let samples = params.samples.as_raw();
     if !samples.is_power_of_two() || samples > vk::SampleCountFlags::TYPE_64.as_raw() {
-        return Err(VkError::InvalidArgument("Invalid image sample count"));
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "params.samples",
+            "invalid image sample count",
+        ));
     }
     if params.samples != vk::SampleCountFlags::TYPE_1 && (cube || params.mip_levels != 1 || usage.contains(vk::ImageUsageFlags::STORAGE)) {
-        return Err(VkError::InvalidArgument(
-            "Multisampled images require one mip and cannot be cube-compatible or storage images",
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "params / flags / usage",
+            "multisampled images require one mip and cannot be cube-compatible or storage images",
         ));
     }
     if usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
         && (!usage.intersects(IMAGE_ATTACHMENT_USAGE)
             || !(IMAGE_ATTACHMENT_USAGE | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT).contains(usage))
     {
-        return Err(VkError::InvalidArgument("Transient images require attachment-only usage"));
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "usage",
+            "transient images require attachment-only usage",
+        ));
     }
 
     FormatInfo::try_from(params.format)?;
     // These formats require extensions or YCbCr conversion that the device setup does not enable.
     if is_ycbcr_format(params.format) || image_format_extension(params.format).is_some() {
-        return Err(VkError::InvalidArgument(
-            "Image format requires an unsupported extension or conversion",
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "params.format",
+            "format requires an unsupported extension or conversion",
         ));
     }
     let color = params.aspect_flags() == vk::ImageAspectFlags::COLOR;
     if (usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !color)
         || (usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) && color)
     {
-        return Err(VkError::InvalidArgument("Image format aspects do not match the attachment usage"));
+        return Err(VkError::invalid_argument(
+            "VulkanDevice::allocate_image",
+            "params.format / usage",
+            "format aspects do not match the attachment usage",
+        ));
     }
     Ok(())
 }
 
-const IMAGE_STAGING_OVERFLOW: VkError = VkError::InvalidArgument("Image staging byte size overflows");
+const IMAGE_STAGING_OVERFLOW: VkError =
+    VkError::invalid_argument("image upload", "dimensions / format", "image staging byte size overflows");
 
 fn image_copy_format(format: vk::Format) -> VulkanResult<FormatInfo> {
     if image_aspect_flags(format) != vk::ImageAspectFlags::COLOR || is_ycbcr_format(format) {
-        return Err(VkError::InvalidArgument("Image upload requires a single-plane color format"));
+        return Err(VkError::invalid_argument(
+            "image upload",
+            "format",
+            "requires a single-plane color format",
+        ));
     }
     FormatInfo::try_from(format)
 }
@@ -1747,17 +1843,31 @@ fn image_base_copy_layout(
     params: ImageParams, pos: UVec2, dims: UVec2, base_layer: u32, data: ImageData,
 ) -> VulkanResult<(usize, vk::BufferImageCopy)> {
     let layers = match data {
-        ImageData::Array(slices) => u32::try_from(slices.len()).map_err(|_| VkError::InvalidArgument("Data layer count out of bounds"))?,
+        ImageData::Array(slices) => {
+            u32::try_from(slices.len()).map_err(|_| VkError::invalid_argument("image upload", "data", "layer count is out of bounds"))?
+        }
         _ => data.layer_count(),
     };
     if layers == 0 || base_layer.checked_add(layers).is_none_or(|end| end > params.layers) {
-        return Err(VkError::InvalidArgument("Data layer count out of bounds"));
+        return Err(VkError::invalid_argument(
+            "image upload",
+            "data / base_layer",
+            "layer range is out of bounds",
+        ));
     }
     if !params.contains_update_rect(pos, dims) || pos.max_element() > i32::MAX as u32 {
-        return Err(VkError::InvalidArgument("Image copy rect out of bounds"));
+        return Err(VkError::invalid_argument(
+            "image upload",
+            "pos / dims",
+            "copy rectangle is out of bounds",
+        ));
     }
     if params.samples != vk::SampleCountFlags::TYPE_1 {
-        return Err(VkError::InvalidArgument("Image upload requires a single-sampled image"));
+        return Err(VkError::invalid_argument(
+            "image upload",
+            "params.samples",
+            "requires a single-sampled image",
+        ));
     }
     let info = image_copy_format(params.format)?;
     let block = UVec2::new(info.block_extent.width, info.block_extent.height);
@@ -1767,7 +1877,11 @@ fn image_base_copy_layout(
         || (!dims.x.is_multiple_of(block.x) && end.x != params.width)
         || (!dims.y.is_multiple_of(block.y) && end.y != params.height)
     {
-        return Err(VkError::InvalidArgument("Image copy rect is not aligned to texel blocks"));
+        return Err(VkError::invalid_argument(
+            "image upload",
+            "pos / dims",
+            "copy rectangle is not aligned to texel blocks",
+        ));
     }
 
     let layer_size = image_layer_byte_size(info, dims)?;
@@ -1776,7 +1890,11 @@ fn image_base_copy_layout(
         .filter(|&size| size <= isize::MAX as usize)
         .ok_or(IMAGE_STAGING_OVERFLOW)?;
     if !data.check_size(layer_size) {
-        return Err(VkError::InvalidArgument("Image data size doesn't match the expected size"));
+        return Err(VkError::invalid_argument(
+            "image upload",
+            "data",
+            "byte count does not match the expected size",
+        ));
     }
 
     let region = vk::BufferImageCopy::default()
@@ -1803,7 +1921,7 @@ fn mip_upload_layout(
     size: UVec2, format: vk::Format, level_sizes: impl ExactSizeIterator<Item = usize>,
 ) -> VulkanResult<(usize, Vec<vk::BufferImageCopy>)> {
     if size.min_element() == 0 || level_sizes.len() == 0 || level_sizes.len() > (size.max_element().ilog2() + 1) as usize {
-        return VkError::InvalidArgument("Invalid image dimensions or mip count").into();
+        return VkError::invalid_argument("mip upload", "params", "invalid image dimensions or mip count").into();
     }
     let info = image_copy_format(format)?;
     // Offsets must be divisible by the block size. Also align to four bytes for Vulkan copy compatibility.
@@ -1819,7 +1937,7 @@ fn mip_upload_layout(
         let height = (size.y >> level).max(1);
         let expected = image_layer_byte_size(info, UVec2::new(width, height))?;
         if len != expected {
-            return VkError::InvalidArgument("Mip data size does not match the format and dimensions").into();
+            return VkError::invalid_argument("mip upload", "data", "mip data size does not match the format and dimensions").into();
         }
         let offset = end
             .checked_add((alignment - end % alignment) % alignment)
@@ -1877,8 +1995,15 @@ mod tests {
         let cube = vk::ImageCreateFlags::CUBE_COMPATIBLE;
         let sampled = vk::ImageUsageFlags::SAMPLED;
         assert!(validate_image_create_params(params, cube, sampled).is_ok());
+        assert!(matches!(
+            validate_image_create_params(ImageParams { width: 0, ..params }, cube, sampled),
+            Err(VkError::InvalidArgument {
+                operation: "VulkanDevice::allocate_image",
+                argument: "params",
+                ..
+            })
+        ));
         for invalid in [
-            ImageParams { width: 0, ..params },
             ImageParams { height: 4, ..params },
             ImageParams { layers: 5, ..params },
             ImageParams { mip_levels: 0, ..params },
@@ -1944,7 +2069,11 @@ mod tests {
         };
         assert!(matches!(
             image_base_copy_layout(huge, UVec2::ZERO, huge.size(), 0, ImageData::Single(&[])),
-            Err(VkError::InvalidArgument("Image staging byte size overflows"))
+            Err(VkError::InvalidArgument {
+                operation: "image upload",
+                argument: "dimensions / format",
+                ..
+            })
         ));
     }
 

@@ -42,7 +42,7 @@ impl SceneRenderer {
     pub fn load_gltf_with_image_policy(&mut self, path: impl AsRef<Path>, policy: GltfImagePolicy) -> VulkanResult<ModelId> {
         let data = GltfData::from_file(path)?;
         if data.scenes.is_empty() {
-            return Err(VkError::InvalidArgument("glTF model has no scenes"));
+            return Err(VkError::GltfNoScenes);
         }
         self.upload_model(&ModelData::from_owned_gltf_with_image_policy(data, policy)?)
     }
@@ -54,7 +54,7 @@ impl SceneRenderer {
 
     pub fn upload_gltf_with_image_policy(&mut self, data: &GltfData, policy: GltfImagePolicy) -> VulkanResult<ModelId> {
         if data.scenes.is_empty() {
-            return Err(VkError::InvalidArgument("glTF model has no scenes"));
+            return Err(VkError::GltfNoScenes);
         }
         self.upload_model(&ModelData::from_gltf_with_image_policy(data, policy)?)
     }
@@ -162,7 +162,11 @@ fn convert_mesh(mesh: Cow<'_, MeshData>) -> VulkanResult<model::MeshData> {
             let vertices = mesh
                 .vertices
                 .get(primitive.vertices.start as usize..primitive.vertices.end as usize)
-                .ok_or(VkError::InvalidArgument("glTF primitive vertex range is outside the mesh"))?;
+                .ok_or(VkError::invalid_argument(
+                    "glTF mesh conversion",
+                    "mesh",
+                    "primitive vertex range is outside the mesh",
+                ))?;
             if let Some(bounds) = &mut primitive.bounds {
                 // Keep authored bounds conservative if they were rounded on export.
                 for position in vertices
@@ -200,11 +204,19 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
     let index_end = source
         .index_offset
         .checked_add(source.index_count)
-        .ok_or(VkError::InvalidArgument("glTF primitive index range overflows"))?;
+        .ok_or(VkError::invalid_argument(
+            "glTF primitive conversion",
+            "source",
+            "primitive index range overflows",
+        ))?;
     let vertex_end = source
         .vertex_offset
         .checked_add(source.vertex_count)
-        .ok_or(VkError::InvalidArgument("glTF primitive vertex range overflows"))?;
+        .ok_or(VkError::invalid_argument(
+            "glTF primitive conversion",
+            "source",
+            "primitive vertex range overflows",
+        ))?;
     let bounds = Aabb {
         min: source.position_bounds.min.into(),
         max: source.position_bounds.max.into(),
@@ -275,9 +287,11 @@ fn convert_materials_and_textures(gltf: &GltfData, policy: GltfImagePolicy) -> V
     for material in &gltf.materials {
         for (binding, srgb) in material_texture_bindings(material) {
             if let Some(binding) = binding {
-                let usage = usage
-                    .get_mut(binding.id)
-                    .ok_or(VkError::InvalidArgument("glTF material references missing texture"))?;
+                let usage = usage.get_mut(binding.id).ok_or(VkError::invalid_argument(
+                    "glTF material conversion",
+                    "gltf.materials",
+                    "material references a missing texture",
+                ))?;
                 usage[usize::from(srgb)] = true;
             }
         }
@@ -425,10 +439,11 @@ fn convert_texture_source(
     let source = if let Some(id) = texture.basis_image {
         let allow_fallback = (texture.image.is_some() || texture.webp_image.is_some())
             && !gltf.document.extensions_required().any(|name| name == "KHR_texture_basisu");
-        let image = gltf
-            .images
-            .get(id.0)
-            .ok_or(VkError::InvalidArgument("glTF texture references missing image"))?;
+        let image = gltf.images.get(id.0).ok_or(VkError::invalid_argument(
+            "glTF texture conversion",
+            "texture",
+            "references a missing image",
+        ))?;
         let bytes = match &image.data {
             gltf_import::ImageData::Ktx2(bytes) if !bytes.is_empty() => Ok(bytes),
             gltf_import::ImageData::Ktx2(_) => Err("Basis KTX2 data is empty".into()),
@@ -511,10 +526,11 @@ fn decoded_gltf_texture<'a>(
     texture: &gltf_import::Texture, gltf: &'a GltfData, warnings: &mut Vec<GltfImageFailure>,
 ) -> VulkanResult<(&'a gltf_import::DynamicImage, bool, usize)> {
     let decode = |id: gltf_import::ImageId, webp: bool| {
-        let info = gltf
-            .images
-            .get(id.0)
-            .ok_or(VkError::InvalidArgument("glTF texture references missing image"))?;
+        let info = gltf.images.get(id.0).ok_or(VkError::invalid_argument(
+            "glTF texture decoding",
+            "texture",
+            "references a missing image",
+        ))?;
         let reason = match &info.data {
             gltf_import::ImageData::Decoded(image) if !webp || info.mime_type.as_deref() == Some("image/webp") => {
                 return Ok((image, texture.srgb.unwrap_or(info.srgb), id.0));
@@ -537,7 +553,7 @@ fn decoded_gltf_texture<'a>(
             Err(error) => return Err(error),
         }
     }
-    let id = texture.image.ok_or(VkError::EngineError("missing glTF texture image source"))?;
+    let id = texture.image.ok_or(VkError::GltfTextureMissingImageSource)?;
     decode(id, false)
 }
 

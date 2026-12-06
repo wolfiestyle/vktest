@@ -26,10 +26,18 @@ impl<'a> ComputeRecording<'a> {
     /// Keep the pipeline alive for the remainder of recording and any subsequent execution.
     pub(crate) unsafe fn bind_pipeline(&mut self, pipeline: &Pipeline) -> VulkanResult<()> {
         if !std::ptr::eq(self.device, pipeline.handle().device().as_ref()) {
-            return Err(VkError::InvalidArgument("compute pipeline belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "ComputeCommands::bind_pipeline",
+                "pipeline",
+                "belongs to another device",
+            ));
         }
         if pipeline.bind_point != vk::PipelineBindPoint::COMPUTE {
-            return Err(VkError::InvalidArgument("compute passes require a compute pipeline"));
+            return Err(VkError::invalid_argument(
+                "ComputeCommands::bind_pipeline",
+                "pipeline",
+                "compute passes require a compute pipeline",
+            ));
         }
         // SAFETY: The recorder has exclusive access. The checks establish the device and
         // bind point, and the caller retains the pipeline.
@@ -45,12 +53,17 @@ impl<'a> ComputeRecording<'a> {
     pub(crate) unsafe fn bind_descriptor_sets(
         &mut self, first_set: u32, sets: &[vk::DescriptorSet], dynamic_offsets: &[u32],
     ) -> VulkanResult<()> {
-        let layout = self
-            .bound_layout
-            .as_ref()
-            .ok_or(VkError::InvalidArgument("bind a compute pipeline before binding descriptor sets"))?;
+        let layout = self.bound_layout.as_ref().ok_or(VkError::invalid_argument(
+            "ComputeCommands::bind_descriptor_sets",
+            "self",
+            "bind a compute pipeline before binding descriptor sets",
+        ))?;
         if sets.is_empty() {
-            return Err(VkError::InvalidArgument("descriptor sets must not be empty"));
+            return Err(VkError::invalid_argument(
+                "ComputeCommands::bind_descriptor_sets",
+                "sets",
+                "must not be empty",
+            ));
         }
         // SAFETY: The pipeline supplies the layout for this active recording. The caller
         // supplies compatible sets and offsets and retains their resources.
@@ -72,12 +85,17 @@ impl<'a> ComputeRecording<'a> {
     /// must satisfy `vkCmdPushDescriptorSetKHR`. Keep the referenced objects and memory live
     /// through execution and synchronize their use.
     pub(crate) unsafe fn push_descriptor_set(&mut self, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> VulkanResult<()> {
-        let layout = self
-            .bound_layout
-            .as_ref()
-            .ok_or(VkError::InvalidArgument("bind a compute pipeline before pushing descriptors"))?;
+        let layout = self.bound_layout.as_ref().ok_or(VkError::invalid_argument(
+            "ComputeCommands::push_descriptor_set",
+            "self",
+            "bind a compute pipeline before pushing descriptors",
+        ))?;
         if writes.is_empty() {
-            return Err(VkError::InvalidArgument("push descriptor writes must not be empty"));
+            return Err(VkError::invalid_argument(
+                "ComputeCommands::push_descriptor_set",
+                "writes",
+                "must not be empty",
+            ));
         }
         // SAFETY: The layout belongs to the live pipeline bound on this device. The caller
         // provides valid writes and retains the resources.
@@ -90,12 +108,13 @@ impl<'a> ComputeRecording<'a> {
     }
 
     pub(crate) fn push_constant_block<T: bytemuck::NoUninit>(&mut self, value: &T) -> VulkanResult<()> {
-        let layout = self
-            .bound_layout
-            .as_ref()
-            .ok_or(VkError::InvalidArgument("bind a compute pipeline before pushing constants"))?;
+        let layout = self.bound_layout.as_ref().ok_or(VkError::invalid_argument(
+            "ComputeCommands::push_constant_block",
+            "self",
+            "bind a compute pipeline before pushing constants",
+        ))?;
         // SAFETY: The bound pipeline remains live, and the recorder owns the active recording.
-        unsafe { layout.push_constant_block(self.device, self.buffer, value) }
+        unsafe { layout.push_constant_block(self.device, self.buffer, value, "ComputeCommands::push_constant_block") }
     }
 
     /// # Safety
@@ -103,14 +122,22 @@ impl<'a> ComputeRecording<'a> {
     /// must satisfy Vulkan dispatch requirements through execution.
     pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3]) -> VulkanResult<()> {
         if self.bound_layout.is_none() {
-            return Err(VkError::InvalidArgument("bind a compute pipeline before dispatch"));
+            return Err(VkError::invalid_argument(
+                "ComputeCommands::dispatch",
+                "self",
+                "bind a compute pipeline before dispatch",
+            ));
         }
         if groups
             .iter()
             .zip(self.device.dev_info().max_compute_work_group_count)
             .any(|(&count, limit)| count > limit)
         {
-            return Err(VkError::InvalidArgument("compute dispatch exceeds the workgroup count limit"));
+            return Err(VkError::invalid_argument(
+                "ComputeCommands::dispatch",
+                "groups",
+                "exceeds the workgroup count limit",
+            ));
         }
         let [x, y, z] = groups;
         // SAFETY: Recording scope and group counts are valid. The caller supplies valid

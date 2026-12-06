@@ -31,10 +31,14 @@ impl Placements {
 
     pub(super) fn append(&mut self, start: usize, local_transforms: Vec<Affine3A>) -> VulkanResult<u64> {
         if local_transforms.is_empty() {
-            return Err(VkError::InvalidArgument("placement needs at least one mesh instance"));
+            return Err(VkError::invalid_argument(
+                "scene placement",
+                "local_transforms",
+                "placement needs at least one mesh instance",
+            ));
         }
         let id = self.next_id;
-        self.next_id = id.checked_add(1).ok_or(VkError::EngineError("placement ID limit reached"))?;
+        self.next_id = id.checked_add(1).ok_or(VkError::PlacementIdsExhausted)?;
         self.entries.push(Placement {
             id,
             start,
@@ -46,7 +50,7 @@ impl Placements {
     fn index(&self, id: u64) -> VulkanResult<usize> {
         self.entries
             .binary_search_by_key(&id, |placement| placement.id)
-            .map_err(|_| VkError::InvalidArgument("unknown scene placement"))
+            .map_err(|_| VkError::invalid_argument("scene placement lookup", "id", "unknown scene placement"))
     }
 
     pub(super) fn get(&self, id: u64) -> VulkanResult<&Placement> {
@@ -68,7 +72,11 @@ pub(super) fn world_transforms(
 ) -> VulkanResult<impl ExactSizeIterator<Item = Affine3A> + '_> {
     let transforms = local_transforms.iter().map(move |&local| transform * local);
     if !transform.is_finite() || transforms.clone().any(|world| !world.is_finite()) {
-        return Err(VkError::InvalidArgument("non-finite placement transform"));
+        return Err(VkError::invalid_argument(
+            "scene placement",
+            "transform",
+            "placement and resulting world transforms must be finite",
+        ));
     }
     Ok(transforms)
 }
@@ -77,6 +85,21 @@ pub(super) fn world_transforms(
 mod tests {
     use super::*;
     use glam::Vec3;
+
+    #[test]
+    fn exhausted_placement_ids_leave_the_placement_list_unchanged() {
+        let mut placements = Placements {
+            next_id: u64::MAX - 1,
+            ..Default::default()
+        };
+        let last = placements.append(0, vec![Affine3A::IDENTITY]).unwrap();
+        assert!(matches!(
+            placements.append(1, vec![Affine3A::IDENTITY]),
+            Err(VkError::PlacementIdsExhausted)
+        ));
+        assert_eq!(placements.entries.len(), 1);
+        assert_eq!(placements.get(last).unwrap().range(), 0..1);
+    }
 
     #[test]
     fn removing_placements_keeps_other_ids_and_scene_order() {

@@ -35,29 +35,30 @@ impl Texture {
         self.info
     }
 
-    pub(crate) fn validate_linear_sampled(&self, device: &Arc<VulkanDevice>, view_type: vk::ImageViewType) -> VulkanResult<()> {
+    pub(crate) fn validate_linear_sampled(
+        &self, device: &Arc<VulkanDevice>, view_type: vk::ImageViewType, operation: &'static str, argument: &'static str,
+    ) -> VulkanResult<()> {
+        let invalid = |reason| VkError::invalid_argument(operation, argument, reason);
         if !Arc::ptr_eq(self.device(), device) {
-            return Err(VkError::InvalidArgument("sampled texture belongs to another device"));
+            return Err(invalid("sampled texture belongs to another device"));
         }
         if self.storage.view_type != view_type {
-            return Err(VkError::InvalidArgument("sampled texture view type does not match the shader"));
+            return Err(invalid("sampled texture view type does not match the shader"));
         }
         if !matches!(
             self.info.image_layout,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL
         ) {
-            return Err(VkError::InvalidArgument("texture is not in a shader-readable layout"));
+            return Err(invalid("texture is not in a shader-readable layout"));
         }
         let image = self.image();
         let props = image.props();
         if props.samples != vk::SampleCountFlags::TYPE_1 || !image.usage().contains(vk::ImageUsageFlags::SAMPLED) {
-            return Err(VkError::InvalidArgument(
-                "shader requires a single-sampled image with SAMPLED usage",
-            ));
+            return Err(invalid("shader requires a single-sampled image with SAMPLED usage"));
         }
         let float_sampled_color = FormatInfo::try_from(props.format).is_ok_and(|info| info.float_sampled_color);
         if !float_sampled_color || !device.supports_linear_sampling(props.format) {
-            return Err(VkError::InvalidArgument(
+            return Err(invalid(
                 "shader requires a floating-point sampled color format that supports linear filtering",
             ));
         }
@@ -71,7 +72,11 @@ impl Texture {
         options: TextureOptions,
     ) -> VulkanResult<Self> {
         if size.min_element() == 0 {
-            return Err(VkError::InvalidArgument("Image dimensions must be nonzero"));
+            return Err(VkError::invalid_argument(
+                "Texture::new",
+                "size",
+                "image dimensions must be nonzero",
+            ));
         }
         let params = ImageParams {
             width: size.x,
@@ -119,7 +124,11 @@ impl Texture {
                     | vk::ComponentSwizzle::A
             )
         }) {
-            return Err(VkError::InvalidArgument("invalid image view component swizzle"));
+            return Err(VkError::invalid_argument(
+                "Texture::from_uploaded_image",
+                "swizzle",
+                "invalid image view component swizzle",
+            ));
         }
         let sampler = sampler
             .map(|options| image.device().get_sampler(options))
@@ -154,10 +163,18 @@ impl Texture {
         device: &Arc<VulkanDevice>, params: ImageParams, flags: vk::ImageCreateFlags, sampler: Option<SamplerOptions>, name: Option<&str>,
     ) -> VulkanResult<Self> {
         if params.aspect_flags() != vk::ImageAspectFlags::COLOR {
-            return Err(VkError::InvalidArgument("Empty textures require a color format"));
+            return Err(VkError::invalid_argument(
+                "Texture::new_empty",
+                "params.format",
+                "empty textures require a color format",
+            ));
         }
         if flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && params.layers != 6 {
-            return Err(VkError::InvalidArgument("a full cube view requires six layers"));
+            return Err(VkError::invalid_argument(
+                "Texture::new_empty",
+                "params.layers",
+                "a full cube view requires six layers",
+            ));
         }
         let mut image = device.allocate_image(
             params,
@@ -222,7 +239,12 @@ impl Texture {
 
     pub fn update(&mut self, pos: UVec2, size: UVec2, data: &[u8]) -> VulkanResult<()> {
         if self.uploaded_mip_chain {
-            return VkError::InvalidArgument("Cannot replace base-level pixels on a texture with supplied mip data").into();
+            return VkError::invalid_argument(
+                "Texture::update",
+                "self",
+                "cannot replace base-level pixels on a texture with supplied mip data",
+            )
+            .into();
         }
         // SAFETY: This texture tracks the layout of its full image. Engine work on it uses
         // the graphics queue, and the update synchronizes prior uses there before returning

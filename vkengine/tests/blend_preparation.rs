@@ -75,14 +75,22 @@ fn blended_draws_require_preparation_for_the_frame_and_renderer() -> Result<(), 
     assert!(engine.submit_draw_commands([empty, draw])?);
     assert!(matches!(
         blend.render(&engine, [&*mesh], &cube, &cube, &lut),
-        Err(VkError::InvalidArgument("blended mesh was not prepared for the current frame"))
+        Err(VkError::InvalidArgument {
+            operation: "BlendRenderer::render",
+            argument: "meshes",
+            ..
+        })
     ));
 
     mesh.render(&engine, &cube, &cube, &lut)?;
     std::mem::swap(&mut mesh.renderer, &mut other.renderer);
     assert!(matches!(
         blend.render(&engine, [&*mesh], &cube, &cube, &lut),
-        Err(VkError::InvalidArgument("blended mesh was not prepared for the current frame"))
+        Err(VkError::InvalidArgument {
+            operation: "BlendRenderer::render",
+            argument: "meshes",
+            ..
+        })
     ));
     std::mem::swap(&mut mesh.renderer, &mut other.renderer);
     assert!(blend.render(&engine, [&*mesh], &cube, &cube, &lut)?.is_some());
@@ -90,7 +98,11 @@ fn blended_draws_require_preparation_for_the_frame_and_renderer() -> Result<(), 
     engine.set_vsync(!engine.is_vsync_on())?;
     assert!(matches!(
         blend.render(&engine, [&*mesh], &cube, &cube, &lut),
-        Err(VkError::InvalidArgument("blended mesh was not prepared for the current frame"))
+        Err(VkError::InvalidArgument {
+            operation: "BlendRenderer::render",
+            argument: "meshes",
+            ..
+        })
     ));
     Ok(())
 }

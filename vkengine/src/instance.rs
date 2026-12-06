@@ -64,7 +64,7 @@ impl VulkanInstance {
             .map(|layer| layer.layer_name_as_c_str().unwrap_or_default())
             .any(|name| name == VALIDATION_LAYER)
             .then_some(())
-            .ok_or(VkError::EngineError("Validation layers requested but not available"))
+            .ok_or(VkError::ValidationLayerUnavailable)
     }
 
     fn create_instance<W: HasDisplayHandle>(
@@ -161,17 +161,12 @@ impl VulkanInstance {
             .filter(|result| !matches!(result, Err(VkError::UnsuitableDevice)))
             .collect::<Result<Vec<_>, _>>()?;
 
-        if selection.is_empty() {
-            dev_infos
-                .into_iter()
-                .max_by(|a, b| a.dev_type.cmp(&b.dev_type))
-                .ok_or(VkError::EngineError("Failed to find a suitable GPU"))
+        let selected = if selection.is_empty() {
+            dev_infos.into_iter().max_by(|a, b| a.dev_type.cmp(&b.dev_type))
         } else {
-            dev_infos
-                .into_iter()
-                .find(|dev| selection.matches(dev))
-                .ok_or(VkError::EngineError("Failed to find a suitable GPU matching the selection"))
-        }
+            dev_infos.into_iter().find(|dev| selection.matches(dev))
+        };
+        selected.ok_or(VkError::NoSuitableDevice)
     }
 
     fn query_device_feature_support(&self, phys_dev: vk::PhysicalDevice, surface: vk::SurfaceKHR) -> VulkanResult<DeviceInfo> {
@@ -331,7 +326,10 @@ impl VulkanInstance {
                 .describe_err("Failed to get surface present modes")?
         };
         if surf_formats.is_empty() || present_modes.is_empty() {
-            return Err(VkError::EngineError("Device has incomplete surface capabilities"));
+            return Err(VkError::IncompleteSurfaceCapabilities {
+                has_formats: !surf_formats.is_empty(),
+                has_present_modes: !present_modes.is_empty(),
+            });
         }
 
         Ok(SurfaceInfo {

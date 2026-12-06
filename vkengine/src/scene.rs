@@ -263,7 +263,7 @@ impl SceneRenderer {
 
     pub fn scene_id(&self, model: ModelId, index: usize) -> VulkanResult<SceneId> {
         if index >= self.scenes(model)?.len() {
-            return Err(VkError::InvalidArgument("unknown scene index"));
+            return Err(VkError::invalid_argument("SceneRenderer::scene_id", "index", "unknown scene index"));
         }
         Ok(SceneId { model, index })
     }
@@ -271,7 +271,7 @@ impl SceneRenderer {
     pub fn scene(&self, scene: SceneId) -> VulkanResult<&Scene> {
         self.scenes(scene.model)?
             .get(scene.index)
-            .ok_or(VkError::InvalidArgument("unknown scene index"))
+            .ok_or(VkError::invalid_argument("SceneRenderer::scene", "scene", "unknown scene index"))
     }
 
     /// Place instances of the source scene's original meshes in the destination.
@@ -295,14 +295,17 @@ impl SceneRenderer {
     pub fn place_mesh(&mut self, destination: SceneId, source: ModelId, mesh: MeshId, transform: Affine3A) -> VulkanResult<PlacementId> {
         self.scene(destination)?;
         if !transform.is_finite() {
-            return Err(VkError::InvalidArgument("non-finite placement transform"));
+            return Err(VkError::invalid_argument(
+                "SceneRenderer::place_mesh",
+                "transform",
+                "must be finite",
+            ));
         }
-        let asset = self
-            .model(source)?
-            .assets
-            .meshes
-            .get(mesh.0)
-            .ok_or(VkError::InvalidArgument("unknown mesh index"))?;
+        let asset = self.model(source)?.assets.meshes.get(mesh.0).ok_or(VkError::invalid_argument(
+            "SceneRenderer::place_mesh",
+            "mesh",
+            "unknown mesh index",
+        ))?;
         let name = asset.name.clone().unwrap_or_else(|| format!("Mesh {}", mesh.0));
         let instance = SceneMesh::new(&self.engine, Arc::clone(asset), transform, name, true)?;
         self.append_placement(destination, vec![Affine3A::IDENTITY], vec![instance])
@@ -367,9 +370,15 @@ impl SceneRenderer {
 
     fn model(&self, model: ModelId) -> VulkanResult<&RegisteredModel> {
         if model.renderer != self.id {
-            return Err(VkError::InvalidArgument("model belongs to another renderer"));
+            return Err(VkError::invalid_argument(
+                "SceneRenderer::model",
+                "model",
+                "belongs to another renderer",
+            ));
         }
-        self.models.get(model.index).ok_or(VkError::InvalidArgument("unknown model index"))
+        self.models
+            .get(model.index)
+            .ok_or(VkError::invalid_argument("SceneRenderer::model", "model", "unknown model index"))
     }
 
     pub fn load_environment(&mut self, path: impl AsRef<Path>, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
@@ -468,14 +477,24 @@ impl SceneRenderer {
     ) -> VulkanResult<FrameOutcome> {
         self.scene(frame.scene)?;
         let environment = match frame.environment {
-            Some(id) if id.renderer != self.id => return Err(VkError::InvalidArgument("environment belongs to another renderer")),
+            Some(id) if id.renderer != self.id => {
+                return Err(VkError::invalid_argument(
+                    "SceneRenderer::render_with_compute",
+                    "frame.environment",
+                    "belongs to another renderer",
+                ));
+            }
             Some(id) => Some(&self.environments[id.index]),
             None => None,
         };
         let (clear_color, skybox_view) = match frame.background {
             Background::Clear(color) => (Some(color), None),
             Background::Skybox(view) => {
-                let env = environment.ok_or(VkError::InvalidArgument("a skybox requires an environment"))?;
+                let env = environment.ok_or(VkError::invalid_argument(
+                    "SceneRenderer::render_with_compute",
+                    "frame.environment",
+                    "a skybox requires an environment",
+                ))?;
                 let view = match view {
                     SkyboxView::Environment { lod } => (&env.skybox, lod),
                     SkyboxView::Irradiance => (&env.irradiance, 0.0),

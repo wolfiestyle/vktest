@@ -83,18 +83,21 @@ impl PipelineLayoutInfo {
     /// The live layout and actively recording command buffer must belong to `device`.
     /// The caller must hold exclusive host access to the command buffer and pool.
     pub(crate) unsafe fn push_constant_block<T: bytemuck::NoUninit>(
-        &self, device: &VulkanDevice, commands: vk::CommandBuffer, value: &T,
+        &self, device: &VulkanDevice, commands: vk::CommandBuffer, value: &T, operation: &'static str,
     ) -> VulkanResult<()> {
         let updates = &self.push_constant_updates;
-        let (first, last) = updates
-            .first()
-            .zip(updates.last())
-            .ok_or(VkError::InvalidArgument("the bound pipeline has no push constant ranges"))?;
+        let (first, last) = updates.first().zip(updates.last()).ok_or(VkError::invalid_argument(
+            operation,
+            "self",
+            "the bound pipeline has no push constant ranges",
+        ))?;
         let bytes = bytemuck::bytes_of(value);
         let block_size = (last.offset + last.size - first.offset) as usize;
         if bytes.len() != block_size {
-            return Err(VkError::InvalidArgument(
-                "push constant value size does not match the pipeline block",
+            return Err(VkError::invalid_argument(
+                operation,
+                "value",
+                "size does not match the pipeline block",
             ));
         }
         for update in updates.iter() {

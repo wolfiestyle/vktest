@@ -71,8 +71,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let scene = renderer.scene(cur_scene)?;
     let mut camera_index = args.camera.map_or(0, |number| (number - 1) as usize);
     let initial_camera = if args.camera.is_some() {
-        scene.cameras.get(camera_index).copied().ok_or(VkError::InvalidArgument(
-            "--camera does not identify a camera in the selected scene",
+        scene.cameras.get(camera_index).copied().ok_or(VkError::invalid_argument(
+            "camera selection",
+            "--camera",
+            "does not identify a camera in the selected scene",
         ))?
     } else {
         renderer.initial_camera(cur_scene)?
@@ -392,7 +394,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn load_model(path: &Path, label: impl Display, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
     let gltf = GltfData::from_file(path)?;
     if gltf.scenes.is_empty() {
-        return Err(VkError::EngineError("glTF model has no scenes"));
+        return Err(VkError::GltfNoScenes);
     }
     println!(
         "{label}: meshes: {} images: {}, materials: {} cameras: {}, lights: {}",

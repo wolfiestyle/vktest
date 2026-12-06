@@ -96,8 +96,10 @@ impl Arguments {
             .camera_direction
             .or_else(|| self.camera_target.map(|target| target - camera.position))
         {
-            let direction = direction.try_normalize().ok_or(VkError::InvalidArgument(
-                "Camera direction must be nonzero and finite, and target must differ from position",
+            let direction = direction.try_normalize().ok_or(VkError::invalid_argument(
+                "Args::configure_camera",
+                "camera_direction / camera_target",
+                "camera direction must be nonzero and finite, and target must differ from position",
             ))?;
             let pitch = direction.y.clamp(-1.0, 1.0).asin();
             let yaw = (-direction.x).atan2(-direction.z);
@@ -105,7 +107,11 @@ impl Arguments {
         }
         if let Some(degrees) = self.camera_fov {
             let CameraProjection::Perspective { fov, .. } = &mut camera.projection else {
-                return Err(VkError::InvalidArgument("--camera-fov requires a perspective camera"));
+                return Err(VkError::invalid_argument(
+                    "Args::configure_camera",
+                    "camera_fov",
+                    "requires a perspective camera",
+                ));
             };
             *fov = degrees.to_radians();
         }

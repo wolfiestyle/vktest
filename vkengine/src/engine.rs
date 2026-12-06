@@ -296,11 +296,11 @@ impl VulkanEngine {
 
     fn checked_msaa_samples(samples: u32, supported: vk::SampleCountFlags) -> VulkanResult<vk::SampleCountFlags> {
         if !samples.is_power_of_two() {
-            return VkError::InvalidArgument("Sample count is not power of two").into();
+            return VkError::invalid_argument("MSAA configuration", "samples", "must be a power of two").into();
         }
         let samples = vk::SampleCountFlags::from_raw(samples);
         if !supported.contains(samples) {
-            return VkError::InvalidArgument("Unsupported sample count").into();
+            return VkError::invalid_argument("MSAA configuration", "samples", "sample count is unsupported by the device").into();
         }
         Ok(samples)
     }
@@ -601,11 +601,19 @@ impl VulkanEngine {
         }
         let draw_cmds: Vec<_> = draw_commands.into_iter().collect();
         if draw_cmds.iter().any(|draw| draw.swapchain_generation != self.swapchain_generation) {
-            return Err(VkError::InvalidArgument("draw was recorded for a different engine or swapchain"));
+            return Err(VkError::invalid_argument(
+                "VulkanEngine::submit_frame_with_compute",
+                "draw_commands",
+                "draw was recorded for a different engine or swapchain",
+            ));
         }
         let compute_passes: Vec<_> = compute_passes.into_iter().collect();
         if compute_passes.iter().any(|pass| !Arc::ptr_eq(pass.device(), self.device())) {
-            return Err(VkError::InvalidArgument("compute pass belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "VulkanEngine::submit_frame_with_compute",
+                "compute_passes",
+                "compute pass belongs to another device",
+            ));
         }
         let frame_idx = (self.current_frame % self.frame_state.len() as u64) as usize;
         let frame = &self.frame_state[frame_idx];
@@ -820,19 +828,23 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     // SAFETY: The recorder has no bound pipeline, so it rejects the call before using the writes.
     assert!(matches!(
         unsafe { recording.push_descriptor_set(0, &[]) },
-        Err(VkError::InvalidArgument("bind a graphics pipeline before pushing descriptors"))
+        Err(VkError::InvalidArgument {
+            operation: "RecordingDrawCommands::push_descriptor_set",
+            argument: "self",
+            ..
+        })
     ));
     assert!(matches!(
         recording.bind_vertex_buffer(&indices, 0, 0),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
     assert!(matches!(
         recording.bind_vertex_buffer(&vertices, u32::MAX, 0),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
     assert!(matches!(
         recording.bind_index_buffer(&indices, 1, vk::IndexType::UINT32),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
     recording.bind_pipeline(&pipeline)?;
     recording.bind_pipeline(&next_pipeline)?;
@@ -856,15 +868,15 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let mut foreign_recording = other_ring.begin_draw(&other_engine)?;
     assert!(matches!(
         foreign_recording.bind_pipeline(&pipeline),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
     assert!(matches!(
         foreign_recording.bind_vertex_buffer(&vertices, 0, 0),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
     assert!(matches!(
         foreign_recording.bind_index_buffer(&indices, 0, vk::IndexType::UINT32),
-        Err(VkError::InvalidArgument(_))
+        Err(VkError::InvalidArgument { .. })
     ));
     assert!(foreign_recording.resources.is_empty());
     drop(foreign_recording);
@@ -965,7 +977,11 @@ impl CmdBufferRing {
     fn reset_secondary_slot(&mut self, engine: &VulkanEngine) -> VulkanResult<&mut Arc<CommandSlot>> {
         let index = (engine.current_frame % self.slots.len() as u64) as usize;
         if !Arc::ptr_eq(self.slots[index].pool.device(), engine.device()) {
-            return Err(VkError::InvalidArgument("command pool belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "secondary draw recording",
+                "engine",
+                "must use the same device as the command pool",
+            ));
         }
         // A caller can hold an unsubmitted pass across ring wrap, or record twice in one frame.
         if Arc::strong_count(&self.slots[index]) != 1 {
@@ -984,7 +1000,11 @@ impl CmdBufferRing {
     /// all host access to this pool, including recording through previously obtained handles.
     pub unsafe fn get_current_buffer(&mut self, engine: &VulkanEngine) -> VulkanResult<vk::CommandBuffer> {
         if !Arc::ptr_eq(self.slots[0].pool.device(), engine.device()) {
-            return Err(VkError::InvalidArgument("command pool belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "CmdBufferRing::get_current_buffer",
+                "engine",
+                "must use the same device as the command pool",
+            ));
         }
         let cmd_buffer = self[engine.current_frame];
         unsafe { engine.device.reset_command_buffer(cmd_buffer, Default::default())? };
@@ -1144,10 +1164,18 @@ impl RecordingDrawCommands<'_> {
     /// Binds a graphics pipeline from this device and retains it through GPU completion.
     pub fn bind_pipeline(&mut self, pipeline: &Arc<Pipeline>) -> VulkanResult<()> {
         if !Arc::ptr_eq(self.slot.pool.device(), pipeline.handle().device()) {
-            return Err(VkError::InvalidArgument("pipeline belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_pipeline",
+                "pipeline",
+                "belongs to another device",
+            ));
         }
         if pipeline.bind_point != vk::PipelineBindPoint::GRAPHICS {
-            return Err(VkError::InvalidArgument("secondary draws require a graphics pipeline"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_pipeline",
+                "pipeline",
+                "secondary draws require a graphics pipeline",
+            ));
         }
         if let Some(previous) = self.bound_pipeline.replace(pipeline.clone()) {
             self.keep_alive(previous);
@@ -1166,12 +1194,17 @@ impl RecordingDrawCommands<'_> {
     /// `vkCmdBindDescriptorSets`. Retain the sets, their pools, and referenced resources
     /// through GPU completion and synchronize their use.
     pub unsafe fn bind_descriptor_sets(&mut self, first_set: u32, sets: &[vk::DescriptorSet], dynamic_offsets: &[u32]) -> VulkanResult<()> {
-        let pipeline = self
-            .bound_pipeline
-            .as_ref()
-            .ok_or(VkError::InvalidArgument("bind a graphics pipeline before binding descriptor sets"))?;
+        let pipeline = self.bound_pipeline.as_ref().ok_or(VkError::invalid_argument(
+            "RecordingDrawCommands::bind_descriptor_sets",
+            "self",
+            "bind a graphics pipeline before binding descriptor sets",
+        ))?;
         if sets.is_empty() {
-            return Err(VkError::InvalidArgument("descriptor sets must not be empty"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_descriptor_sets",
+                "sets",
+                "must not be empty",
+            ));
         }
         // SAFETY: The active recorder retains the pipeline and its layout. The caller
         // supplies compatible sets and offsets and retains their resources.
@@ -1190,12 +1223,17 @@ impl RecordingDrawCommands<'_> {
     /// `vkCmdPushDescriptorSetKHR`. Retain the referenced resources through GPU completion
     /// and synchronize their use.
     pub unsafe fn push_descriptor_set(&mut self, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> VulkanResult<()> {
-        let pipeline = self
-            .bound_pipeline
-            .as_ref()
-            .ok_or(VkError::InvalidArgument("bind a graphics pipeline before pushing descriptors"))?;
+        let pipeline = self.bound_pipeline.as_ref().ok_or(VkError::invalid_argument(
+            "RecordingDrawCommands::push_descriptor_set",
+            "self",
+            "bind a graphics pipeline before pushing descriptors",
+        ))?;
         if writes.is_empty() {
-            return Err(VkError::InvalidArgument("push descriptor writes must not be empty"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::push_descriptor_set",
+                "writes",
+                "must not be empty",
+            ));
         }
         // SAFETY: The recorder owns the active recording and retains the pipeline. The caller
         // supplies valid writes and retains the descriptor resources.
@@ -1211,15 +1249,19 @@ impl RecordingDrawCommands<'_> {
     /// The value's first byte corresponds to the lowest declared offset. Include explicit
     /// padding for gaps between ranges, which are skipped when recording updates.
     pub fn push_constant_block<T: bytemuck::NoUninit>(&mut self, value: &T) -> VulkanResult<()> {
-        let pipeline = self
-            .bound_pipeline
-            .as_ref()
-            .ok_or(VkError::InvalidArgument("bind a graphics pipeline before pushing constants"))?;
+        let pipeline = self.bound_pipeline.as_ref().ok_or(VkError::invalid_argument(
+            "RecordingDrawCommands::push_constant_block",
+            "self",
+            "bind a graphics pipeline before pushing constants",
+        ))?;
         // SAFETY: The recorder owns the active recording and retains the bound pipeline.
         unsafe {
-            pipeline
-                .layout_info()
-                .push_constant_block(self.slot.pool.device(), self.slot.buffer, value)
+            pipeline.layout_info().push_constant_block(
+                self.slot.pool.device(),
+                self.slot.buffer,
+                value,
+                "RecordingDrawCommands::push_constant_block",
+            )
         }
     }
 
@@ -1227,13 +1269,25 @@ impl RecordingDrawCommands<'_> {
     pub fn bind_vertex_buffer(&mut self, buffer: &Arc<VkBuffer>, binding: u32, offset: vk::DeviceSize) -> VulkanResult<()> {
         let device = self.slot.pool.device();
         if !Arc::ptr_eq(device, buffer.device()) {
-            return Err(VkError::InvalidArgument("vertex buffer belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_vertex_buffer",
+                "buffer",
+                "belongs to another device",
+            ));
         }
         if !buffer.props().usage.contains(vk::BufferUsageFlags::VERTEX_BUFFER) {
-            return Err(VkError::InvalidArgument("buffer lacks vertex buffer usage"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_vertex_buffer",
+                "buffer",
+                "lacks vertex buffer usage",
+            ));
         }
         if binding >= device.dev_info().max_vertex_input_bindings || offset >= buffer.size() {
-            return Err(VkError::InvalidArgument("vertex buffer binding or offset is out of range"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_vertex_buffer",
+                "binding / offset",
+                "is out of range",
+            ));
         }
         self.keep_alive(buffer.clone());
         // SAFETY: The guard exclusively owns the active recording. The buffer device, usage,
@@ -1245,18 +1299,36 @@ impl RecordingDrawCommands<'_> {
     /// Binds a buffer of 16-bit or 32-bit indices from this device and retains it through GPU completion.
     pub fn bind_index_buffer(&mut self, buffer: &Arc<VkBuffer>, offset: vk::DeviceSize, index_type: vk::IndexType) -> VulkanResult<()> {
         if !Arc::ptr_eq(self.slot.pool.device(), buffer.device()) {
-            return Err(VkError::InvalidArgument("index buffer belongs to another device"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_index_buffer",
+                "buffer",
+                "belongs to another device",
+            ));
         }
         if !buffer.props().usage.contains(vk::BufferUsageFlags::INDEX_BUFFER) {
-            return Err(VkError::InvalidArgument("buffer lacks index buffer usage"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_index_buffer",
+                "buffer",
+                "lacks index buffer usage",
+            ));
         }
         let index_size = match index_type {
             vk::IndexType::UINT16 => 2,
             vk::IndexType::UINT32 => 4,
-            _ => return Err(VkError::InvalidArgument("unsupported index type")),
+            _ => {
+                return Err(VkError::invalid_argument(
+                    "RecordingDrawCommands::bind_index_buffer",
+                    "index_type",
+                    "unsupported index type",
+                ));
+            }
         };
         if offset >= buffer.size() || !buffer.index_offset_is_aligned(offset, index_size) {
-            return Err(VkError::InvalidArgument("index buffer offset is out of range or misaligned"));
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_index_buffer",
+                "offset",
+                "is out of range or misaligned",
+            ));
         }
         self.keep_alive(buffer.clone());
         // SAFETY: The guard exclusively owns the active recording. The buffer device, usage,
@@ -1533,7 +1605,11 @@ impl SamplerOptions {
                 )
             })
         {
-            return Err(VkError::InvalidArgument("unsupported sampler options"));
+            return Err(VkError::invalid_argument(
+                "SamplerOptions::create_sampler",
+                "self",
+                "unsupported sampler options",
+            ));
         }
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(self.mag_filter)

@@ -140,14 +140,25 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
         unsafe {
             assert!(matches!(
                 commands.push_descriptor_set(0, &[write]),
-                Err(VkError::InvalidArgument(_))
+                Err(VkError::InvalidArgument { .. })
             ));
             assert!(matches!(
                 commands.bind_descriptor_sets(1, &[input_set], &[input_offset]),
-                Err(VkError::InvalidArgument("bind a compute pipeline before binding descriptor sets"))
+                Err(VkError::InvalidArgument {
+                    operation: "ComputeCommands::bind_descriptor_sets",
+                    argument: "self",
+                    ..
+                })
             ));
             commands.bind_pipeline(&pipeline)?;
-            assert!(matches!(commands.push_constant_block(&1_u64), Err(VkError::InvalidArgument(_))));
+            assert!(matches!(
+                commands.push_constant_block(&1_u64),
+                Err(VkError::InvalidArgument {
+                    operation: "ComputeCommands::push_constant_block",
+                    argument: "value",
+                    ..
+                })
+            ));
             commands.push_constant_block(&1_u32)?;
             commands.push_descriptor_set(0, &[write])?;
             commands.bind_descriptor_sets(1, &[input_set], &[input_offset])?;
