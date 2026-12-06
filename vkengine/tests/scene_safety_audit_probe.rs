@@ -1,6 +1,5 @@
 #![cfg(feature = "gltf")]
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use vkengine::VkError;
 use vkengine::gltf::import::{GltfData, ImageData, ImportError, NodeId};
 use vkengine::model::{ModelData, ModelError, TextureId};
@@ -83,15 +82,25 @@ fn integer_texture_model() -> ModelData {
 #[test]
 #[ignore = "requires Vulkan and a window"]
 #[allow(deprecated)]
-fn check_safe_renderer_entry_points() -> Result<(), Box<dyn std::error::Error>> {
+fn renderer_rejects_invalid_application_names_and_material_textures() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use vkengine::scene::SceneRenderer;
     use winit::{event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows as _, window::Window};
 
     let events = EventLoop::builder().with_any_thread(true).build()?;
     let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
-    assert!(catch_unwind(AssertUnwindSafe(|| SceneRenderer::new(window.clone(), "invalid\0name", Default::default()))).is_err());
+    assert!(matches!(
+        SceneRenderer::new(window.clone(), "invalid\0name", Default::default()),
+        Err(VkError::InvalidArgument {
+            operation: "VulkanEngine::new",
+            argument: "app_name",
+            ..
+        })
+    ));
     let mut renderer = SceneRenderer::new(window, "scene safety audit", Default::default())?;
-    renderer.upload_model(&integer_texture_model())?;
+    assert!(matches!(
+        renderer.upload_model(&integer_texture_model()),
+        Err(VkError::Model(ModelError::Texture { texture: TextureId(0), .. }))
+    ));
     Ok(())
 }

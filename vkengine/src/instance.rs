@@ -32,11 +32,12 @@ pub(crate) struct VulkanInstance {
 
 impl VulkanInstance {
     pub fn new<W: HasDisplayHandle>(window: &W, app_name: &str) -> VulkanResult<Self> {
+        let app_name = CString::new(app_name)
+            .map_err(|_| VkError::invalid_argument("VulkanEngine::new", "app_name", "must not contain a NUL byte"))?;
         let entry = unsafe { ash::Entry::load()? };
         if VALIDATION_ENABLED {
             Self::check_validation_support(&entry)?;
         }
-        let app_name = CString::new(app_name).unwrap();
         let engine_name = CString::new(env!("CARGO_PKG_NAME")).unwrap();
         let (instance, _debug_utils_enabled) = Self::create_instance(&entry, window, &app_name, &engine_name)?;
         let surface_utils = khr::surface::Instance::new(&entry, &instance);
