@@ -1,7 +1,43 @@
 use crate::types::*;
 use base64::engine::{Engine, general_purpose::STANDARD as BASE64};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, File};
 use std::borrow::Cow;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Component, Path};
+
+pub(crate) struct ModelDirectory<'a> {
+    dir: Dir,
+    path: &'a Path,
+}
+
+impl<'a> ModelDirectory<'a> {
+    pub(crate) fn open(path: &'a Path) -> ImportResult<Self> {
+        // A model in the current directory can have an empty parent path.
+        let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+        let dir = Dir::open_ambient_dir(path, ambient_authority()).map_err(|err| ImportError::Io(err, path.into()))?;
+        Ok(Self { dir, path })
+    }
+
+    pub(crate) fn open_file(&self, path: &Path) -> ImportResult<File> {
+        if path
+            .components()
+            .any(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+        {
+            return Err(ImportError::PathOutsideModel(path.into()));
+        }
+        // Resolve and open relative to the retained directory handle. Reading
+        // from the returned file avoids reopening a separately checked path.
+        self.dir.open(path).map_err(|err| {
+            // cap-std reports containment failures as a synthetic PermissionDenied.
+            if err.kind() == io::ErrorKind::PermissionDenied && err.raw_os_error().is_none() {
+                ImportError::PathOutsideModel(path.into())
+            } else {
+                ImportError::Io(err, self.path.join(path))
+            }
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Uri<'a> {
@@ -36,37 +72,22 @@ impl<'a> Uri<'a> {
         }
     }
 
-    pub fn read_contents(&self, base_path: Option<&Path>) -> ImportResult<Vec<u8>> {
+    pub fn read_contents(&self, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Vec<u8>> {
         match self {
             Self::Data(_, Encoding::Base64, data) => BASE64.decode(data).map_err(ImportError::Base64),
             Self::Data(_, Encoding::UrlEnc, data) => Ok(urlencoding::decode_binary(data.as_bytes()).into_owned()),
             Self::Relative(path) => {
-                let base_path = base_path.ok_or_else(|| ImportError::ExternalFile(path.to_string().into()))?;
-                let path = resolve_within(base_path, Path::new(&**path))?;
-                std::fs::read(&path).map_err(|err| ImportError::Io(err, path))
+                let directory = directory.ok_or_else(|| ImportError::ExternalFile(path.to_string().into()))?;
+                let path = Path::new(&**path);
+                let mut file = directory.open_file(path)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|err| ImportError::Io(err, directory.path.join(path)))?;
+                Ok(bytes)
             }
             Self::Other(uri) => Err(ImportError::UnsupportedUri(uri.to_string())),
         }
     }
-}
-
-/// Resolve a relative URI path against the model directory. Untrusted files must
-/// not read outside it, through absolute paths, `..` segments or symlinks.
-fn resolve_within(base_path: &Path, path: &Path) -> ImportResult<std::path::PathBuf> {
-    use std::path::Component;
-
-    if path.components().any(|part| matches!(part, Component::Prefix(_) | Component::RootDir)) {
-        return Err(ImportError::PathOutsideModel(path.into()));
-    }
-    // A model file in the current directory has an empty parent path.
-    let base_path = if base_path.as_os_str().is_empty() { Path::new(".") } else { base_path };
-    let joined = base_path.join(path);
-    let canonicalize = |path: &Path| path.canonicalize().map_err(|err| ImportError::Io(err, path.into()));
-    let resolved = canonicalize(&joined)?;
-    if !resolved.starts_with(canonicalize(base_path)?) {
-        return Err(ImportError::PathOutsideModel(path.into()));
-    }
-    Ok(resolved)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,7 +121,8 @@ mod tests {
         }
 
         fn read(&self, uri: &str) -> ImportResult<Vec<u8>> {
-            Uri::parse(uri)?.read_contents(Some(&self.model()))
+            let path = self.model();
+            Uri::parse(uri)?.read_contents(Some(&ModelDirectory::open(&path)?))
         }
     }
 
@@ -144,8 +166,29 @@ mod tests {
     }
 
     #[test]
+    fn keeps_external_reads_bound_to_the_open_model_directory() {
+        let layout = Layout::new("directory-handle");
+        let path = layout.model();
+        let directory = ModelDirectory::open(&path).unwrap();
+        match std::fs::rename(&path, layout.root.join("renamed-model")) {
+            Ok(()) => {
+                std::fs::create_dir_all(path.join("textures")).unwrap();
+                std::fs::write(path.join("textures/inside.bin"), b"replacement").unwrap();
+            }
+            // On Windows the directory handle can prevent the rename.
+            #[cfg(windows)]
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(32) => {}
+            Err(err) => panic!("renaming the model directory failed: {err}"),
+        }
+
+        let uri = Uri::parse("textures/inside.bin").unwrap();
+        assert_eq!(uri.read_contents(Some(&directory)).unwrap(), b"inside");
+    }
+
+    #[test]
     fn resolves_an_empty_parent_as_the_current_directory() {
-        let path = resolve_within(Path::new(""), Path::new("Cargo.toml")).unwrap();
-        assert_eq!(path, Path::new("Cargo.toml").canonicalize().unwrap());
+        let directory = ModelDirectory::open(Path::new("")).unwrap();
+        let uri = Uri::parse("Cargo.toml").unwrap();
+        assert_eq!(uri.read_contents(Some(&directory)).unwrap(), std::fs::read("Cargo.toml").unwrap());
     }
 }

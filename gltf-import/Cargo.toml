@@ -9,6 +9,7 @@ gltf = { workspace = true, features = ["KHR_lights_punctual", "KHR_materials_unl
 image = { workspace = true }
 urlencoding = { workspace = true }
 base64 = { workspace = true }
+cap-std = "4.0.3"
 glam = { workspace = true }
 bevy_mikktspace = { workspace = true }
 thiserror = { workspace = true }

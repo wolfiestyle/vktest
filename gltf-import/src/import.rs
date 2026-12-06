@@ -2,13 +2,12 @@ use crate::material::{ImageId, Material, MaterialId, Texture, TextureInfo};
 use crate::mesh::{MeshData, MeshId};
 use crate::scene::{Camera, CameraId, Light, LightId, Node, NodeId, Scene};
 use crate::types::*;
-use crate::uri::Uri;
+use crate::uri::{ModelDirectory, Uri};
 use gltf::Document;
 use image::{DynamicImage, ImageFormat};
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::ops;
 use std::path::Path;
 use std::sync::Arc;
@@ -30,10 +29,16 @@ pub struct GltfData {
 impl GltfData {
     pub fn from_file(path: impl AsRef<Path>) -> ImportResult<Self> {
         let path = path.as_ref();
-        let base_path = path.parent().unwrap_or_else(|| Path::new("."));
-        let file = File::open(path).map_err(|err| ImportError::Io(err, path.into()))?;
+        let name = path.file_name().ok_or_else(|| {
+            ImportError::Io(
+                io::Error::new(io::ErrorKind::InvalidInput, "expected a model filename"),
+                path.into(),
+            )
+        })?;
+        let directory = ModelDirectory::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        let file = directory.open_file(Path::new(name))?;
         let gltf = gltf::Gltf::from_reader(BufReader::new(file))?;
-        Self::import_gltf(gltf, Some(base_path))
+        Self::import_gltf(gltf, Some(&directory))
     }
 
     pub fn from_memory(bytes: &[u8]) -> ImportResult<Self> {
@@ -41,7 +46,7 @@ impl GltfData {
         Self::import_gltf(gltf, None)
     }
 
-    fn import_gltf(gltf: gltf::Gltf, base_path: Option<&Path>) -> ImportResult<Self> {
+    fn import_gltf(gltf: gltf::Gltf, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Self> {
         // allow_empty_texture also admits DDS, which the importer does not implement.
         if gltf.document.extensions_required().any(|ext| ext == "MSFT_texture_dds") {
             return Err(ImportError::UnsupportedExtension("MSFT_texture_dds".into()));
@@ -52,8 +57,8 @@ impl GltfData {
             .textures()
             .map(|texture| Texture::from_gltf(texture, image_count))
             .collect::<ImportResult<_>>()?;
-        let buffers = BufferData::import_buffers(&gltf.document, gltf.blob, base_path)?;
-        let images = Image::import_images(&gltf.document, &buffers, base_path);
+        let buffers = BufferData::import_buffers(&gltf.document, gltf.blob, directory)?;
+        let images = Image::import_images(&gltf.document, &buffers, directory);
         let materials = gltf
             .document
             .materials()
@@ -227,14 +232,14 @@ pub struct BufferData {
 }
 
 impl BufferData {
-    fn import_buffers(document: &Document, mut blob: Option<Vec<u8>>, base_path: Option<&Path>) -> ImportResult<Vec<Self>> {
+    fn import_buffers(document: &Document, mut blob: Option<Vec<u8>>, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Vec<Self>> {
         use gltf::buffer::Source;
 
         document
             .buffers()
             .map(|buffer| {
                 let data = match buffer.source() {
-                    Source::Uri(uri) => Uri::parse(uri)?.read_contents(base_path)?,
+                    Source::Uri(uri) => Uri::parse(uri)?.read_contents(directory)?,
                     Source::Bin => blob.take().ok_or(ImportError::MissingBlob)?,
                 };
                 if data.len() < buffer.length() {
@@ -276,13 +281,13 @@ pub struct Image {
 }
 
 impl Image {
-    fn import_images(document: &Document, buffers: &[BufferData], base_path: Option<&Path>) -> Vec<Self> {
+    fn import_images(document: &Document, buffers: &[BufferData], directory: Option<&ModelDirectory<'_>>) -> Vec<Self> {
         std::thread::scope(|scope| {
             let threads: Vec<_> = document
                 .images()
                 .map(|image_src| {
                     scope.spawn(move || {
-                        let (data, mime_type) = ImageData::load(&image_src, buffers, base_path);
+                        let (data, mime_type) = ImageData::load(&image_src, buffers, directory);
                         Image {
                             data,
                             mime_type,
@@ -307,7 +312,7 @@ pub enum ImageData {
 }
 
 impl ImageData {
-    fn load(image_src: &gltf::image::Image, buffers: &[BufferData], base_path: Option<&Path>) -> (Self, Option<String>) {
+    fn load(image_src: &gltf::image::Image, buffers: &[BufferData], directory: Option<&ModelDirectory<'_>>) -> (Self, Option<String>) {
         use gltf::image::Source;
 
         match image_src.source() {
@@ -317,7 +322,7 @@ impl ImageData {
                     Err(err) => return (Self::Missing(err.into()), None),
                 };
                 let mtype = mime_type.or_else(|| uri.media_type());
-                match uri.read_contents(base_path) {
+                match uri.read_contents(directory) {
                     Ok(data) => Self::decode(mtype, data.into()),
                     Err(ImportError::UnsupportedUri(uri)) => (Self::Uri(uri), mtype.map(str::to_string)),
                     Err(err) => (Self::Missing(err.into()), mtype.map(str::to_string)),
