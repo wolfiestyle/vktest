@@ -1,6 +1,7 @@
 // Match PackedUvSets and PackedExtensionUvSets in renderer.rs.
 const int UV_BITS = 6;
 const int TRANSMISSION_UV_SLOT = 0;
+const int THICKNESS_UV_SLOT = 1;
 const int INLINE_UVS = 2;
 
 // Match the mesh vertex input layout in vertex.rs.
@@ -34,6 +35,7 @@ layout(set = 1, binding = 5, std140) uniform MaterialUvTransforms {
     UvTransform emissive;
     UvTransform occlusion;
     UvTransform transmission;
+    UvTransform thickness;
 } uv_transforms;
 
 layout(set = 0, binding = 5, std430) readonly buffer ExtraUvBuffer {

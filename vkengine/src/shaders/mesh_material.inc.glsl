@@ -5,6 +5,7 @@ const uint UNLIT_BASE_COLOR_ONLY = 1u << 1;
 layout(push_constant) uniform PushConstants {
     vec4 base_color;
     vec4 base_pbr;
+    vec4 volume_attenuation;
     vec3 emissive;
     uint uv_sets;
     uint shading_flags;
@@ -16,6 +17,7 @@ layout(push_constant) uniform PushConstants {
     uint extension_uv_sets;
     float transmission_lod_bias;
     float ior;
+    float thickness_factor;
 } material;
 
 bool normalMapEnabled() {

@@ -152,6 +152,7 @@ pub struct PrimitiveUvs {
     pub emissive: u8,
     pub occlusion: u8,
     pub transmission: u8,
+    pub thickness: u8,
     /// Starting pair in `MeshData::extra_uvs` for the first vertex of this primitive.
     pub extra_offset: u32,
     /// Extra UV pairs per vertex, after the two inline sets.
@@ -183,6 +184,11 @@ pub struct MaterialDesc {
     pub transmission_factor: f32,
     /// Dielectric index of refraction. Zero selects glTF's legacy full-reflection mode.
     pub ior: f32,
+    /// Volume thickness in mesh coordinates. Zero selects thin-walled transmission.
+    pub thickness_factor: f32,
+    /// Distance in world coordinates at which transmitted white light reaches the attenuation color.
+    pub attenuation_distance: f32,
+    pub attenuation_color: Vec3,
     /// Linear RGB emissive factor.
     pub emissive: Vec3,
     /// Color texture bindings use sRGB for encoded color and linear alpha.
@@ -193,10 +199,12 @@ pub struct MaterialDesc {
     pub normal_texture: Option<TextureBinding>,
     pub occlusion_texture: Option<TextureBinding>,
     pub transmission_texture: Option<TextureBinding>,
+    /// Linear texture whose green channel scales the volume thickness.
+    pub thickness_texture: Option<TextureBinding>,
 }
 
 impl MaterialDesc {
-    pub(crate) fn texture_bindings(&self) -> [Option<TextureBinding>; 6] {
+    pub(crate) fn texture_bindings(&self) -> [Option<TextureBinding>; 7] {
         [
             self.base_color_texture,
             self.metallic_roughness_texture,
@@ -204,6 +212,7 @@ impl MaterialDesc {
             self.emissive_texture,
             self.occlusion_texture,
             self.transmission_texture,
+            self.thickness_texture,
         ]
     }
 }
@@ -223,6 +232,9 @@ impl Default for MaterialDesc {
             occlusion_strength: 1.0,
             transmission_factor: 0.0,
             ior: 1.5,
+            thickness_factor: 0.0,
+            attenuation_distance: f32::INFINITY,
+            attenuation_color: Vec3::ONE,
             emissive: Vec3::ZERO,
             base_color_texture: None,
             emissive_texture: None,
@@ -230,6 +242,7 @@ impl Default for MaterialDesc {
             normal_texture: None,
             occlusion_texture: None,
             transmission_texture: None,
+            thickness_texture: None,
         }
     }
 }

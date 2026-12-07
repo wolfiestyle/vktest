@@ -14,12 +14,16 @@ pub struct Material {
     pub occlusion_strength: f32,
     pub transmission_factor: f32,
     pub ior: f32,
+    pub thickness_factor: f32,
+    pub attenuation_distance: f32,
+    pub attenuation_color: [f32; 3],
     pub color_tex: Option<TextureInfo>,
     pub metallic_roughness_tex: Option<TextureInfo>,
     pub normal_tex: Option<TextureInfo>,
     pub occlusion_tex: Option<TextureInfo>,
     pub emissive_tex: Option<TextureInfo>,
     pub transmission_tex: Option<TextureInfo>,
+    pub thickness_tex: Option<TextureInfo>,
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -37,12 +41,16 @@ impl Material {
         occlusion_strength: 1.0,
         transmission_factor: 0.0,
         ior: 1.5,
+        thickness_factor: 0.0,
+        attenuation_distance: f32::INFINITY,
+        attenuation_color: [1.0; 3],
         color_tex: None,
         metallic_roughness_tex: None,
         normal_tex: None,
         occlusion_tex: None,
         emissive_tex: None,
         transmission_tex: None,
+        thickness_tex: None,
         alpha_mode: AlphaMode::Opaque,
         alpha_cutoff: 0.5,
         double_sided: false,
@@ -59,6 +67,7 @@ impl TryFrom<gltf::Material<'_>> for Material {
         let normal_info = material.normal_texture();
         let occl_info = material.occlusion_texture();
         let transmission = material.transmission();
+        let volume = material.volume();
         Ok(Self {
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
@@ -68,12 +77,20 @@ impl TryFrom<gltf::Material<'_>> for Material {
             occlusion_strength: occl_info.as_ref().map(OcclusionTexture::strength).unwrap_or(1.0),
             transmission_factor: transmission.as_ref().map_or(0.0, |ext| ext.transmission_factor()),
             ior: material.ior().unwrap_or(Self::DEFAULT.ior),
+            thickness_factor: volume.as_ref().map_or(Self::DEFAULT.thickness_factor, |ext| ext.thickness_factor()),
+            attenuation_distance: volume
+                .as_ref()
+                .map_or(Self::DEFAULT.attenuation_distance, |ext| ext.attenuation_distance()),
+            attenuation_color: volume
+                .as_ref()
+                .map_or(Self::DEFAULT.attenuation_color, |ext| ext.attenuation_color()),
             color_tex: pbr.base_color_texture().map(From::from),
             metallic_roughness_tex: pbr.metallic_roughness_texture().map(From::from),
             normal_tex: normal_info.map(TextureInfo::try_from).transpose()?,
             occlusion_tex: occl_info.map(TextureInfo::try_from).transpose()?,
             emissive_tex: material.emissive_texture().map(From::from),
             transmission_tex: transmission.and_then(|ext| ext.transmission_texture()).map(From::from),
+            thickness_tex: volume.and_then(|ext| ext.thickness_texture()).map(From::from),
             alpha_mode: material.alpha_mode(),
             alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
             double_sided: material.double_sided(),

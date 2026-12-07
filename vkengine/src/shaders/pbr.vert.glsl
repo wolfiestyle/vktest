@@ -15,6 +15,9 @@ layout(location = 0) out FragOut {
     vec2 uvEmissive;
     vec2 uvOcclusion;
     vec2 uvTransmission;
+#ifdef SCENE_TRANSMISSION
+    vec2 uvThickness;
+#endif
 } frag;
 
 void main() {
@@ -34,4 +37,10 @@ void main() {
     frag.uvEmissive = materialUV(3, uv_transforms.emissive);
     frag.uvOcclusion = materialUV(4, uv_transforms.occlusion);
     frag.uvTransmission = materialUV(material.extension_uv_sets, TRANSMISSION_UV_SLOT, uv_transforms.transmission);
+#ifdef SCENE_TRANSMISSION
+    frag.uvThickness = vec2(0.0);
+    if (material.thickness_factor > 0.0) {
+        frag.uvThickness = materialUV(material.extension_uv_sets, THICKNESS_UV_SLOT, uv_transforms.thickness);
+    }
+#endif
 }

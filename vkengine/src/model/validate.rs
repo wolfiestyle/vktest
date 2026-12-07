@@ -127,6 +127,7 @@ impl MeshData {
             uvs.emissive,
             uvs.occlusion,
             uvs.transmission,
+            uvs.thickness,
         ] {
             if u32::from(selector) >= uv_count {
                 return Err("UV selector is outside the supported local UV sets");

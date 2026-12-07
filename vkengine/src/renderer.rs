@@ -31,7 +31,11 @@ impl MeshShading {
             match self {
                 Self::Pbr => Shader::new(
                     device,
-                    include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl),
+                    if scene_transmission {
+                        include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl, D SCENE_TRANSMISSION)
+                    } else {
+                        include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl)
+                    },
                     if scene_transmission {
                         include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl, D SCENE_TRANSMISSION)
                     } else {
@@ -698,7 +702,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                 recording.bind_descriptor_sets(1, slice::from_ref(&submesh.descriptor), &[])?;
                 if let Some(snapshot) = snapshot {
                     let material = MaterialData {
-                        _padding: snapshot.lod_bias().to_bits(),
+                        transmission_lod_bias: snapshot.lod_bias(),
                         ..submesh.material_data
                     };
                     recording.push_constant_block(&material)?;
@@ -731,6 +735,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             crate::CameraProjection::Perspective { .. } => (engine.camera.position, 1.0),
             crate::CameraProjection::Orthographic { .. } => (engine.camera.rotation * Vec3::Z, 0.0),
         };
+        let viewport = engine.scene_viewport(engine.scene_rect());
         ObjectUniforms {
             mvp: engine.view_proj * self.model,
             model: self.model.into(),
@@ -740,6 +745,8 @@ impl<V: VertexInput> MeshRenderer<V> {
             model_orientation: if linear_model.determinant() < 0.0 { -1.0 } else { 1.0 },
             perspective,
             _padding: [0.0; 2],
+            world_to_clip: engine.view_proj,
+            viewport: Vec4::new(viewport.x, viewport.y, viewport.width, viewport.height),
         }
     }
 
@@ -913,6 +920,8 @@ struct ObjectUniforms {
     model_orientation: f32,
     perspective: f32,
     _padding: [f32; 2],
+    world_to_clip: Mat4,
+    viewport: Vec4,
 }
 
 /// Six-bit UV selectors for core material textures in shader slot order.
@@ -952,7 +961,9 @@ impl PackedUvSets {
 pub struct PackedExtensionUvSets {
     #[bits(6)]
     pub transmission: u8,
-    #[bits(26)]
+    #[bits(6)]
+    pub thickness: u8,
+    #[bits(20)]
     __: u32,
 }
 
@@ -973,6 +984,8 @@ pub struct MaterialData {
     pub base_color: Vec4,
     pub base_pbr: Vec3,
     pub normal_scale: f32,
+    /// Volume attenuation color in RGB and distance in W.
+    pub volume_attenuation: Vec4,
     pub emissive: Vec3,
     /// Packed UV selectors for core material textures.
     pub uv_sets: PackedUvSets,
@@ -989,20 +1002,21 @@ pub struct MaterialData {
     pub transmission_factor: f32,
     /// Packed UV selectors for material extension textures.
     pub extension_uv_sets: PackedExtensionUvSets,
-    // The renderer uses this word for the transmission snapshot bias in the draw's push constants.
-    #[doc(hidden)]
-    pub _padding: u32,
+    /// LOD adjustment for the transmission snapshot's downsampling filter.
+    pub transmission_lod_bias: f32,
     /// Dielectric index of refraction. Zero selects glTF's legacy full-reflection mode.
     pub ior: f32,
-    /// Explicit trailing padding for the 16-byte alignment of the material block.
+    pub thickness_factor: f32,
+    /// Trailing padding to preserve the material block's 16-byte alignment.
     #[doc(hidden)]
-    pub _reserved: [u32; 3],
+    pub _reserved: [u32; 2],
 }
 
 impl Default for MaterialData {
     fn default() -> Self {
         Self {
             ior: 1.5,
+            volume_attenuation: Vec3::ONE.extend(f32::INFINITY),
             ..bytemuck::Zeroable::zeroed()
         }
     }
@@ -1010,19 +1024,24 @@ impl Default for MaterialData {
 
 impl MaterialData {
     #[cfg(feature = "scene")]
-    pub(crate) fn from_desc(material: &crate::model::MaterialDesc, uv_sets: PackedUvSets, transmission_uv: u8) -> VulkanResult<Self> {
+    pub(crate) fn from_desc(
+        material: &crate::model::MaterialDesc, uv_sets: PackedUvSets, transmission_uv: u8, thickness_uv: u8,
+    ) -> VulkanResult<Self> {
         let extension_uv_sets = PackedExtensionUvSets::new()
             .with_transmission_checked(transmission_uv)
-            .map_err(|_| VkError::invalid_argument("MaterialData::from_desc", "transmission_uv", "local UV selector exceeds 63"))?;
+            .and_then(|sets| sets.with_thickness_checked(thickness_uv))
+            .map_err(|_| VkError::invalid_argument("MaterialData::from_desc", "extension_uv_sets", "local UV selector exceeds 63"))?;
         let mut data = Self {
             base_color: material.base_color,
             base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
             normal_scale: material.normal_scale,
+            volume_attenuation: material.attenuation_color.extend(material.attenuation_distance),
             emissive: material.emissive,
             uv_sets,
             alpha_cutoff: material.alpha_cutoff,
             transmission_factor: material.transmission_factor,
             ior: material.ior,
+            thickness_factor: material.thickness_factor,
             extension_uv_sets,
             ..Self::default()
         };
@@ -1045,7 +1064,7 @@ impl MaterialData {
     }
 
     pub(crate) fn cull_mode(&self) -> vk::CullModeFlags {
-        if self.shading_flags.double_sided() {
+        if self.shading_flags.double_sided() && self.thickness_factor == 0.0 {
             vk::CullModeFlags::NONE
         } else {
             vk::CullModeFlags::BACK
@@ -1085,11 +1104,14 @@ pub(crate) struct MaterialUvTransforms {
     emissive: UvTransform,
     occlusion: UvTransform,
     transmission: UvTransform,
+    thickness: UvTransform,
 }
 
 #[cfg(feature = "scene")]
 impl MaterialUvTransforms {
-    pub(crate) fn from_affines([base_color, metallic_roughness, normal, emissive, occlusion, transmission]: [glam::Affine2; 6]) -> Self {
+    pub(crate) fn from_affines(
+        [base_color, metallic_roughness, normal, emissive, occlusion, transmission, thickness]: [glam::Affine2; 7],
+    ) -> Self {
         Self {
             base_color: UvTransform::from_affine(base_color),
             metallic_roughness: UvTransform::from_affine(metallic_roughness),
@@ -1097,6 +1119,7 @@ impl MaterialUvTransforms {
             emissive: UvTransform::from_affine(emissive),
             occlusion: UvTransform::from_affine(occlusion),
             transmission: UvTransform::from_affine(transmission),
+            thickness: UvTransform::from_affine(thickness),
         }
     }
 }
@@ -1268,17 +1291,21 @@ mod tests {
         assert_eq!(align_of::<PackedExtensionUvSets>(), align_of::<u32>());
         assert_eq!(size_of::<MaterialShadingFlags>(), size_of::<u32>());
         assert_eq!(align_of::<MaterialShadingFlags>(), align_of::<u32>());
-        assert_eq!(offset_of!(MaterialData, uv_sets), 44);
-        assert_eq!(offset_of!(MaterialData, shading_flags), 48);
-        assert_eq!(offset_of!(MaterialData, extra_uv_offset), 52);
-        assert_eq!(offset_of!(MaterialData, extra_uv_count), 56);
-        assert_eq!(offset_of!(MaterialData, extra_uv_base_vertex), 60);
-        assert_eq!(offset_of!(MaterialData, alpha_cutoff), 64);
-        assert_eq!(offset_of!(MaterialData, transmission_factor), 68);
-        assert_eq!(offset_of!(MaterialData, extension_uv_sets), 72);
-        assert_eq!(offset_of!(MaterialData, _padding), 76);
-        assert_eq!(offset_of!(MaterialData, ior), 80);
-        assert_eq!(size_of::<MaterialData>(), 96);
+        assert_eq!(offset_of!(MaterialData, volume_attenuation), 32);
+        assert_eq!(offset_of!(MaterialData, emissive), 48);
+        assert_eq!(offset_of!(MaterialData, uv_sets), 60);
+        assert_eq!(offset_of!(MaterialData, shading_flags), 64);
+        assert_eq!(offset_of!(MaterialData, extra_uv_offset), 68);
+        assert_eq!(offset_of!(MaterialData, extra_uv_count), 72);
+        assert_eq!(offset_of!(MaterialData, extra_uv_base_vertex), 76);
+        assert_eq!(offset_of!(MaterialData, alpha_cutoff), 80);
+        assert_eq!(offset_of!(MaterialData, transmission_factor), 84);
+        assert_eq!(offset_of!(MaterialData, extension_uv_sets), 88);
+        assert_eq!(offset_of!(MaterialData, transmission_lod_bias), 92);
+        assert_eq!(offset_of!(MaterialData, ior), 96);
+        assert_eq!(offset_of!(MaterialData, thickness_factor), 100);
+        assert_eq!(offset_of!(MaterialData, _reserved), 104);
+        assert_eq!(size_of::<MaterialData>(), 112);
     }
 
     #[test]
@@ -1305,10 +1332,10 @@ mod tests {
     #[cfg(feature = "scene")]
     #[test]
     fn packs_mirrored_rotated_uvs_into_their_material_slot() {
-        let mut slots = [glam::Affine2::IDENTITY; 6];
+        let mut slots = [glam::Affine2::IDENTITY; 7];
         slots[5] = glam::Affine2::from_scale_angle_translation([-2.0, 3.0].into(), -std::f32::consts::FRAC_PI_2, [0.1, 0.2].into());
         let transforms = MaterialUvTransforms::from_affines(slots);
-        assert_eq!(size_of::<MaterialUvTransforms>(), 6 * 32);
+        assert_eq!(size_of::<MaterialUvTransforms>(), 7 * 32);
 
         let uv = Vec4::new(0.25, 0.5, 1.0, 0.0);
         for transform in [
@@ -1317,6 +1344,7 @@ mod tests {
             transforms.normal,
             transforms.emissive,
             transforms.occlusion,
+            transforms.thickness,
         ] {
             assert_eq!(transform.u.dot(uv), 0.25);
             assert_eq!(transform.v.dot(uv), 0.5);

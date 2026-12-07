@@ -51,12 +51,18 @@ impl GltfData {
     }
 
     fn import_gltf(gltf: gltf::Gltf, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Self> {
+        // gltf-json parses volume materials with the feature enabled, but omits
+        // the extension from its required-extension allowlist.
+        const EXTRA_SUPPORTED_EXTENSIONS: [&str; 2] = [DRACO_EXTENSION, "KHR_materials_volume"];
         // Check required extensions first because missing extension support can cause
         // cascading validation errors. allow_empty_texture admits DDS, which we cannot load.
         let unsupported: Vec<_> = gltf
             .document
             .extensions_required()
-            .filter(|ext| *ext != DRACO_EXTENSION && (*ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext)))
+            .filter(|ext| {
+                !EXTRA_SUPPORTED_EXTENSIONS.contains(ext)
+                    && (*ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext))
+            })
             .map(str::to_owned)
             .collect();
         if !unsupported.is_empty() {
@@ -65,17 +71,18 @@ impl GltfData {
 
         let root = gltf.document.as_json();
         let draco_accessors = viewless_accessor_paths(root);
-        let draco_required_path = root.extensions_required.iter().position(|ext| ext == DRACO_EXTENSION).map(|index| {
-            json::Path::new()
-                .field("extensionsRequired")
-                .index(index)
-                .value_str(DRACO_EXTENSION)
-        });
+        let extra_required_paths: Vec<_> = root
+            .extensions_required
+            .iter()
+            .enumerate()
+            .filter(|(_, ext)| EXTRA_SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
+            .map(|(index, ext)| json::Path::new().field("extensionsRequired").index(index).value_str(ext))
+            .collect();
         let mut errors = Vec::new();
         root.validate(root, json::Path::new, &mut |path, error| {
             let path = path();
-            // gltf-json knows neither the extension nor its viewless accessors.
-            if error == json::validation::Error::Unsupported && draco_required_path.as_ref() == Some(&path)
+            // Ignore the missing allowlist entries and permit Draco's viewless accessors.
+            if error == json::validation::Error::Unsupported && extra_required_paths.contains(&path)
                 || error == json::validation::Error::Missing && draco_accessors.contains(&path.0)
             {
                 return;
@@ -213,6 +220,7 @@ impl GltfData {
                 material.metallic_roughness_tex,
                 material.occlusion_tex,
                 material.transmission_tex,
+                material.thickness_tex,
             ]
             .into_iter()
             .flatten()

@@ -241,6 +241,7 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
             emissive: source.uv_sets.emissive,
             occlusion: source.uv_sets.occlusion,
             transmission: source.uv_sets.transmission,
+            thickness: source.uv_sets.thickness,
             extra_offset: source.extra_uv_offset,
             extra_count: source.extra_uv_count,
         },
@@ -339,7 +340,7 @@ fn convert_materials_and_textures(gltf: &GltfData, policy: GltfImagePolicy) -> V
     Ok((materials, textures))
 }
 
-fn material_texture_bindings(material: &Material) -> [(Option<TextureInfo>, bool); 6] {
+fn material_texture_bindings(material: &Material) -> [(Option<TextureInfo>, bool); 7] {
     [
         (material.color_tex, true),
         (material.metallic_roughness_tex, false),
@@ -347,6 +348,7 @@ fn material_texture_bindings(material: &Material) -> [(Option<TextureInfo>, bool
         (material.emissive_tex, true),
         (material.occlusion_tex, false),
         (material.transmission_tex, false),
+        (material.thickness_tex, false),
     ]
 }
 
@@ -358,6 +360,7 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
         emissive_texture,
         occlusion_texture,
         transmission_texture,
+        thickness_texture,
     ] = material_texture_bindings(material).map(|(binding, srgb)| {
         binding.map(|binding| TextureBinding {
             texture: texture_id(binding.id, srgb),
@@ -381,6 +384,9 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
         occlusion_strength: material.occlusion_strength,
         transmission_factor: material.transmission_factor,
         ior: material.ior,
+        thickness_factor: material.thickness_factor,
+        attenuation_distance: material.attenuation_distance,
+        attenuation_color: material.attenuation_color.into(),
         emissive: material.emissive.into(),
         base_color_texture,
         metallic_roughness_texture,
@@ -388,6 +394,7 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
         emissive_texture,
         occlusion_texture,
         transmission_texture,
+        thickness_texture,
     }
 }
 
@@ -637,7 +644,7 @@ impl MaterialData {
             uv_sets.occlusion,
         ])?;
         let material = convert_material(material, |index, _| TextureId(index));
-        Self::from_desc(&material, packed_uvs, uv_sets.transmission)
+        Self::from_desc(&material, packed_uvs, uv_sets.transmission, uv_sets.thickness)
     }
 }
 
@@ -711,14 +718,17 @@ mod tests {
             emissive: 45,
             occlusion: 63,
             transmission: 63,
+            thickness: 12,
         };
         let material = MaterialData::from_gltf(&Material::DEFAULT, sets).unwrap();
         assert_eq!(bytemuck::cast::<_, u32>(material.uv_sets), 0x3FB6_25CC);
         assert_eq!(material.extension_uv_sets.transmission(), 63);
-        assert_eq!(bytemuck::cast::<_, u32>(material.extension_uv_sets), 0x3F);
+        assert_eq!(material.extension_uv_sets.thickness(), 12);
+        assert_eq!(bytemuck::cast::<_, u32>(material.extension_uv_sets), (12 << 6) | 63);
         let out_of_range = TextureUvSets { normal: 64, ..sets };
         assert!(MaterialData::from_gltf(&Material::DEFAULT, out_of_range).is_err());
         assert!(MaterialData::from_gltf(&Material::DEFAULT, TextureUvSets { transmission: 64, ..sets }).is_err());
+        assert!(MaterialData::from_gltf(&Material::DEFAULT, TextureUvSets { thickness: 64, ..sets }).is_err());
     }
 
     #[test]
@@ -746,19 +756,19 @@ mod tests {
         for ((imported, material), ior) in document.materials.iter().zip(&model.materials).zip(expected) {
             assert_eq!(imported.ior, ior);
             assert_eq!(material.ior, ior);
-            let data = MaterialData::from_desc(material, PackedUvSets::new(), 0).unwrap();
+            let data = MaterialData::from_desc(material, PackedUvSets::new(), 0, 0).unwrap();
             assert_eq!(data.ior, ior);
         }
         assert_eq!(MaterialData::default().ior, 1.5);
     }
 
     #[test]
-    fn imports_transmission_texture_and_blends_without_changing_coverage() {
+    fn imports_transmission_and_volume_textures_and_preserves_coverage() {
         let document = GltfData::from_memory(
             br#"{
                 "asset": {"version": "2.0"},
-                "extensionsUsed": ["KHR_materials_transmission", "KHR_texture_transform"],
-                "extensionsRequired": ["KHR_materials_transmission", "KHR_texture_transform"],
+                "extensionsUsed": ["KHR_materials_transmission", "KHR_materials_volume", "KHR_texture_transform"],
+                "extensionsRequired": ["KHR_materials_transmission", "KHR_materials_volume", "KHR_texture_transform"],
                 "buffers": [{"uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8AAIA+", "byteLength": 36}],
                 "bufferViews": [
                     {"buffer": 0, "byteOffset": 0, "byteLength": 12},
@@ -778,10 +788,18 @@ mod tests {
                     "alphaMode": "MASK",
                     "alphaCutoff": 0.25,
                     "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 0, "texCoord": 1}},
-                    "extensions": {"KHR_materials_transmission": {
-                        "transmissionFactor": 0.75,
-                        "transmissionTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"texCoord": 2, "offset": [0.25, 0.5]}}}
-                    }}
+                    "extensions": {
+                        "KHR_materials_transmission": {
+                            "transmissionFactor": 0.75,
+                            "transmissionTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"texCoord": 2, "offset": [0.25, 0.5]}}}
+                        },
+                        "KHR_materials_volume": {
+                            "thicknessFactor": 0.5,
+                            "thicknessTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"texCoord": 2, "scale": [2, 3]}}},
+                            "attenuationDistance": 2.0,
+                            "attenuationColor": [1.0, 0.5, 0.25]
+                        }
+                    }
                 }, {"extensions": {"KHR_materials_transmission": {}}}],
                 "meshes": [{"primitives": [{
                     "mode": 0,
@@ -802,10 +820,17 @@ mod tests {
         assert_eq!(texture.texture, material.metallic_roughness_texture.unwrap().texture);
         assert_ne!(texture.texture, material.base_color_texture.unwrap().texture);
         assert_eq!(texture.transform.translation, glam::Vec2::new(0.25, 0.5));
+        let thickness = material.thickness_texture.unwrap();
+        assert_eq!(thickness.texture, texture.texture);
+        assert_eq!(thickness.transform.transform_point2(glam::Vec2::ONE), glam::Vec2::new(2.0, 3.0));
         assert_eq!(mesh.extra_uvs, [[0.5, 0.25]]);
         assert_eq!(model.materials[1].transmission_factor, 0.0);
+        assert_eq!(model.materials[1].thickness_factor, 0.0);
+        assert_eq!(model.materials[1].attenuation_distance, f32::INFINITY);
+        assert_eq!(model.materials[1].attenuation_color, Vec3::ONE);
 
         let mut material = material.clone();
+        material.double_sided = true;
         for (mode, expected_blending_at_zero) in [
             (MeshAlphaMode::Opaque, false),
             (MeshAlphaMode::Mask, false),
@@ -821,6 +846,10 @@ mod tests {
                 );
                 assert_eq!(draw.material_data.transmission_factor, factor);
                 assert_eq!(draw.material_data.extension_uv_sets.transmission(), 2);
+                assert_eq!(draw.material_data.extension_uv_sets.thickness(), 2);
+                assert_eq!(draw.material_data.thickness_factor, 0.5);
+                assert_eq!(draw.material_data.volume_attenuation.to_array(), [1.0, 0.5, 0.25, 2.0]);
+                assert_eq!(draw.material_data.cull_mode(), vk::CullModeFlags::BACK);
                 assert_eq!(draw.material_data.alpha_cutoff, 0.25);
             }
         }

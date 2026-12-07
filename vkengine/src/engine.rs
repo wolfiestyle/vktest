@@ -254,6 +254,12 @@ impl VulkanEngine {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // volume thickness
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: The binding slice contains distinct binding numbers and no immutable sampler pointers.
@@ -497,9 +503,9 @@ impl VulkanEngine {
     /// resources, including any engine defaults, valid through GPU completion.
     #[cfg(feature = "scene")]
     pub(crate) unsafe fn write_pbr_descriptors(
-        &self, descriptor: vk::DescriptorSet, images: [Option<&vk::DescriptorImageInfo>; 6], transforms: &vk::DescriptorBufferInfo,
+        &self, descriptor: vk::DescriptorSet, images: [Option<&vk::DescriptorImageInfo>; 7], transforms: &vk::DescriptorBufferInfo,
     ) {
-        let [color, metal_rough, normal, emissive, occlusion, transmission] = images;
+        let [color, metal_rough, normal, emissive, occlusion, transmission, thickness] = images;
         let desc_writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(descriptor)
@@ -536,6 +542,11 @@ impl VulkanEngine {
                 .dst_binding(6)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(slice::from_ref(transmission.unwrap_or(&self.default_texture.info))),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor)
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(slice::from_ref(thickness.unwrap_or(&self.default_texture.info))),
         ];
         // SAFETY: The caller supplies valid handles and exclusive access to the set.
         // The writes borrow the descriptor info for the duration of the update.

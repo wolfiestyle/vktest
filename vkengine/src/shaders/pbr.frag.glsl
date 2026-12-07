@@ -16,6 +16,8 @@ layout(set = 0, binding = 0) uniform ObjectUniforms {
     uint num_lights;
     float model_orientation;
     float perspective;
+    mat4 world_to_clip;
+    vec4 viewport;
 };
 
 layout(set = 0, binding = 1, std140) readonly buffer LightBuffer {
@@ -28,6 +30,7 @@ layout(set = 0, binding = 4) uniform sampler2D BRDF_lut;
 
 #ifdef SCENE_TRANSMISSION
 layout(set = 2, binding = 0) uniform sampler2D opaqueScene;
+layout(set = 1, binding = 7) uniform sampler2D texThickness;
 #endif
 
 layout(set = 1, binding = 0) uniform sampler2D texColor;
@@ -49,18 +52,30 @@ layout(location = 0) in FragIn {
     vec2 uvEmissive;
     vec2 uvOcclusion;
     vec2 uvTransmission;
+#ifdef SCENE_TRANSMISSION
+    vec2 uvThickness;
+#endif
 } frag;
 
 layout(location = 0) out vec4 outColor;
 
-void decodeLight(LightData light, out vec3 L, out vec3 radiance) {
+void decodeLight(LightData light, vec3 position, out vec3 L, out vec3 radiance) {
     float type = light.pos.w;
-    vec3 dir = mix(-light.dir.xyz, light.pos.xyz - frag.Pos, type);
+    vec3 dir = mix(-light.dir.xyz, light.pos.xyz - position, type);
     L = normalize(dir);
     float spot = clamp(dot(light.dir.xyz, -L) * light.dir.w + light.color.w, 0.0, 1.0);
     float attenuation = 1.0 / mix(1.0, dot(dir, dir), type);
     radiance = light.color.rgb * spot * attenuation;
 }
+
+#ifdef SCENE_TRANSMISSION
+float volumePathLength(vec3 rayDirection, float thickness) {
+    // The transpose of the normal matrix converts world directions back to mesh space.
+    // Scale the ray to travel the specified mesh-space distance, including nonuniform scale.
+    float meshUnitsPerWorldUnit = length(rayDirection * mat3(normal_matrix));
+    return meshUnitsPerWorldUnit > 0.0 ? thickness / meshUnitsPerWorldUnit : 0.0;
+}
+#endif
 
 vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, float transmission) {
     // Parallel view rays for orthographic cameras, rays to the eye for perspective.
@@ -83,6 +98,22 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     const float minimumRoughness = 0.0625;
     float directRoughSq = max(roughSq, minimumRoughness * minimumRoughness);
     float transmissionRoughSq = max(roughSq * transmissionRoughnessScale, minimumRoughness * minimumRoughness);
+    vec3 transmissionRay = vec3(0.0);
+    float transmissionDistance = 0.0;
+    vec3 volumeTransmittance = vec3(1.0);
+    if (material.thickness_factor > 0.0) {
+        // Push constants are draw-uniform, so the thickness sample can use implicit derivatives.
+        float thickness = material.thickness_factor * texture(texThickness, frag.uvThickness).g;
+        if (thickness > 0.0 && dielectricTransmission > 0.0) {
+            vec3 rayDirection = refract(-V, N, 1.0 / ior);
+            transmissionDistance = volumePathLength(rayDirection, thickness);
+            transmissionRay = rayDirection * transmissionDistance;
+            float attenuationDistance = material.volume_attenuation.w;
+            if (transmissionDistance > 0.0 && attenuationDistance > 0.0 && !isinf(attenuationDistance)) {
+                volumeTransmittance = pow(material.volume_attenuation.rgb, vec3(transmissionDistance / attenuationDistance));
+            }
+        }
+    }
 #else
     float directRoughSq = roughSq;
 #endif
@@ -91,18 +122,25 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     vec3 direct = vec3(0.0);
     for (int i = 0; i < num_lights; ++i) {
         vec3 L, radiance;
-        decodeLight(lights[i], L, radiance);
+        decodeLight(lights[i], frag.Pos, L, radiance);
 #ifdef SCENE_TRANSMISSION
-        float backNdotL = -dot(N, L);
-        if (backNdotL > 0.0 && dielectricTransmission > 0.0) {
-            // For a thin sheet, reflect the light direction through the tangent
-            // plane to form the transmission half vector.
-            vec3 halfSum = V + L + 2.0 * backNdotL * N;
-            vec3 Ht = halfSum * inversesqrt(max(dot(halfSum, halfSum), Epsilon));
-            float NDF = distributionGGX(max(dot(N, Ht), 0.0), transmissionRoughSq);
-            float G = geometrySmith(backNdotL, NdotV, transmissionRoughSq);
-            vec3 F = fresnelSchlick(clamp(dot(V, Ht), 0.0, 1.0), dielectricF0);
-            direct += albedo * dielectricTransmission * (1.0 - F) * radiance * (NDF * G / (4.0 * NdotV));
+        if (dielectricTransmission > 0.0) {
+            vec3 Lt = L;
+            vec3 transmittedRadiance = radiance;
+            if (transmissionDistance > 0.0 && lights[i].pos.w != 0.0) {
+                decodeLight(lights[i], frag.Pos + transmissionRay, Lt, transmittedRadiance);
+            }
+            float backNdotL = -dot(N, Lt);
+            if (backNdotL > 0.0) {
+                // Reflect the light direction through the tangent plane to form the transmission half vector.
+                vec3 halfSum = V + Lt + 2.0 * backNdotL * N;
+                vec3 Ht = halfSum * inversesqrt(max(dot(halfSum, halfSum), Epsilon));
+                float NDF = distributionGGX(max(dot(N, Ht), 0.0), transmissionRoughSq);
+                float G = geometrySmith(backNdotL, NdotV, transmissionRoughSq);
+                vec3 F = fresnelSchlick(clamp(dot(V, Ht), 0.0, 1.0), dielectricF0);
+                direct += albedo * dielectricTransmission * (1.0 - F) * transmittedRadiance
+                    * volumeTransmittance * (NDF * G / (4.0 * NdotV));
+            }
         }
 #endif
         vec3 H = normalize(V + L);
@@ -136,11 +174,19 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
 
 #ifdef SCENE_TRANSMISSION
     if (dielectricTransmission > 0.0) {
-        vec2 uv = gl_FragCoord.xy / vec2(textureSize(opaqueScene, 0));
+        vec2 snapshotPixel = gl_FragCoord.xy;
+        if (transmissionDistance > 0.0) {
+            vec4 exitClip = world_to_clip * vec4(frag.Pos + transmissionRay, 1.0);
+            if (exitClip.w > Epsilon) {
+                vec2 viewportPixel = (exitClip.xy / exitClip.w * 0.5 + 0.5) * viewport.zw;
+                snapshotPixel = viewport.xy + clamp(viewportPixel, vec2(0.5), viewport.zw - 0.5);
+            }
+        }
+        vec2 uv = snapshotPixel / vec2(textureSize(opaqueScene, 0));
         float mip = roughness * transmissionRoughnessScale * float(textureQueryLevels(opaqueScene) - 1);
         mip += material.transmission_lod_bias * smoothstep(0.0, 1.0, mip);
         vec3 background = textureLod(opaqueScene, uv, mip).rgb;
-        ambient += background * albedo * max(Edss, vec3(0.0)) * transmission;
+        ambient += background * volumeTransmittance * albedo * max(Edss, vec3(0.0)) * transmission;
     }
 #endif
     return direct + ambient;
