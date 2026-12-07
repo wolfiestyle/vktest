@@ -114,6 +114,11 @@ fn initialize_renderer<'a>(
 
     let mut settings = args.render_settings();
     let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), settings)?;
+    if args.no_hdr_composite {
+        renderer.set_hdr_compositing(false)?;
+    } else if args.hdr_composite {
+        renderer.set_hdr_compositing(true)?;
+    }
     let model = renderer.upload_model(&data).map_err(|source| ModelFileError {
         operation: "upload model",
         path: model_path.to_owned(),

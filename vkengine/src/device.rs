@@ -377,28 +377,7 @@ impl VulkanDevice {
                 "exceed framebuffer limits",
             ));
         }
-        // SAFETY: The format, usage and flags were validated above and the physical device belongs to this instance.
-        let limits = unsafe {
-            self.instance.get_physical_device_image_format_properties(
-                self.dev_info().phys_dev,
-                params.format,
-                vk::ImageType::TYPE_2D,
-                vk::ImageTiling::OPTIMAL,
-                usage,
-                flags,
-            )
-        };
-        let limits = match limits {
-            Ok(limits) => limits,
-            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {
-                return Err(VkError::invalid_argument(
-                    "VulkanDevice::allocate_image",
-                    "params.format / usage / flags",
-                    "format does not support the requested usage or flags",
-                ));
-            }
-            Err(err) => return Err(VkError::VulkanMsg("Failed to query image format properties", err)),
-        };
+        let limits = self.image_format_limits(params.format, usage, flags)?;
         if params.width > limits.max_extent.width
             || params.height > limits.max_extent.height
             || params.layers > limits.max_array_layers
@@ -412,6 +391,31 @@ impl VulkanDevice {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn image_format_limits(
+        &self, format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags,
+    ) -> VulkanResult<vk::ImageFormatProperties> {
+        // SAFETY: The physical device belongs to this instance. The callers supply defined
+        // formats and nonempty usage flags for optimal-tiled 2D images.
+        match unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.dev_info().phys_dev,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                flags,
+            )
+        } {
+            Ok(limits) => Ok(limits),
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Err(VkError::invalid_argument(
+                "VulkanDevice::allocate_image",
+                "params.format / usage / flags",
+                "format does not support the requested usage or flags",
+            )),
+            Err(err) => Err(VkError::VulkanMsg("Failed to query image format properties", err)),
+        }
     }
 
     fn layout_to_access_and_stage(layout: vk::ImageLayout, is_dst: bool) -> (vk::AccessFlags, vk::PipelineStageFlags) {

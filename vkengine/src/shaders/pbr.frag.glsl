@@ -120,6 +120,6 @@ void main() {
     }
     normal *= gl_FrontFacing ? 1.0 : -1.0;
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion) + emissive;
-    vec3 color = tonemapReinhard(radiance);
+    vec3 color = linearHdr ? radiance : tonemapReinhard(radiance);
     outColor = meshOutputColor(color, albedo.a, metalrough.r, frag.uvTransmission);
 }

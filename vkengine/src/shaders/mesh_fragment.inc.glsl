@@ -2,6 +2,7 @@
 
 // Match MeshAlphaMode in renderer.rs.
 layout(constant_id = 1) const uint ALPHA_MODE = 0u;
+layout(constant_id = 2) const bool linearHdr = false;
 const uint ALPHA_MASK = 1u;
 const uint ALPHA_BLEND = 2u;
 

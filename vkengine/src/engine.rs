@@ -17,8 +17,11 @@ use std::time::{Duration, Instant};
 
 mod compute;
 pub use compute::{ComputeCommands, ComputeContext, ComputePayload};
+pub(crate) mod offscreen;
+use offscreen::{CompositeFrame, presentation_target};
 
 const SWAPCHAIN_IMAGE_COUNT: u32 = 3;
+pub(crate) const HDR_SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 pub(crate) const DEFAULT_MSAA_SAMPLES: u32 = 4;
 pub(crate) const DEFAULT_VSYNC: bool = true;
 pub const QUEUE_DEPTH: usize = 3;
@@ -41,6 +44,12 @@ enum FrameSkipReason {
     SwapchainRebuiltBeforeSubmission,
     AcquireOutOfDate,
     PresentOutOfDate,
+}
+
+struct FrameDraws {
+    scene: Vec<DrawPayload>,
+    clear_color: Option<[f32; 4]>,
+    composite: Option<CompositeFrame>,
 }
 
 fn next_swapchain_generation() -> u64 {
@@ -274,7 +283,11 @@ impl VulkanEngine {
 
     /// Access the current target for a late draw. Prepare the frame first if it may need recreation.
     pub fn overlay_context(&self) -> OverlayContext<'_> {
-        OverlayContext { engine: self }
+        self.draw_context(GraphicsPipelineTarget::from_engine(self))
+    }
+
+    pub(crate) fn draw_context(&self, target: GraphicsPipelineTarget) -> OverlayContext<'_> {
+        OverlayContext { engine: self, target }
     }
 
     /// Access the device and recording entry point for pre-scene compute passes.
@@ -527,8 +540,8 @@ impl VulkanEngine {
     }
 
     fn record_primary_command_buffer(
-        &self, cmd_buffer: vk::CommandBuffer, compute_passes: &[ComputePayload], draw_cmds: &[DrawPayload], image_idx: usize,
-        frame: &CompletedFrame<'_>, clear_color: Option<[f32; 4]>,
+        &self, cmd_buffer: vk::CommandBuffer, compute_passes: &[ComputePayload], draws: &FrameDraws, image_idx: usize,
+        frame: &CompletedFrame<'_>,
     ) -> VulkanResult<()> {
         let begin_info = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
@@ -558,36 +571,55 @@ impl VulkanEngine {
                 (vk::AccessFlags::empty(), vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT),
             );
         }
-        let depth_image = self.swapchain.depth_image.as_ref().expect("missing depth image");
-        // SAFETY: The command buffer is recording on the attachments' device and their contents are discarded.
+        let clear_color = draws
+            .clear_color
+            .or_else(|| (self.scene_rect().extent != self.swapchain.extent).then_some([0.0, 0.0, 0.0, 1.0]));
         unsafe {
-            depth_image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-            if let Some(image) = &self.swapchain.msaa_image {
-                image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            if let Some(composite) = &draws.composite {
+                composite.scene.begin_rendering(cmd_buffer);
+            } else {
+                let depth_image = self.swapchain.depth_image.as_ref().expect("missing depth image");
+                depth_image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                if let Some(image) = &self.swapchain.msaa_image {
+                    image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                }
             }
-        }
-
-        let clear_color = clear_color.or_else(|| (self.scene_rect().extent != self.swapchain.extent).then_some([0.0, 0.0, 0.0, 1.0]));
-        let color_attach = self.swapchain.color_attachment(image_idx, clear_color);
-        let depth_attach = self.swapchain.depth_attachment(self.reverse_depth);
-        let render_info = vk::RenderingInfo::default()
-            .flags(vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS)
-            .render_area(self.swapchain.extent_rect())
-            .layer_count(1)
-            .color_attachments(slice::from_ref(&color_attach))
-            .depth_attachment(&depth_attach);
-
-        unsafe {
             if let Some(pool) = time_query {
                 pool.cmd_write(cmd_buffer, FrameTimestamp::Start);
             }
-            {
-                let _rendering = self.device.command_label(cmd_buffer, c"Scene rendering", [0.25, 0.50, 0.65, 1.0]);
-                self.device.cmd_begin_rendering(cmd_buffer, &render_info);
-                for cmdbuf in draw_cmds {
-                    self.device.cmd_execute_commands(cmd_buffer, slice::from_ref(&cmdbuf.cmd_buffer));
+            if let Some(composite) = &draws.composite {
+                {
+                    let _rendering = self
+                        .device
+                        .command_label(cmd_buffer, c"HDR scene rendering", [0.25, 0.50, 0.65, 1.0]);
+                    self.record_draw_scope(
+                        cmd_buffer,
+                        composite.scene.render_area(),
+                        &draws.scene,
+                        &composite.scene.color_attachment(clear_color),
+                        Some(&composite.scene.depth_attachment()),
+                    );
+                    composite.scene.finish_rendering(cmd_buffer);
                 }
-                self.device.cmd_end_rendering(cmd_buffer);
+                let _rendering = self
+                    .device
+                    .command_label(cmd_buffer, c"Fullscreen composite and overlay", [0.25, 0.50, 0.65, 1.0]);
+                self.record_draw_scope(
+                    cmd_buffer,
+                    self.swapchain.extent_rect(),
+                    &composite.draws,
+                    &self.swapchain.presentation_color_attachment(image_idx),
+                    None,
+                );
+            } else {
+                let _rendering = self.device.command_label(cmd_buffer, c"Scene rendering", [0.25, 0.50, 0.65, 1.0]);
+                self.record_draw_scope(
+                    cmd_buffer,
+                    self.swapchain.extent_rect(),
+                    &draws.scene,
+                    &self.swapchain.color_attachment(image_idx, clear_color),
+                    Some(&self.swapchain.depth_attachment(self.reverse_depth)),
+                );
             }
             if let Some(pool) = time_query {
                 pool.cmd_write(cmd_buffer, FrameTimestamp::End);
@@ -607,16 +639,51 @@ impl VulkanEngine {
         Ok(())
     }
 
+    /// The primary buffer is recording outside rendering. Every draw must have inheritance
+    /// compatible with the attachments, whose layouts and lifetime are managed by the caller.
+    unsafe fn record_draw_scope(
+        &self, cmd_buffer: vk::CommandBuffer, area: vk::Rect2D, draws: &[DrawPayload], color: &vk::RenderingAttachmentInfo<'_>,
+        depth: Option<&vk::RenderingAttachmentInfo<'_>>,
+    ) {
+        let mut rendering = vk::RenderingInfo::default()
+            .flags(vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS)
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(slice::from_ref(color));
+        if let Some(depth) = depth {
+            rendering = rendering.depth_attachment(depth);
+        }
+        unsafe {
+            self.device.cmd_begin_rendering(cmd_buffer, &rendering);
+            for draw in draws {
+                self.device.cmd_execute_commands(cmd_buffer, slice::from_ref(&draw.cmd_buffer));
+            }
+            self.device.cmd_end_rendering(cmd_buffer);
+        }
+    }
+
     /// # Safety
     /// The secondary command buffer must belong to this device, be ready to begin with the
     /// supplied flags, and have exclusive host access to both the buffer and its command pool.
     pub unsafe fn begin_secondary_draw_commands(
         &self, cmd_buffer: vk::CommandBuffer, flags: vk::CommandBufferUsageFlags,
     ) -> VulkanResult<()> {
+        unsafe { self.begin_secondary_draw_commands_for_target(cmd_buffer, flags, GraphicsPipelineTarget::from_engine(self)) }
+    }
+
+    /// Begin recording a secondary graphics command buffer for an explicit rendering target.
+    ///
+    /// # Safety
+    /// The requirements of [Self::begin_secondary_draw_commands] apply. The eventual
+    /// rendering scope must have attachments compatible with `target`.
+    pub unsafe fn begin_secondary_draw_commands_for_target(
+        &self, cmd_buffer: vk::CommandBuffer, flags: vk::CommandBufferUsageFlags, target: GraphicsPipelineTarget,
+    ) -> VulkanResult<()> {
+        let color_format = target.color_format();
         let mut render_info = vk::CommandBufferInheritanceRenderingInfo::default()
-            .color_attachment_formats(slice::from_ref(&self.swapchain.format))
-            .depth_attachment_format(self.swapchain.depth_format)
-            .rasterization_samples(self.swapchain.samples);
+            .color_attachment_formats(slice::from_ref(&color_format))
+            .depth_attachment_format(target.depth_format())
+            .rasterization_samples(target.samples());
         let inherit_info = vk::CommandBufferInheritanceInfo::default().push_next(&mut render_info);
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE | flags)
@@ -688,6 +755,13 @@ impl VulkanEngine {
         &mut self, compute_passes: impl IntoIterator<Item = ComputePayload>, draw_commands: impl IntoIterator<Item = DrawPayload>,
         clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<bool> {
+        self.submit_frame_passes(compute_passes, draw_commands, clear_color, None)
+    }
+
+    pub(crate) fn submit_frame_passes(
+        &mut self, compute_passes: impl IntoIterator<Item = ComputePayload>, draw_commands: impl IntoIterator<Item = DrawPayload>,
+        clear_color: Option<[f32; 4]>, composite: Option<CompositeFrame>,
+    ) -> VulkanResult<bool> {
         let preparation_started = self.cpu_preparation_started.take().unwrap_or_else(Instant::now);
         if !self.swapchain_rebuild_reasons.is_empty() {
             // Callers that skipped prepare_frame may have recorded with the old extent.
@@ -698,12 +772,29 @@ impl VulkanEngine {
             }
             return Ok(false);
         }
-        let draw_cmds: Vec<_> = draw_commands.into_iter().collect();
-        if draw_cmds.iter().any(|draw| draw.swapchain_generation != self.swapchain_generation) {
+        let draws = FrameDraws {
+            scene: draw_commands.into_iter().collect(),
+            clear_color,
+            composite,
+        };
+        let scene_target = draws
+            .composite
+            .as_ref()
+            .map_or_else(|| GraphicsPipelineTarget::from_engine(self), |frame| frame.scene.target);
+        let passes = std::iter::once((draws.scene.as_slice(), scene_target)).chain(
+            draws
+                .composite
+                .as_ref()
+                .map(|frame| (frame.draws.as_slice(), presentation_target(self))),
+        );
+        if passes
+            .flat_map(|(draws, target)| draws.iter().map(move |draw| (draw, target)))
+            .any(|(draw, target)| draw.swapchain_generation != self.swapchain_generation || draw.target != target)
+        {
             return Err(VkError::invalid_argument(
                 "VulkanEngine::submit_frame_with_compute",
                 "draw_commands",
-                "draw was recorded for a different engine or swapchain",
+                "draw was recorded for a different engine, swapchain generation, or graphics target",
             ));
         }
         let compute_passes: Vec<_> = compute_passes.into_iter().collect();
@@ -750,7 +841,7 @@ impl VulkanEngine {
                 .reset_command_buffer(command_buffer, Default::default())
                 .describe_err("Failed to reset command buffer")?;
         }
-        self.record_primary_command_buffer(command_buffer, &compute_passes, &draw_cmds, image_idx as _, &completed, clear_color)?;
+        self.record_primary_command_buffer(command_buffer, &compute_passes, &draws, image_idx as _, &completed)?;
         let cpu_time = cpu_preparation + recording_started.elapsed();
         let timestamps = completed.timestamps();
 
@@ -783,7 +874,10 @@ impl VulkanEngine {
 
         self.cpu_time = cpu_time;
         frame.wait_frame = next_frame;
-        frame.payload = draw_cmds;
+        frame.payload = draws.scene;
+        if let Some(composite) = draws.composite {
+            frame.payload.extend(composite.draws);
+        }
         frame.compute_passes = compute_passes;
         self.current_frame += 1;
         self.uploaded_light_count = 0;
@@ -894,7 +988,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     ));
 
     let mut ring = CmdBufferRing::new(engine.device())?;
-    let abandoned = ring.begin_draw(&engine)?;
+    let abandoned = engine.overlay_context().begin_draw(&mut ring)?;
     let abandoned_buffer = abandoned.command_buffer();
     drop(abandoned);
     let vertices = Arc::new(engine.device.allocate_cpu_buffer(16, vk::BufferUsageFlags::VERTEX_BUFFER)?);
@@ -932,7 +1026,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let retained_indices = Arc::downgrade(&indices);
     let retained_pipeline = Arc::downgrade(&pipeline);
     let retained_next_pipeline = Arc::downgrade(&next_pipeline);
-    let mut recording = ring.begin_draw(&engine)?;
+    let mut recording = engine.overlay_context().begin_draw(&mut ring)?;
     assert_eq!(recording.command_buffer(), abandoned_buffer);
     // SAFETY: The recorder has no bound pipeline, so it rejects the call before using the writes.
     assert!(matches!(
@@ -962,7 +1056,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     recording.bind_index_buffer(&indices, 0, vk::IndexType::UINT32)?;
     let retained_slot = Arc::downgrade(recording.slot);
     let recorded = recording.finish()?;
-    let replacement = ring.begin_draw(&engine)?;
+    let replacement = engine.overlay_context().begin_draw(&mut ring)?;
     assert_ne!(replacement.command_buffer(), recorded.cmd_buffer);
     drop(replacement);
     drop(ring);
@@ -974,7 +1068,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let other_window = events.create_window(Window::default_attributes().with_visible(false))?;
     let other_engine = VulkanEngine::new(Arc::new(other_window), "Foreign binding device", Default::default())?;
     let mut other_ring = CmdBufferRing::new(other_engine.device())?;
-    let mut foreign_recording = other_ring.begin_draw(&other_engine)?;
+    let mut foreign_recording = other_engine.overlay_context().begin_draw(&mut other_ring)?;
     assert!(matches!(
         foreign_recording.bind_pipeline(&pipeline),
         Err(VkError::InvalidArgument { .. })
@@ -1072,13 +1166,16 @@ impl CmdBufferRing {
         })
     }
 
-    pub(crate) fn begin_draw(&mut self, engine: &VulkanEngine) -> VulkanResult<RecordingDrawCommands<'_>> {
+    pub(crate) fn begin_draw_for_target(
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget,
+    ) -> VulkanResult<RecordingDrawCommands<'_>> {
         let slot = self.reset_secondary_slot(engine)?;
         // SAFETY: The slot is reset and its ring is exclusively borrowed while recording.
-        unsafe { engine.begin_secondary_draw_commands(slot.buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT) }?;
+        unsafe { engine.begin_secondary_draw_commands_for_target(slot.buffer, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT, target) }?;
         Ok(RecordingDrawCommands {
             slot,
             swapchain_generation: engine.swapchain_generation,
+            target,
             bound_pipeline: None,
             resources: Vec::new(),
         })
@@ -1215,6 +1312,7 @@ impl std::ops::IndexMut<u64> for UploadBuffer {
 /// The device and current render target for recording draws after the scene.
 pub struct OverlayContext<'frame> {
     engine: &'frame VulkanEngine,
+    target: GraphicsPipelineTarget,
 }
 
 impl OverlayContext<'_> {
@@ -1223,7 +1321,7 @@ impl OverlayContext<'_> {
     }
 
     pub fn target(&self) -> GraphicsPipelineTarget {
-        GraphicsPipelineTarget::from_engine(self.engine)
+        self.target
     }
 
     pub fn extent(&self) -> vk::Extent2D {
@@ -1245,12 +1343,12 @@ impl OverlayContext<'_> {
     /// Shader modules and layouts must be live on this device. The other builder settings
     /// must satisfy Vulkan valid usage and match the shaders.
     pub unsafe fn build_pipeline(&self, builder: GraphicsPipelineBuilder<'_>) -> VulkanResult<Pipeline> {
-        unsafe { builder.render_to_swapchain(&self.engine.swapchain).build(self.engine) }
+        unsafe { builder.build_for_target(self.engine, self.target) }
     }
 
     /// Begin a managed secondary draw for this target.
     pub fn begin_draw<'ring>(&self, ring: &'ring mut CmdBufferRing) -> VulkanResult<RecordingDrawCommands<'ring>> {
-        ring.begin_draw(self.engine)
+        ring.begin_draw_for_target(self.engine, self.target)
     }
 }
 
@@ -1259,6 +1357,7 @@ impl OverlayContext<'_> {
 pub struct RecordingDrawCommands<'ring> {
     slot: &'ring mut Arc<CommandSlot>,
     swapchain_generation: u64,
+    target: GraphicsPipelineTarget,
     bound_pipeline: Option<Arc<Pipeline>>,
     resources: Vec<Arc<dyn Send + Sync>>,
 }
@@ -1285,6 +1384,13 @@ impl RecordingDrawCommands<'_> {
                 "RecordingDrawCommands::bind_pipeline",
                 "pipeline",
                 "secondary draws require a graphics pipeline",
+            ));
+        }
+        if pipeline.graphics_target != Some(self.target) {
+            return Err(VkError::invalid_argument(
+                "RecordingDrawCommands::bind_pipeline",
+                "pipeline",
+                "was built for a different graphics target",
             ));
         }
         if let Some(previous) = self.bound_pipeline.replace(pipeline.clone()) {
@@ -1469,6 +1575,7 @@ impl RecordingDrawCommands<'_> {
         Ok(DrawPayload {
             cmd_buffer,
             swapchain_generation: self.swapchain_generation,
+            target: self.target,
             resources: self.resources,
             on_frame_finish: None,
         })
@@ -1479,6 +1586,7 @@ impl RecordingDrawCommands<'_> {
 pub struct DrawPayload {
     cmd_buffer: vk::CommandBuffer,
     swapchain_generation: u64,
+    target: GraphicsPipelineTarget,
     resources: Vec<Arc<dyn Send + Sync>>,
     on_frame_finish: Option<Box<dyn FnOnce(&VulkanDevice) + Send + Sync>>,
 }
@@ -1512,6 +1620,7 @@ impl DrawPayload {
         Self {
             cmd_buffer,
             swapchain_generation: engine.swapchain_generation,
+            target: GraphicsPipelineTarget::from_engine(engine),
             resources: vec![owner],
             on_frame_finish: None,
         }

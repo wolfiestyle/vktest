@@ -182,8 +182,7 @@ impl MeshPipelineCache {
                         PipelineMode::Opaque
                     })
                     .descriptor_layouts(&layouts)
-                    .push_constants(&push_constants)
-                    .render_to_swapchain(&engine.swapchain);
+                    .push_constants(&push_constants);
                 builder.binding_desc.push(binding);
                 builder.attrib_desc = attributes;
 
@@ -195,16 +194,25 @@ impl MeshPipelineCache {
                         size: word_size,
                     },
                     vk::SpecializationMapEntry {
-                        constant_id: 0, // targetIsSrgb in unlit.frag.glsl
+                        constant_id: 2, // linearHdr in both mesh fragment shaders
                         offset: word_size as u32,
                         size: word_size,
                     },
+                    vk::SpecializationMapEntry {
+                        constant_id: 0, // targetIsSrgb in unlit.frag.glsl
+                        offset: (2 * word_size) as u32,
+                        size: word_size,
+                    },
                 ];
-                let values = [alpha_mode as u32, vk::Bool32::from(FormatInfo::is_srgb(target.color_format))];
-                let count = if shading == MeshShading::Unlit { 2 } else { 1 };
+                let values = [
+                    alpha_mode as u32,
+                    vk::Bool32::from(target.color_format() == crate::engine::HDR_SCENE_FORMAT),
+                    vk::Bool32::from(FormatInfo::is_srgb(target.color_format)),
+                ];
+                let count = if shading == MeshShading::Unlit { 3 } else { 2 };
                 let builder = builder.spec_constants(&specialization[..count], bytemuck::cast_slice(&values[..count]));
                 // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
-                let pipeline = unsafe { builder.build(engine) }?;
+                let pipeline = unsafe { builder.build_for_target(engine, target) }?;
                 Ok(entry.insert(Arc::new(pipeline)).clone())
             }
         }
@@ -455,7 +463,8 @@ impl<V: VertexInput> MeshRenderer<V> {
         V: 'static,
     {
         // SAFETY: The caller guarantees the draw ranges and material descriptors.
-        let mut payload = unsafe { self.render_draws(engine, submeshes.iter(), irrmap, prefmap, brdf_lut) }?;
+        let target = GraphicsPipelineTarget::from_engine(engine);
+        let mut payload = unsafe { self.render_draws(engine, target, submeshes.iter(), irrmap, prefmap, brdf_lut) }?;
         payload.keep_alive(material_owner);
         Ok(payload)
     }
@@ -464,8 +473,8 @@ impl<V: VertexInput> MeshRenderer<V> {
     /// Draw ranges and material descriptors must satisfy [Self::render]'s safety contract.
     /// The caller must retain the material resources in the returned payload.
     pub(crate) unsafe fn render_draws<'a>(
-        &mut self, engine: &VulkanEngine, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone, irrmap: &Texture, prefmap: &Texture,
-        brdf_lut: &Texture,
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone,
+        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<DrawPayload>
     where
         V: 'static,
@@ -489,10 +498,10 @@ impl<V: VertexInput> MeshRenderer<V> {
         }
         let has_draws = submeshes.clone().next().is_some();
         if has_draws {
-            self.prepare_draws(engine)?;
+            self.prepare_draws(engine, target)?;
         }
 
-        let mut recording = self.cmd_buffers.begin_draw(engine)?;
+        let mut recording = self.cmd_buffers.begin_draw_for_target(engine, target)?;
         if has_draws {
             let name = if submeshes.clone().any(|draw| draw.uses_blending()) {
                 c"Mesh geometry"
@@ -513,8 +522,8 @@ impl<V: VertexInput> MeshRenderer<V> {
         recording.finish()
     }
 
-    pub(crate) fn prepare_draws(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
-        self.rebuild_pipeline(engine)?;
+    pub(crate) fn prepare_draws(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<()> {
+        self.rebuild_pipeline_for_target(engine, target)?;
         let ubo = self.calc_uniforms(engine);
         self.obj_uniforms
             .for_overwrite(engine.get_current_frame())?
@@ -693,6 +702,10 @@ impl<V: VertexInput> MeshRenderer<V> {
 
     /// Refresh the mesh pipelines for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
+        self.rebuild_pipeline_for_target(engine, GraphicsPipelineTarget::from_engine(engine))
+    }
+
+    fn rebuild_pipeline_for_target(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
             return Err(VkError::invalid_argument(
                 "MeshRenderer::rebuild_pipeline",
@@ -700,7 +713,6 @@ impl<V: VertexInput> MeshRenderer<V> {
                 "must use the same device as the pipeline",
             ));
         }
-        let target = GraphicsPipelineTarget::from_engine(engine);
         if self.pipeline_target != target {
             self.pipelines = engine
                 .mesh_pipelines
@@ -1039,6 +1051,10 @@ pub struct SkyboxRenderer {
 
 impl SkyboxRenderer {
     pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
+        Self::new_for_target(engine, GraphicsPipelineTarget::from_engine(engine))
+    }
+
+    pub(crate) fn new_for_target(engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<Self> {
         let device = engine.device.clone();
         // SAFETY: Both stage modules are built from the engine shaders at compile time.
         let shader = unsafe {
@@ -1065,7 +1081,7 @@ impl SkyboxRenderer {
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(size_of::<SkyboxParams>() as _);
-        let pipeline = Self::create_pipeline(engine, &shader, &desc_layout, &push_constants)?;
+        let pipeline = Self::create_pipeline(engine, target, &shader, &desc_layout, &push_constants)?;
 
         let cmd_buffers = CmdBufferRing::new(&device)?;
 
@@ -1075,16 +1091,22 @@ impl SkyboxRenderer {
             push_constants,
             shader,
             pipeline: Arc::new(pipeline),
-            pipeline_target: GraphicsPipelineTarget::from_engine(engine),
+            pipeline_target: target,
             cmd_buffers,
             lod: 0.0,
         })
     }
 
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
+        self.render_for_target(engine, GraphicsPipelineTarget::from_engine(engine), cubemap)
+    }
+
+    pub(crate) fn render_for_target(
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, cubemap: &Texture,
+    ) -> VulkanResult<DrawPayload> {
         cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE, "SkyboxRenderer::render", "cubemap")?;
-        self.rebuild_pipeline(engine)?;
-        let mut recording = self.cmd_buffers.begin_draw(engine)?;
+        self.rebuild_pipeline_for_target(engine, target)?;
+        let mut recording = self.cmd_buffers.begin_draw_for_target(engine, target)?;
         recording.keep_alive(cubemap.storage.clone());
         recording.bind_pipeline(&self.pipeline)?;
         let cmd_buffer = recording.command_buffer();
@@ -1118,6 +1140,10 @@ impl SkyboxRenderer {
 
     /// Refresh the pipeline for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
+        self.rebuild_pipeline_for_target(engine, GraphicsPipelineTarget::from_engine(engine))
+    }
+
+    pub(crate) fn rebuild_pipeline_for_target(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
             return Err(VkError::invalid_argument(
                 "SkyboxRenderer::rebuild_pipeline",
@@ -1125,10 +1151,10 @@ impl SkyboxRenderer {
                 "must use the same device as the pipeline",
             ));
         }
-        let target = GraphicsPipelineTarget::from_engine(engine);
         if self.pipeline_target != target {
             self.pipeline = Arc::new(Self::create_pipeline(
                 engine,
+                target,
                 &self.shader,
                 &self.desc_layout,
                 &self.push_constants,
@@ -1139,15 +1165,22 @@ impl SkyboxRenderer {
     }
 
     fn create_pipeline(
-        engine: &VulkanEngine, shader: &Shader, desc_layout: &vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
+        engine: &VulkanEngine, target: GraphicsPipelineTarget, shader: &Shader, desc_layout: &vk::DescriptorSetLayout,
+        push_constants: &vk::PushConstantRange,
     ) -> VulkanResult<Pipeline> {
+        let entries = [vk::SpecializationMapEntry {
+            constant_id: 2,
+            offset: 0,
+            size: size_of::<vk::Bool32>(),
+        }];
+        let linear_hdr = vk::Bool32::from(target.color_format() == crate::engine::HDR_SCENE_FORMAT);
         let builder = Pipeline::builder_graphics(shader)
             .descriptor_layout(desc_layout)
             .push_constants(slice::from_ref(push_constants))
-            .render_to_swapchain(&engine.swapchain)
+            .spec_constants(&entries, bytemuck::bytes_of(&linear_hdr))
             .mode(PipelineMode::Background);
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
-        unsafe { builder.build(engine) }
+        unsafe { builder.build_for_target(engine, target) }
     }
 }
 

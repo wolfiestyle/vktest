@@ -1,6 +1,7 @@
 #version 450
 #include "mesh_fragment.inc.glsl"
 #include "srgb.inc.glsl"
+#include "tonemap.inc.glsl"
 
 layout(constant_id = 0) const bool targetIsSrgb = true;
 
@@ -25,7 +26,8 @@ void main() {
     if (unlitEmissiveEnabled()) {
         color += texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     }
-    // sRGB attachments encode linear RGB on write.
+    // Preserve authored unlit colors through tone mapping on the HDR path.
+    color = linearHdr ? inverseTonemapReinhard(color) : (targetIsSrgb ? color : linearToSrgb(color));
     float metallic = material.transmission_factor > 0.0 ? texture(texMetalRough, frag.uvMetalRough).b * material.base_pbr.b : 0.0;
-    outColor = meshOutputColor(targetIsSrgb ? color : linearToSrgb(color), baseColor.a, metallic, frag.uvTransmission);
+    outColor = meshOutputColor(color, baseColor.a, metallic, frag.uvTransmission);
 }

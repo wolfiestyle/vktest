@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use glam::Affine3A;
 
+use crate::engine::offscreen::{HdrCompositor, presentation_target};
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::model::{MeshId, ModelData};
 use crate::{
-    Baker, Camera, ComputePayload, CubeData, DeviceSelection, DrawPayload, ImageData, LightData, SkyboxRenderer, Texture, VkError,
-    VulkanDevice, VulkanEngine, VulkanResult,
+    Baker, Camera, ComputePayload, CubeData, DeviceSelection, DrawPayload, GraphicsPipelineTarget, ImageData, LightData, SkyboxRenderer,
+    Texture, VkError, VulkanDevice, VulkanEngine, VulkanResult,
 };
 
 pub use crate::{ComputeContext, OverlayContext};
@@ -190,6 +191,7 @@ pub struct SceneRenderer {
     black_cubemap: Texture,
     neutral_brdf: Texture,
     skybox: Option<SkyboxRenderer>,
+    hdr_compositor: Option<HdrCompositor>,
     blend_renderer: BlendRenderer,
     pool: yastl::Pool,
     mesh_draws: Vec<Option<VulkanResult<Option<DrawPayload>>>>,
@@ -208,6 +210,7 @@ impl SceneRenderer {
     }
 
     /// Apply render settings before creating the swapchain or any rendering pipelines.
+    /// Uses HDR compositing when the device supports the requested sample count.
     pub fn new_with_settings<W>(
         window: Arc<W>, app_name: &str, device_selection: DeviceSelection, settings: RenderSettings,
     ) -> VulkanResult<Self>
@@ -215,6 +218,16 @@ impl SceneRenderer {
         W: crate::WindowSurfaceOwner,
     {
         let engine = VulkanEngine::new_with_settings(window, app_name, device_selection, settings.msaa_samples, settings.vsync)?;
+        let samples = vk::SampleCountFlags::from_raw(settings.msaa_samples);
+        let hdr_compositor = HdrCompositor::new_if_supported(&engine, samples)?;
+        if hdr_compositor.is_some() {
+            tracing::debug!("Enabled HDR scene compositing by default");
+        } else {
+            tracing::warn!(
+                msaa_samples = settings.msaa_samples,
+                "HDR scene compositing unavailable, using direct rendering"
+            );
+        }
         let black_cubemap = engine.create_cubemap(1, 1, CubeData::from_array([&[0, 0, 0, 255]; 6]))?;
         let blend_renderer = BlendRenderer::new(&engine)?;
         // A BRDF value of (0, 1) keeps the shader's IBL math finite even for a
@@ -236,6 +249,7 @@ impl SceneRenderer {
             black_cubemap,
             neutral_brdf,
             skybox: None,
+            hdr_compositor,
             blend_renderer,
             pool: yastl::Pool::new(workers),
             mesh_draws: Vec::new(),
@@ -434,13 +448,42 @@ impl SceneRenderer {
 
     /// Queue settings for the next drawable frame.
     pub fn set_settings(&mut self, settings: RenderSettings) -> VulkanResult<()> {
-        self.engine.validate_msaa_samples(settings.msaa_samples)?;
+        let samples = self.engine.validate_msaa_samples(settings.msaa_samples)?;
+        if let Some(compositor) = &self.hdr_compositor {
+            validate_hdr_samples(compositor, samples, "SceneRenderer::set_settings")?;
+        }
         self.settings = settings;
         Ok(())
     }
 
+    /// Enable HDR compositing or switch to direct-to-swapchain rendering.
+    /// Enabling explicitly returns an error when the device lacks the required format or sample count.
+    pub fn set_hdr_compositing(&mut self, enabled: bool) -> VulkanResult<()> {
+        if enabled {
+            if self.hdr_compositor.is_none() {
+                let samples = vk::SampleCountFlags::from_raw(self.settings.msaa_samples);
+                let compositor = HdrCompositor::new_if_supported(&self.engine, samples)?.ok_or_else(|| {
+                    VkError::invalid_argument(
+                        "SceneRenderer::set_hdr_compositing",
+                        "enabled",
+                        "HDR compositing is unsupported at the current sample count",
+                    )
+                })?;
+                self.hdr_compositor = Some(compositor);
+            }
+        } else if self.hdr_compositor.take().is_some() {
+            tracing::debug!("Switched from HDR compositing to direct rendering");
+        }
+        Ok(())
+    }
+
     pub fn supported_msaa_samples(&self) -> impl Iterator<Item = u32> + use<> {
-        let mask = self.engine.device().dev_info().msaa_support.as_raw();
+        let device_samples = self.engine.device().dev_info().msaa_support;
+        let mask = self
+            .hdr_compositor
+            .as_ref()
+            .map_or(device_samples, |compositor| device_samples & compositor.supported_samples)
+            .as_raw();
         (0..=6).map(|i| 1 << i).filter(move |samples| samples & mask != 0)
     }
 
@@ -522,12 +565,24 @@ impl SceneRenderer {
         }
 
         let engine = &mut self.engine;
+        let mut composite = self
+            .hdr_compositor
+            .as_mut()
+            .map(|compositor| compositor.record(engine))
+            .transpose()?;
+        let swapchain_target = GraphicsPipelineTarget::from_engine(engine);
+        let scene_target = composite.as_ref().map_or(swapchain_target, |frame| frame.scene.target);
+        let overlay_target = if composite.is_some() {
+            presentation_target(engine)
+        } else {
+            swapchain_target
+        };
         let skybox = if let Some((cubemap, lod)) = skybox_view {
             if self.skybox.is_none() {
-                self.skybox = Some(SkyboxRenderer::new(engine)?);
+                self.skybox = Some(SkyboxRenderer::new_for_target(engine, scene_target)?);
             }
             let skybox = self.skybox.as_mut().unwrap();
-            skybox.rebuild_pipeline(engine)?;
+            skybox.rebuild_pipeline_for_target(engine, scene_target)?;
             skybox.lod = lod;
             Some((skybox, cubemap))
         } else {
@@ -550,15 +605,15 @@ impl SceneRenderer {
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {
             for (mesh, result) in meshes.iter_mut().zip(&mut self.mesh_draws).filter(|(mesh, _)| mesh.enabled) {
-                scope.execute(|| *result = Some(mesh.render_visible(engine, irradiance, prefiltered, brdf)));
+                scope.execute(move || *result = Some(mesh.render_visible(engine, scene_target, irradiance, prefiltered, brdf)));
             }
             if let Some((skybox, cubemap)) = skybox {
                 let result = &mut skybox_draw;
-                scope.execute(move || *result = Some(skybox.render(engine, cubemap)));
+                scope.execute(move || *result = Some(skybox.render_for_target(engine, scene_target, cubemap)));
             }
             frame
                 .overlay
-                .and_then(|overlay| overlay.record(&engine.overlay_context()).transpose())
+                .and_then(|overlay| overlay.record(&engine.draw_context(overlay_target)).transpose())
         });
 
         let mut visibility = PrimitiveVisibility::default();
@@ -573,7 +628,20 @@ impl SceneRenderer {
             .iter()
             .zip(&self.mesh_draws)
             .filter_map(|(mesh, draw)| draw.as_ref().is_some_and(Result::is_ok).then_some(mesh));
-        let blended = self.blend_renderer.render(engine, prepared, irradiance, prefiltered, brdf);
+        let blended = self
+            .blend_renderer
+            .render_for_target(engine, scene_target, prepared, irradiance, prefiltered, brdf);
+        let mut overlay_draw = overlay_draw;
+        let log_draw = |result| match result {
+            Ok(draw) => Some(draw),
+            Err(err) => {
+                tracing::warn!(error = %err, "Skipping draw commands");
+                None
+            }
+        };
+        if let Some(frame) = &mut composite {
+            frame.draws.extend(overlay_draw.take().and_then(log_draw));
+        }
         let draws = self
             .mesh_draws
             .drain(..)
@@ -582,14 +650,8 @@ impl SceneRenderer {
             .chain(skybox_draw)
             .chain(blended.transpose())
             .chain(overlay_draw)
-            .filter_map(|result| match result {
-                Ok(draw) => Some(draw),
-                Err(err) => {
-                    tracing::warn!(error = %err, "Skipping draw commands");
-                    None
-                }
-            });
-        match self.engine.submit_frame_with_compute(compute_passes, draws, clear_color)? {
+            .filter_map(log_draw);
+        match self.engine.submit_frame_passes(compute_passes, draws, clear_color, composite)? {
             true => {
                 self.last_primitive_visibility = Some((frame.scene, visibility));
                 self.log_frame_performance(visibility);
@@ -637,4 +699,15 @@ impl SceneRenderer {
             "Frame performance"
         );
     }
+}
+
+fn validate_hdr_samples(compositor: &HdrCompositor, samples: vk::SampleCountFlags, operation: &'static str) -> VulkanResult<()> {
+    if !compositor.supported_samples.contains(samples) {
+        return Err(VkError::invalid_argument(
+            operation,
+            "msaa_samples",
+            "sample count is unsupported for HDR scene color",
+        ));
+    }
+    Ok(())
 }

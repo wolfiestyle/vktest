@@ -1,5 +1,6 @@
 #version 450
 #include "tonemap.inc.glsl"
+layout(constant_id = 2) const bool linearHdr = false;
 layout(push_constant) uniform PushConstants {
     mat4 viewproj_inv;
     vec4 params; // .x = lod, .z = far_depth
@@ -13,6 +14,6 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     vec3 radiance = textureLod(skybox, eyeDirection, params.x).rgb;
-    vec3 color = tonemapReinhard(radiance);
+    vec3 color = linearHdr ? radiance : tonemapReinhard(radiance);
     outColor = vec4(color, 1.0);
 }

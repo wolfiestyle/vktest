@@ -3,8 +3,8 @@ use super::frustum::Frustum;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::MeshGeometry;
 use crate::{
-    Camera, CmdBufferRing, DrawPayload, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, Texture, VkBuffer, VkError,
-    VulkanDevice, VulkanEngine, VulkanResult,
+    Camera, CmdBufferRing, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading,
+    Texture, VkBuffer, VkError, VulkanDevice, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -38,6 +38,7 @@ pub struct SceneMesh {
 
 struct PreparedBlend {
     frame: (u64, u64),
+    target: GraphicsPipelineTarget,
     uniforms: Arc<VkBuffer>,
 }
 
@@ -122,11 +123,15 @@ impl SceneMesh {
 
     /// Cull against the current camera, record visible opaque and masked draws, and prepare visible blended draws.
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
-        match self.render_visible(engine, irrmap, prefmap, brdf_lut)? {
+        let target = GraphicsPipelineTarget::from_engine(engine);
+        match self.render_visible(engine, target, irrmap, prefmap, brdf_lut)? {
             Some(draw) => Ok(draw),
             None => {
                 // SAFETY: There are no draw ranges or material descriptors in this payload.
-                let result = unsafe { self.renderer.render_draws(engine, std::iter::empty(), irrmap, prefmap, brdf_lut) };
+                let result = unsafe {
+                    self.renderer
+                        .render_draws(engine, target, std::iter::empty(), irrmap, prefmap, brdf_lut)
+                };
                 if result.is_err() {
                     self.prepared_blend = None;
                 }
@@ -155,7 +160,7 @@ impl SceneMesh {
     }
 
     pub(crate) fn render_visible(
-        &mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
         self.prepared_blend = None;
         self.validate_draw_source(engine)?;
@@ -177,20 +182,21 @@ impl SceneMesh {
         let payload = if self.visible_opaque.is_empty() {
             if !self.visible_blended.is_empty() {
                 // The blended pass shares this instance's pipeline and object uniforms.
-                self.renderer.prepare_draws(engine)?;
+                self.renderer.prepare_draws(engine, target)?;
             }
             None
         } else {
             let draws = self.visible_opaque.iter().map(|&index| &self.mesh.opaque[index].draw);
             // SAFETY: These immutable draws were validated at upload for this geometry and materials.
             // The source check above ties them to the current renderer and device.
-            let mut payload = unsafe { self.renderer.render_draws(engine, draws, irrmap, prefmap, brdf_lut) }?;
+            let mut payload = unsafe { self.renderer.render_draws(engine, target, draws, irrmap, prefmap, brdf_lut) }?;
             payload.keep_alive(self.mesh.clone());
             Some(payload)
         };
         if !self.visible_blended.is_empty() {
             self.prepared_blend = Some(PreparedBlend {
                 frame: engine.frame_id(),
+                target,
                 uniforms: Arc::clone(self.renderer.object_uniforms(engine)),
             });
         }
@@ -218,16 +224,30 @@ impl BlendRenderer {
         &mut self, engine: &VulkanEngine, meshes: impl IntoIterator<Item = &'a SceneMesh>, irrmap: &Texture, prefmap: &Texture,
         brdf_lut: &Texture,
     ) -> VulkanResult<Option<DrawPayload>> {
+        self.render_for_target(
+            engine,
+            GraphicsPipelineTarget::from_engine(engine),
+            meshes,
+            irrmap,
+            prefmap,
+            brdf_lut,
+        )
+    }
+
+    pub(crate) fn render_for_target<'a>(
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: impl IntoIterator<Item = &'a SceneMesh>,
+        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+    ) -> VulkanResult<Option<DrawPayload>> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
         let frame = engine.frame_id();
         for mesh in meshes.into_iter().filter(|mesh| !mesh.visible_blended.is_empty()) {
             mesh.validate_draw_source(engine)?;
-            if !mesh
-                .prepared_blend
-                .as_ref()
-                .is_some_and(|prepared| prepared.frame == frame && Arc::ptr_eq(&prepared.uniforms, mesh.renderer.object_uniforms(engine)))
-            {
+            if !mesh.prepared_blend.as_ref().is_some_and(|prepared| {
+                prepared.frame == frame
+                    && prepared.target == target
+                    && Arc::ptr_eq(&prepared.uniforms, mesh.renderer.object_uniforms(engine))
+            }) {
                 return Err(VkError::invalid_argument(
                     "BlendRenderer::render",
                     "meshes",
@@ -251,7 +271,7 @@ impl BlendRenderer {
         // Stable sorting preserves scene and primitive order for equal depths.
         draws.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut recording = self.cmd_buffers.begin_draw(engine)?;
+        let mut recording = self.cmd_buffers.begin_draw_for_target(engine, target)?;
         let cmd_buffer = recording.command_buffer();
         {
             let _label = self

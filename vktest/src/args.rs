@@ -30,6 +30,14 @@ pub(crate) struct Arguments {
     vsync: Option<Toggle>,
     #[arg(long, help = "Disable the egui overlay for the run")]
     pub no_gui: bool,
+    #[arg(
+        long,
+        conflicts_with = "no_hdr_composite",
+        help = "Require HDR compositing, which is enabled by default when supported"
+    )]
+    pub hdr_composite: bool,
+    #[arg(long, help = "Render directly to the swapchain without HDR compositing")]
+    pub no_hdr_composite: bool,
     #[arg(long, help = "Initial glTF scene index (zero-based)")]
     pub scene: Option<usize>,
     #[arg(long, value_parser = value_parser!(u32).range(1..), help = "Initial camera number in the selected scene (one-based)")]
@@ -213,6 +221,16 @@ mod tests {
     }
 
     #[test]
+    fn accepts_an_explicit_direct_rendering_override() {
+        let args = Arguments::try_parse_from(["vktest", "--no-hdr-composite"]).unwrap();
+        assert!(args.no_hdr_composite);
+        let conflict = Arguments::try_parse_from(["vktest", "--hdr-composite", "--no-hdr-composite"])
+            .err()
+            .unwrap();
+        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
     fn applies_benchmark_settings_and_aims_from_the_overridden_position() {
         let args = Arguments::try_parse_from([
             "vktest",
@@ -223,6 +241,7 @@ mod tests {
             "--vsync",
             "off",
             "--no-gui",
+            "--hdr-composite",
             "--scene",
             "2",
             "--camera",
@@ -247,7 +266,7 @@ mod tests {
                 vsync: false
             }
         );
-        assert!(args.no_gui && args.lock_camera);
+        assert!(args.no_gui && args.hdr_composite && args.lock_camera);
         assert_eq!((args.scene, args.camera, args.frame_limit), (Some(2), Some(3), Some(600)));
         let camera = args.configure_camera(Camera::default()).unwrap();
         assert_eq!(camera.position, Vec3::new(-8.0, 1.6, 0.0));

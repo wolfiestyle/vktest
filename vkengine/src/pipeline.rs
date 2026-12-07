@@ -17,6 +17,17 @@ pub struct GraphicsPipelineTarget {
 }
 
 impl GraphicsPipelineTarget {
+    /// Describe the attachments for pipeline creation and secondary command inheritance.
+    /// Use `vk::Format::UNDEFINED` for a pass with no depth attachment.
+    pub fn new(color_format: vk::Format, depth_format: vk::Format, samples: vk::SampleCountFlags, reverse_depth: bool) -> Self {
+        Self {
+            color_format,
+            depth_format,
+            samples,
+            reverse_depth,
+        }
+    }
+
     pub fn color_format(self) -> vk::Format {
         self.color_format
     }
@@ -47,6 +58,7 @@ pub struct Pipeline {
     pub(crate) handle: VkOwned<vk::Pipeline>,
     pub(crate) layout: VkOwned<vk::PipelineLayout>,
     pub(crate) bind_point: vk::PipelineBindPoint,
+    pub(crate) graphics_target: Option<GraphicsPipelineTarget>,
     layout_info: PipelineLayoutInfo,
 }
 
@@ -243,7 +255,7 @@ impl Pipeline {
     }
 
     fn create_graphics_pipeline(
-        engine: &VulkanEngine, layout: vk::PipelineLayout, params: GraphicsPipelineBuilder,
+        engine: &VulkanEngine, layout: vk::PipelineLayout, params: GraphicsPipelineBuilder, target: GraphicsPipelineTarget,
     ) -> VulkanResult<VkOwned<vk::Pipeline>> {
         let spec_info = vk::SpecializationInfo::default()
             .map_entries(params.spec_entries)
@@ -291,7 +303,7 @@ impl Pipeline {
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
 
         let multisample_ci = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(engine.swapchain.samples)
+            .rasterization_samples(target.samples)
             .min_sample_shading(1.0);
 
         let color_attach = vk::PipelineColorBlendAttachmentState::default()
@@ -312,14 +324,14 @@ impl Pipeline {
         let depth_stencil_ci = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(params.mode.depth_test())
             .depth_write_enable(params.mode.depth_write())
-            .depth_compare_op(params.mode.depth_compare_op(engine.reverse_depth))
+            .depth_compare_op(params.mode.depth_compare_op(target.reverse_depth))
             .depth_bounds_test_enable(false)
             .min_depth_bounds(0.0)
             .max_depth_bounds(1.0);
 
         let mut pipeline_rendering_ci = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(slice::from_ref(&params.color_format))
-            .depth_attachment_format(params.depth_format);
+            .color_attachment_formats(slice::from_ref(&target.color_format))
+            .depth_attachment_format(target.depth_format);
 
         let pipeline_ci = vk::GraphicsPipelineCreateInfo::default()
             .stages(&shader_stages_ci)
@@ -468,17 +480,28 @@ impl<'a> GraphicsPipelineBuilder<'a> {
     /// Shader modules and descriptor layouts must be live on the engine device. All layout,
     /// specialization and pipeline state must satisfy Vulkan valid usage for that device and shaders.
     pub unsafe fn build(self, engine: &VulkanEngine) -> VulkanResult<Pipeline> {
+        let target = GraphicsPipelineTarget::new(self.color_format, self.depth_format, engine.swapchain.samples, engine.reverse_depth);
+        // SAFETY: The caller supplies valid pipeline inputs compatible with this target.
+        unsafe { self.build_for_target(engine, target) }
+    }
+
+    /// Build for the supplied attachment formats and sample count.
+    ///
+    /// # Safety
+    /// The requirements of [Self::build] apply, including compatibility with this target.
+    pub unsafe fn build_for_target(self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<Pipeline> {
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(self.desc_layouts)
             .push_constant_ranges(self.push_constants);
         // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
         let layout = unsafe { info.create_owned(&engine.device) }?;
         let layout_info = PipelineLayoutInfo::new(*layout, self.push_constants);
-        let handle = Pipeline::create_graphics_pipeline(engine, *layout, self)?;
+        let handle = Pipeline::create_graphics_pipeline(engine, *layout, self, target)?;
         Ok(Pipeline {
             handle,
             layout,
             bind_point: vk::PipelineBindPoint::GRAPHICS,
+            graphics_target: Some(target),
             layout_info,
         })
     }
@@ -539,6 +562,7 @@ impl<'a> ComputePipelineBuilder<'a> {
             handle,
             layout,
             bind_point: vk::PipelineBindPoint::COMPUTE,
+            graphics_target: None,
             layout_info,
         })
     }
@@ -550,11 +574,12 @@ pub enum PipelineMode {
     Transparent,
     Background,
     Overlay,
+    Fullscreen,
 }
 
 impl PipelineMode {
     fn depth_test(self) -> bool {
-        !matches!(self, Self::Overlay)
+        !matches!(self, Self::Overlay | Self::Fullscreen)
     }
 
     fn depth_write(self) -> bool {
@@ -566,13 +591,13 @@ impl PipelineMode {
             Self::Opaque | Self::Transparent if rev_depth => vk::CompareOp::GREATER,
             Self::Opaque | Self::Transparent => vk::CompareOp::LESS,
             Self::Background => vk::CompareOp::EQUAL,
-            Self::Overlay => vk::CompareOp::ALWAYS,
+            Self::Overlay | Self::Fullscreen => vk::CompareOp::ALWAYS,
         }
     }
 
     fn cull_mode(self) -> vk::CullModeFlags {
         match self {
-            Self::Background | Self::Overlay => vk::CullModeFlags::NONE,
+            Self::Background | Self::Overlay | Self::Fullscreen => vk::CullModeFlags::NONE,
             _ => vk::CullModeFlags::BACK,
         }
     }

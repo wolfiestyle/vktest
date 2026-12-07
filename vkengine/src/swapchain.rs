@@ -274,41 +274,53 @@ impl SwapchainState {
     }
 
     pub(crate) fn color_attachment(&self, image_idx: usize, clear_color: Option<[f32; 4]>) -> vk::RenderingAttachmentInfo<'_> {
-        let attachment = if let Some(msaa_imgview) = self.msaa_imgview.as_deref() {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(*msaa_imgview)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
-                .resolve_image_view(*self.image_views[image_idx])
-                .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        } else {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(*self.image_views[image_idx])
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .store_op(vk::AttachmentStoreOp::STORE)
-        };
-        match clear_color {
-            Some(float32) => attachment.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue {
-                color: vk::ClearColorValue { float32 },
-            }),
-            None => attachment.load_op(vk::AttachmentLoadOp::DONT_CARE),
-        }
+        rendering_color_attachment(*self.image_views[image_idx], self.msaa_imgview.as_deref().copied(), clear_color)
     }
 
     pub(crate) fn depth_attachment(&self, rev_depth: bool) -> vk::RenderingAttachmentInfo<'_> {
-        vk::RenderingAttachmentInfo::default()
-            .image_view(*self.depth_imgview.as_deref().expect("missing depth image view"))
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .clear_value(vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: if rev_depth { 0.0 } else { 1.0 },
-                    stencil: 0,
-                },
-            })
+        rendering_depth_attachment(*self.depth_imgview.as_deref().expect("missing depth image view"), rev_depth)
     }
+
+    pub(crate) fn presentation_color_attachment(&self, image_idx: usize) -> vk::RenderingAttachmentInfo<'_> {
+        rendering_color_attachment(*self.image_views[image_idx], None, None)
+    }
+}
+
+pub(crate) fn rendering_color_attachment(
+    color: vk::ImageView, msaa: Option<vk::ImageView>, clear_color: Option<[f32; 4]>,
+) -> vk::RenderingAttachmentInfo<'static> {
+    let layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+    let attachment = vk::RenderingAttachmentInfo::default().image_layout(layout);
+    let attachment = if let Some(msaa) = msaa {
+        attachment
+            .image_view(msaa)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+            .resolve_image_view(color)
+            .resolve_image_layout(layout)
+    } else {
+        attachment.image_view(color).store_op(vk::AttachmentStoreOp::STORE)
+    };
+    match clear_color {
+        Some(float32) => attachment.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue {
+            color: vk::ClearColorValue { float32 },
+        }),
+        None => attachment.load_op(vk::AttachmentLoadOp::DONT_CARE),
+    }
+}
+
+pub(crate) fn rendering_depth_attachment(depth: vk::ImageView, reverse_depth: bool) -> vk::RenderingAttachmentInfo<'static> {
+    vk::RenderingAttachmentInfo::default()
+        .image_view(depth)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .clear_value(vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: if reverse_depth { 0.0 } else { 1.0 },
+                stencil: 0,
+            },
+        })
 }
 
 impl Drop for SwapchainState {
