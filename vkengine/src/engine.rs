@@ -604,24 +604,49 @@ impl VulkanEngine {
                 pool.cmd_write(cmd_buffer, FrameTimestamp::Start);
             }
             if let Some(composite) = &draws.composite {
-                if let Some((snapshot, late_draws)) = &composite.transmission {
+                if let Some(transmission) = &composite.transmission {
+                    let snapshot = &transmission.snapshot;
                     {
-                        let label = if composite.scene.target.samples() == vk::SampleCountFlags::TYPE_1 {
-                            c"Opaque HDR scene"
+                        let _rendering = self.device.command_label(cmd_buffer, c"Opaque HDR scene", [0.25, 0.50, 0.65, 1.0]);
+                        let color = if transmission.snapshot_blends.is_some() {
+                            composite.scene.stored_color_attachment(clear_color)
                         } else {
-                            c"Opaque HDR scene and snapshot resolve"
+                            composite.scene.prepare_opaque_resolve(&self.device, cmd_buffer, snapshot);
+                            composite.scene.opaque_color_attachment(clear_color, snapshot)
                         };
-                        let _rendering = self.device.command_label(cmd_buffer, label, [0.25, 0.50, 0.65, 1.0]);
-                        composite.scene.prepare_opaque_resolve(&self.device, cmd_buffer, snapshot);
                         self.record_draw_scope(
                             cmd_buffer,
                             composite.scene.render_area(),
                             &draws.scene,
-                            &composite.scene.opaque_color_attachment(clear_color, snapshot),
+                            &color,
                             Some(&composite.scene.depth_attachment().store_op(vk::AttachmentStoreOp::STORE)),
                         );
                     }
-                    composite.scene.capture_opaque(&self.device, cmd_buffer, snapshot)?;
+                    if let Some(snapshot_blends) = &transmission.snapshot_blends {
+                        {
+                            let _rendering = self.device.command_label(
+                                cmd_buffer,
+                                c"Blend alpha into transmission snapshot",
+                                [0.20, 0.55, 0.55, 1.0],
+                            );
+                            composite.scene.prepare_snapshot_blends(&self.device, cmd_buffer, snapshot);
+                            self.record_draw_scope(
+                                cmd_buffer,
+                                composite.scene.render_area(),
+                                slice::from_ref(snapshot_blends),
+                                &snapshot.blend_color_attachment(),
+                                Some(
+                                    &composite.scene.depth_attachment()
+                                        .load_op(vk::AttachmentLoadOp::LOAD)
+                                        .store_op(vk::AttachmentStoreOp::STORE),
+                                ),
+                            );
+                        }
+                        composite.scene.reuse_depth(cmd_buffer);
+                        snapshot.prepare_mips(&self.device, cmd_buffer, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+                    } else {
+                        composite.scene.capture_opaque(&self.device, cmd_buffer, snapshot)?;
+                    }
                     {
                         let _rendering =
                             self.device
@@ -629,7 +654,7 @@ impl VulkanEngine {
                         self.record_draw_scope(
                             cmd_buffer,
                             composite.scene.render_area(),
-                            slice::from_ref(late_draws),
+                            slice::from_ref(&transmission.late_draws),
                             &composite.scene.resume_color_attachment(),
                             Some(&composite.scene.depth_attachment().load_op(vk::AttachmentLoadOp::LOAD)),
                         );
@@ -832,7 +857,15 @@ impl VulkanEngine {
                 draws
                     .composite
                     .as_ref()
-                    .and_then(|frame| frame.transmission.as_ref().map(|(_, draw)| (slice::from_ref(draw), scene_target))),
+                    .and_then(|frame| frame.transmission.as_ref())
+                    .into_iter()
+                    .flat_map(|transmission| {
+                        transmission
+                            .snapshot_blends
+                            .iter()
+                            .chain(std::iter::once(&transmission.late_draws))
+                            .map(|draw| (slice::from_ref(draw), scene_target))
+                    }),
             )
             .chain(
                 draws
@@ -929,8 +962,9 @@ impl VulkanEngine {
         frame.wait_frame = next_frame;
         frame.payload = draws.scene;
         if let Some(composite) = draws.composite {
-            if let Some((_, late_draw)) = composite.transmission {
-                frame.payload.push(late_draw);
+            if let Some(transmission) = composite.transmission {
+                frame.payload.extend(transmission.snapshot_blends);
+                frame.payload.push(transmission.late_draws);
             }
             frame.payload.extend(composite.draws);
         }

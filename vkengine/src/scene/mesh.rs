@@ -5,7 +5,7 @@ use crate::model::{Aabb, Vertex};
 use crate::renderer::MeshGeometry;
 use crate::{
     Camera, CmdBufferRing, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading,
-    Texture, VkBuffer, VkError, VulkanDevice, VulkanEngine, VulkanResult,
+    Texture, VkBuffer, VkError, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -128,6 +128,12 @@ impl SceneMesh {
             .any(|&index| self.mesh.blended[index].draw.uses_scene_transmission())
     }
 
+    pub(super) fn has_visible_non_transmissive_blends(&self) -> bool {
+        self.visible_blended
+            .iter()
+            .any(|&index| !self.mesh.blended[index].draw.uses_scene_transmission())
+    }
+
     /// Cull against the current camera, record visible opaque and masked draws, and prepare visible blended draws.
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
         let target = GraphicsPipelineTarget::from_engine(engine);
@@ -213,15 +219,21 @@ impl SceneMesh {
 
 /// Records blended draws across mesh instances in back-to-front order.
 pub struct BlendRenderer {
-    device: Arc<VulkanDevice>,
     cmd_buffers: CmdBufferRing,
+    snapshot_cmd_buffers: Option<CmdBufferRing>,
+}
+
+#[derive(Default)]
+pub(super) struct BlendPasses {
+    pub(super) scene: Option<DrawPayload>,
+    pub(super) snapshot: Option<DrawPayload>,
 }
 
 impl BlendRenderer {
     pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
         Ok(Self {
-            device: Arc::clone(engine.device()),
             cmd_buffers: CmdBufferRing::new(engine.device())?,
+            snapshot_cmd_buffers: None,
         })
     }
 
@@ -238,12 +250,13 @@ impl BlendRenderer {
             [irrmap, prefmap, brdf_lut],
             None,
         )
+        .map(|passes| passes.scene)
     }
 
-    pub(crate) fn render_for_target<'a>(
+    pub(super) fn render_for_target<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: impl IntoIterator<Item = &'a SceneMesh>,
         lighting: [&Texture; 3], snapshot: Option<&Arc<OpaqueSnapshot>>,
-    ) -> VulkanResult<Option<DrawPayload>> {
+    ) -> VulkanResult<BlendPasses> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
         let frame = engine.frame_id();
@@ -272,7 +285,7 @@ impl BlendRenderer {
             }));
         }
         if draws.is_empty() {
-            return Ok(None);
+            return Ok(BlendPasses::default());
         }
         // Resolve coverage-opaque transmission before any alpha-blended draws.
         // Stable sorting preserves scene and primitive order for equal depths.
@@ -280,14 +293,39 @@ impl BlendRenderer {
             |draw: &MeshRenderData| snapshot.is_some() && draw.uses_scene_transmission() && draw.alpha_mode != MeshAlphaMode::Blend;
         draws.sort_by(|a, b| writes_depth(b.2).cmp(&writes_depth(a.2)).then_with(|| b.0.total_cmp(&a.0)));
 
-        let mut recording = self.cmd_buffers.begin_draw_for_target(engine, target)?;
+        let snapshot_draw = if snapshot.is_some_and(|snapshot| snapshot.can_capture_blends(target.samples())) {
+            let background_draws: Vec<_> = draws.iter().copied().filter(|entry| !entry.2.uses_scene_transmission()).collect();
+            if background_draws.is_empty() {
+                None
+            } else {
+                let commands = match &mut self.snapshot_cmd_buffers {
+                    Some(commands) => commands,
+                    None => self.snapshot_cmd_buffers.insert(CmdBufferRing::new(engine.device())?),
+                };
+                Some(Self::record_pass(commands, engine, target, lighting, &background_draws, None)?)
+            }
+        } else {
+            None
+        };
+        let scene = Self::record_pass(&mut self.cmd_buffers, engine, target, lighting, &draws, snapshot)?;
+        Ok(BlendPasses {
+            scene: Some(scene),
+            snapshot: snapshot_draw,
+        })
+    }
+
+    fn record_pass(
+        commands: &mut CmdBufferRing, engine: &VulkanEngine, target: GraphicsPipelineTarget, lighting: [&Texture; 3],
+        draws: &[(f32, &SceneMesh, &MeshRenderData)], snapshot: Option<&Arc<OpaqueSnapshot>>,
+    ) -> VulkanResult<DrawPayload> {
+        let mut recording = commands.begin_draw_for_target(engine, target)?;
         if let Some(snapshot) = snapshot {
             recording.keep_alive(snapshot.clone());
         }
         let cmd_buffer = recording.command_buffer();
         {
-            let _label = self
-                .device
+            let _label = engine
+                .device()
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
             for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
                 recording.keep_alive(run[0].1.mesh.clone());
@@ -305,6 +343,6 @@ impl BlendRenderer {
                 }?;
             }
         }
-        recording.finish().map(Some)
+        recording.finish()
     }
 }
