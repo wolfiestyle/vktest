@@ -4,6 +4,49 @@ use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use std::{io::Cursor, path::Path};
 
 #[test]
+fn reports_required_draco_before_accessor_validation_errors() {
+    let model = br#"{
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_draco_mesh_compression", "KHR_texture_basisu"],
+        "extensionsRequired": ["KHR_texture_basisu", "KHR_draco_mesh_compression"],
+        "accessors": [{"componentType": 5126, "count": 3, "type": "VEC3"}]
+    }"#;
+
+    let error = GltfData::from_memory(model).unwrap_err();
+    assert_eq!(error.to_string(), "Unsupported required glTF extension: KHR_draco_mesh_compression");
+}
+
+#[test]
+fn lists_all_unsupported_required_extensions_in_one_error() {
+    let model = br#"{
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_draco_mesh_compression", "KHR_texture_basisu", "MSFT_texture_dds", "EXT_meshopt_compression"],
+        "extensionsRequired": ["KHR_draco_mesh_compression", "KHR_texture_basisu", "MSFT_texture_dds"],
+        "accessors": [{"componentType": 5126, "count": 3, "type": "VEC3"}]
+    }"#;
+
+    let error = GltfData::from_memory(model).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unsupported required glTF extensions: KHR_draco_mesh_compression, MSFT_texture_dds"
+    );
+}
+
+#[test]
+fn reports_validation_errors_when_required_extensions_are_supported() {
+    let model = br#"{
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_draco_mesh_compression", "KHR_texture_basisu"],
+        "extensionsRequired": ["KHR_texture_basisu"],
+        "accessors": [{"componentType": 5126, "count": 3, "type": "VEC3"}]
+    }"#;
+
+    let error = GltfData::from_memory(model).unwrap_err();
+    assert!(matches!(&error, ImportError::Gltf(gltf::Error::Validation(_))), "{error}");
+    assert!(error.to_string().contains("accessors[0].bufferView"), "{error}");
+}
+
+#[test]
 fn decodes_embedded_buffer_data_uris() {
     let model = br#"{
         "asset": {"version": "2.0"},

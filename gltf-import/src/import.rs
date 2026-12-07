@@ -4,6 +4,7 @@ use crate::scene::{Camera, CameraId, Light, LightId, Node, NodeId, Scene};
 use crate::types::*;
 use crate::uri::{ModelDirectory, Uri};
 use gltf::Document;
+use gltf::json::{self, validation::Validate};
 use image::{DynamicImage, ImageFormat};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -39,20 +40,35 @@ impl GltfData {
         let directory = ModelDirectory::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
         // The caller selects the model path. Only URIs from the model are confined to its directory.
         let file = File::open(path).map_err(|err| ImportError::Io(err, path.into()))?;
-        let gltf = gltf::Gltf::from_reader(BufReader::new(file))?;
+        let gltf = gltf::Gltf::from_reader_without_validation(BufReader::new(file))?;
         Self::import_gltf(gltf, Some(&directory))
     }
 
     pub fn from_memory(bytes: &[u8]) -> ImportResult<Self> {
-        let gltf = gltf::Gltf::from_slice(bytes)?;
+        let gltf = gltf::Gltf::from_slice_without_validation(bytes)?;
         Self::import_gltf(gltf, None)
     }
 
     fn import_gltf(gltf: gltf::Gltf, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Self> {
-        // allow_empty_texture also admits DDS, which the importer does not implement.
-        if gltf.document.extensions_required().any(|ext| ext == "MSFT_texture_dds") {
-            return Err(ImportError::UnsupportedExtension("MSFT_texture_dds".into()));
+        // Check required extensions first because missing extension support can cause
+        // cascading validation errors. allow_empty_texture admits DDS, which we cannot load.
+        let unsupported: Vec<_> = gltf
+            .document
+            .extensions_required()
+            .filter(|ext| *ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext))
+            .map(str::to_owned)
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(ImportError::UnsupportedExtensions(unsupported));
         }
+
+        let root = gltf.document.as_json();
+        let mut errors = Vec::new();
+        root.validate(root, json::Path::new, &mut |path, error| errors.push((path(), error)));
+        if !errors.is_empty() {
+            return Err(gltf::Error::Validation(errors).into());
+        }
+
         let image_count = gltf.document.images().len();
         let textures = gltf
             .document

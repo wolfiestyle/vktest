@@ -59,6 +59,6 @@ pub enum ImportError {
     #[error("Invalid texture {texture}: {reason}")]
     InvalidTexture { texture: usize, reason: String },
 
-    #[error("Unsupported required glTF extension: {0}")]
-    UnsupportedExtension(String),
+    #[error("Unsupported required glTF extension{suffix}: {}", .0.join(", "), suffix = if .0.len() == 1 { "" } else { "s" })]
+    UnsupportedExtensions(Vec<String>),
 }
