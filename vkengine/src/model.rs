@@ -181,6 +181,8 @@ pub struct MaterialDesc {
     pub occlusion_strength: f32,
     /// Fraction of light transmitted by the dielectric part of the material.
     pub transmission_factor: f32,
+    /// Dielectric index of refraction. Zero selects glTF's legacy full-reflection mode.
+    pub ior: f32,
     /// Linear RGB emissive factor.
     pub emissive: Vec3,
     /// Color texture bindings use sRGB for encoded color and linear alpha.
@@ -220,6 +222,7 @@ impl Default for MaterialDesc {
             normal_scale: 1.0,
             occlusion_strength: 1.0,
             transmission_factor: 0.0,
+            ior: 1.5,
             emissive: Vec3::ZERO,
             base_color_texture: None,
             emissive_texture: None,

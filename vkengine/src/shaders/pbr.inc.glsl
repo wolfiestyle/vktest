@@ -1,7 +1,5 @@
 #include "constants.inc.glsl"
 
-const vec3 Fdielectric = vec3(0.04);
-
 float distributionGGX(float NdotH, float roughSq) {
     float a2 = roughSq * roughSq;
     float denom = (NdotH * a2 - NdotH) * NdotH + 1.0;

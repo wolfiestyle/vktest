@@ -380,6 +380,7 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
         normal_scale: material.normal_scale,
         occlusion_strength: material.occlusion_strength,
         transmission_factor: material.transmission_factor,
+        ior: material.ior,
         emissive: material.emissive.into(),
         base_color_texture,
         metallic_roughness_texture,
@@ -718,6 +719,37 @@ mod tests {
         let out_of_range = TextureUvSets { normal: 64, ..sets };
         assert!(MaterialData::from_gltf(&Material::DEFAULT, out_of_range).is_err());
         assert!(MaterialData::from_gltf(&Material::DEFAULT, TextureUvSets { transmission: 64, ..sets }).is_err());
+    }
+
+    #[test]
+    fn imports_required_ior_and_preserves_defaults_and_legacy_mode() {
+        let document = GltfData::from_memory(
+            br#"{
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_ior"],
+                "extensionsRequired": ["KHR_materials_ior"],
+                "materials": [
+                    {},
+                    {"extensions": {"KHR_materials_ior": {}}},
+                    {"extensions": {"KHR_materials_ior": {"ior": 0.0}}},
+                    {"extensions": {"KHR_materials_ior": {"ior": 1.0}}},
+                    {"extensions": {"KHR_materials_ior": {"ior": 1.33}}},
+                    {"extensions": {"KHR_materials_ior": {"ior": 2.42}}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let model = ModelData::from_gltf(&document).unwrap();
+        let expected = [1.5, 1.5, 0.0, 1.0, 1.33, 2.42];
+        assert_eq!(document.materials.len(), expected.len());
+        assert_eq!(model.materials.len(), expected.len());
+        for ((imported, material), ior) in document.materials.iter().zip(&model.materials).zip(expected) {
+            assert_eq!(imported.ior, ior);
+            assert_eq!(material.ior, ior);
+            let data = MaterialData::from_desc(material, PackedUvSets::new(), 0).unwrap();
+            assert_eq!(data.ior, ior);
+        }
+        assert_eq!(MaterialData::default().ior, 1.5);
     }
 
     #[test]

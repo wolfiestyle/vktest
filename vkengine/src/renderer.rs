@@ -968,7 +968,7 @@ pub struct MaterialShadingFlags {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MaterialData {
     pub base_color: Vec4,
     pub base_pbr: Vec3,
@@ -992,6 +992,20 @@ pub struct MaterialData {
     // The renderer uses this word for the transmission snapshot bias in the draw's push constants.
     #[doc(hidden)]
     pub _padding: u32,
+    /// Dielectric index of refraction. Zero selects glTF's legacy full-reflection mode.
+    pub ior: f32,
+    /// Explicit trailing padding for the 16-byte alignment of the material block.
+    #[doc(hidden)]
+    pub _reserved: [u32; 3],
+}
+
+impl Default for MaterialData {
+    fn default() -> Self {
+        Self {
+            ior: 1.5,
+            ..bytemuck::Zeroable::zeroed()
+        }
+    }
 }
 
 impl MaterialData {
@@ -1008,6 +1022,7 @@ impl MaterialData {
             uv_sets,
             alpha_cutoff: material.alpha_cutoff,
             transmission_factor: material.transmission_factor,
+            ior: material.ior,
             extension_uv_sets,
             ..Self::default()
         };
@@ -1262,7 +1277,8 @@ mod tests {
         assert_eq!(offset_of!(MaterialData, transmission_factor), 68);
         assert_eq!(offset_of!(MaterialData, extension_uv_sets), 72);
         assert_eq!(offset_of!(MaterialData, _padding), 76);
-        assert_eq!(size_of::<MaterialData>(), 80);
+        assert_eq!(offset_of!(MaterialData, ior), 80);
+        assert_eq!(size_of::<MaterialData>(), 96);
     }
 
     #[test]

@@ -67,13 +67,22 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     vec3 V = normalize(view_vector - frag.Pos * perspective);
     vec3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), Epsilon);
-    vec3 F0 = mix(Fdielectric, albedo, metallic);
+    float ior = material.ior;
+    float iorRatio = (ior - 1.0) / (ior + 1.0);
+    // IOR 0 gives F0 = 1 (legacy full reflection). For IOR 1, glTF's
+    // Schlick approximation still produces reflections at grazing angles.
+    vec3 dielectricF0 = vec3(iorRatio * iorRatio);
+    vec3 F0 = mix(dielectricF0, albedo, metallic);
+    float dielectricWeight = (1.0 - metallic) * float(ior != 0.0);
     float roughSq = roughness * roughness;
 #ifdef SCENE_TRANSMISSION
-    float dielectricTransmission = transmission * (1.0 - metallic);
+    float dielectricTransmission = transmission * dielectricWeight;
+    // Match the reference renderer's IOR scaling for transmitted roughness.
+    float transmissionRoughnessScale = clamp(2.0 * (ior - 1.0), 0.0, 1.0);
     // A finite lobe keeps punctual lights well defined for perfectly smooth glass.
     const float minimumRoughness = 0.0625;
     float directRoughSq = max(roughSq, minimumRoughness * minimumRoughness);
+    float transmissionRoughSq = max(roughSq * transmissionRoughnessScale, minimumRoughness * minimumRoughness);
 #else
     float directRoughSq = roughSq;
 #endif
@@ -90,9 +99,9 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
             // plane to form the transmission half vector.
             vec3 halfSum = V + L + 2.0 * backNdotL * N;
             vec3 Ht = halfSum * inversesqrt(max(dot(halfSum, halfSum), Epsilon));
-            float NDF = distributionGGX(max(dot(N, Ht), 0.0), directRoughSq);
-            float G = geometrySmith(backNdotL, NdotV, directRoughSq);
-            vec3 F = fresnelSchlick(clamp(dot(V, Ht), 0.0, 1.0), Fdielectric);
+            float NDF = distributionGGX(max(dot(N, Ht), 0.0), transmissionRoughSq);
+            float G = geometrySmith(backNdotL, NdotV, transmissionRoughSq);
+            vec3 F = fresnelSchlick(clamp(dot(V, Ht), 0.0, 1.0), dielectricF0);
             direct += albedo * dielectricTransmission * (1.0 - F) * radiance * (NDF * G / (4.0 * NdotV));
         }
 #endif
@@ -105,7 +114,7 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
         vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
         vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotL);
 
-        vec3 kD = mix(vec3(1.0) - F, vec3(0.0), metallic);
+        vec3 kD = (1.0 - F) * dielectricWeight;
         vec3 diffuse = kD * albedo * (1.0 - transmission) * InvPI;
         direct += (diffuse + specular) * radiance * NdotL;
     }
@@ -120,7 +129,7 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     vec3 FssEss = kS * envBRDF.x + envBRDF.y;
     vec3 FmsEms = multiScatterIBL(envBRDF, FssEss, F0);
 
-    vec3 Edss = mix(1.0 - FssEss - FmsEms, vec3(0.0), metallic);
+    vec3 Edss = (1.0 - FssEss - FmsEms) * dielectricWeight;
     vec3 iblDiffuse = irradiance * (albedo * Edss * (1.0 - transmission) + FmsEms);
     vec3 iblSpec = radiance * FssEss;
     vec3 ambient = iblDiffuse * ao + iblSpec;
@@ -128,7 +137,7 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
 #ifdef SCENE_TRANSMISSION
     if (dielectricTransmission > 0.0) {
         vec2 uv = gl_FragCoord.xy / vec2(textureSize(opaqueScene, 0));
-        float mip = roughness * float(textureQueryLevels(opaqueScene) - 1);
+        float mip = roughness * transmissionRoughnessScale * float(textureQueryLevels(opaqueScene) - 1);
         mip += material.transmission_lod_bias * smoothstep(0.0, 1.0, mip);
         vec3 background = textureLod(opaqueScene, uv, mip).rgb;
         ambient += background * albedo * max(Edss, vec3(0.0)) * transmission;

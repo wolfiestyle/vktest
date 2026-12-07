@@ -15,6 +15,7 @@ layout(push_constant) uniform PushConstants {
     float transmission_factor;
     uint extension_uv_sets;
     float transmission_lod_bias;
+    float ior;
 } material;
 
 bool normalMapEnabled() {
