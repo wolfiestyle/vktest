@@ -1,12 +1,14 @@
+use crate::draco::DracoPrimitive;
 use crate::import::BufferData;
 use crate::material::{Material, MaterialId, UvTransform};
 use crate::types::{ImportError, ImportResult};
-use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
+use bevy_mikktspace::{GenerateTangentSpaceError, Geometry, TangentSpace, generate_tangents};
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Vec3, Vec3A};
 use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::{BoundingBox, Mode, util::ReadIndices};
 use gltf::{Accessor, Semantic, buffer::View};
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -193,7 +195,7 @@ impl MeshData {
                 .map(|mesh| {
                     let mesh_id = mesh.index();
                     mesh.primitives()
-                        .map(|prim| scope.spawn(move || PrimData::read_primitive(buffers, materials, mesh_id, prim)))
+                        .map(|prim| scope.spawn(move || PrimData::read_primitive(document, buffers, materials, mesh_id, prim)))
                         .collect::<Vec<_>>()
                 })
                 .collect();
@@ -322,16 +324,22 @@ struct PrimData {
 }
 
 impl PrimData {
-    fn read_primitive(buffers: &[BufferData], materials: &[Material], mesh: usize, prim: gltf::mesh::Primitive) -> ImportResult<Self> {
+    fn read_primitive(
+        document: &gltf::Document, buffers: &[BufferData], materials: &[Material], mesh: usize, prim: gltf::mesh::Primitive,
+    ) -> ImportResult<Self> {
         let invalid = |reason| ImportError::InvalidPrimitive {
             mesh,
             primitive: prim.index(),
             reason,
         };
-        let vert_count = prim
+        let position_accessor = prim
             .get(&Semantic::Positions)
-            .ok_or_else(|| invalid("missing POSITION accessor".into()))?
-            .count();
+            .ok_or_else(|| invalid("missing POSITION accessor".into()))?;
+        let vert_count = position_accessor.count();
+        if vert_count == 0 || u32::try_from(vert_count).is_err() {
+            return Err(invalid("POSITION accessor count is outside the supported range".into()));
+        }
+        let draco = DracoPrimitive::decode(document, &prim, buffers, vert_count).map_err(invalid)?;
         let bounds = prim.bounding_box();
         let mut attribs = VertexAttribs::default();
         for (semantic, accessor) in prim.attributes() {
@@ -358,7 +366,9 @@ impl PrimData {
             if !compatible_layout {
                 return Err(invalid(format!("{semantic:?} accessor has an unsupported element type")));
             }
-            validate_accessor(&accessor, buffers).map_err(|reason| invalid(format!("unreadable {semantic:?} accessor: {reason}")))?;
+            if !draco.as_ref().is_some_and(|draco| draco.contains(&semantic)) {
+                validate_accessor(&accessor, buffers).map_err(|reason| invalid(format!("unreadable {semantic:?} accessor: {reason}")))?;
+            }
             match semantic {
                 Semantic::Positions => attribs.position = true,
                 Semantic::Normals => attribs.normal = true,
@@ -370,7 +380,7 @@ impl PrimData {
         }
         // glTF tangents depend on the authored normals.
         attribs.tangent &= attribs.normal;
-        let mode = prim.mode();
+        let mode = if draco.is_some() { Mode::Triangles } else { prim.mode() };
         let material = prim.material().index().map(MaterialId);
         let material_data = material.map(|id| &materials[id.0]).unwrap_or(&Material::DEFAULT);
         let mut uv_sets = TextureUvSets::default();
@@ -422,11 +432,15 @@ impl PrimData {
 
         let reader = prim.reader(|buffer| buffers.get(buffer.index())?.data.get(..buffer.length()));
 
-        let indices = if let Some(accessor) = prim.indices() {
-            if accessor.dimensions() != Dimensions::Scalar || !matches!(accessor.data_type(), DataType::U8 | DataType::U16 | DataType::U32)
-            {
-                return Err(invalid("unreadable index accessor: expected unsigned scalar indices".into()));
-            }
+        let index_accessor = prim.indices();
+        if index_accessor.as_ref().is_some_and(|accessor| {
+            accessor.dimensions() != Dimensions::Scalar || !matches!(accessor.data_type(), DataType::U8 | DataType::U16 | DataType::U32)
+        }) {
+            return Err(invalid("unreadable index accessor: expected unsigned scalar indices".into()));
+        }
+        let indices = if let Some(draco) = &draco {
+            draco.indices(prim.mode(), index_accessor.as_ref()).map_err(invalid)?
+        } else if let Some(accessor) = index_accessor {
             validate_accessor(&accessor, buffers).map_err(|reason| invalid(format!("unreadable index accessor: {reason}")))?;
             let indices = match reader.read_indices().ok_or_else(|| invalid("unreadable index accessor".into()))? {
                 ReadIndices::U8(indices) => Indices::U16(indices.map(u16::from).collect()),
@@ -449,27 +463,33 @@ impl PrimData {
         }
         let indices = indices.expand(mode, index_count);
         let mode = list_mode;
-        let positions: Vec<_> = reader
-            .read_positions()
-            .ok_or_else(|| invalid("unreadable POSITION accessor".into()))?
-            .collect();
+        let positions = draco
+            .as_ref()
+            .and_then(|draco| draco.read_attribute(&Semantic::Positions))
+            .or_else(|| reader.read_positions().map(Iterator::collect))
+            .ok_or_else(|| invalid("unreadable POSITION accessor".into()))?;
         if positions.len() != vert_count {
             return Err(invalid(format!("decoded {} positions, expected {vert_count}", positions.len())));
         }
         let flat_normals = mode == PrimitiveMode::Triangles && !attribs.normal;
         let normals: Vec<_> = if attribs.normal {
-            reader
-                .read_normals()
+            draco
+                .as_ref()
+                .and_then(|draco| draco.read_attribute(&Semantic::Normals))
+                .or_else(|| reader.read_normals().map(Iterator::collect))
                 .ok_or_else(|| invalid("unreadable NORMAL accessor".into()))?
-                .collect()
         } else if flat_normals {
             Vec::new()
         } else {
             vec![[0.0; 3]; vert_count]
         };
         let read_texcoords = |source| {
-            if let Some(iter) = reader.read_tex_coords(source) {
-                let coords: Vec<_> = iter.into_f32().collect();
+            let semantic = Semantic::TexCoords(source);
+            let coords = draco
+                .as_ref()
+                .and_then(|draco| draco.read_attribute(&semantic))
+                .or_else(|| reader.read_tex_coords(source).map(|iter| iter.into_f32().collect()));
+            if let Some(coords) = coords {
                 if coords.len() != vert_count {
                     return Err(invalid(format!(
                         "decoded {} TEXCOORD_{source} values, expected {vert_count}",
@@ -477,7 +497,7 @@ impl PrimData {
                     )));
                 }
                 Ok(coords)
-            } else if prim.get(&Semantic::TexCoords(source)).is_some() {
+            } else if prim.get(&semantic).is_some() {
                 Err(invalid(format!("unreadable TEXCOORD_{source} accessor")))
             } else {
                 Ok(vec![[0.0; 2]; vert_count])
@@ -491,16 +511,20 @@ impl PrimData {
             .map(|&source| read_texcoords(source))
             .collect::<ImportResult<_>>()?;
         let tangents = if attribs.tangent {
-            reader
-                .read_tangents()
+            draco
+                .as_ref()
+                .and_then(|draco| draco.read_attribute(&Semantic::Tangents))
+                .or_else(|| reader.read_tangents().map(Iterator::collect))
                 .ok_or_else(|| invalid("unreadable TANGENT accessor".into()))?
-                .collect()
         } else if flat_normals {
             Vec::new()
         } else {
             vec![[0.0; 4]; vert_count]
         };
-        let colors = if let Some(iter) = reader.read_colors(0) {
+        let draco_colors = draco.as_ref().and_then(|draco| draco.read_attribute(&Semantic::Colors(0)));
+        let colors = if let Some(colors) = draco_colors {
+            colors.into_iter().map(linear_to_srgb_approx).collect()
+        } else if let Some(iter) = reader.read_colors(0) {
             iter.into_rgba_f32().map(linear_to_srgb_approx).collect()
         } else {
             vec![[u8::MAX; 4]; vert_count]
@@ -566,8 +590,11 @@ impl PrimData {
                     texcoords,
                     transform: tangent_uv_transform,
                     tangents: &mut primdata.tangents,
+                    capture: None,
                 };
-                generate_tangents(&mut geometry).map_err(|err| invalid(format!("MikkTSpace tangent generation failed: {err}")))?;
+                geometry
+                    .generate()
+                    .map_err(|err| invalid(format!("MikkTSpace tangent generation failed: {err}")))?;
             }
         }
         Ok(primdata)
@@ -707,11 +734,95 @@ struct TangentGeometry<'a> {
     texcoords: &'a [[f32; 2]],
     transform: Affine2,
     tangents: &'a mut [[f32; 4]],
+    capture: Option<TangentCapture<'a>>,
+}
+
+struct TangentCapture<'a> {
+    faces: &'a [usize],
+    corners: &'a mut [[Option<[f32; 4]>; 3]],
+}
+
+impl TangentGeometry<'_> {
+    fn generate(&mut self) -> Result<(), GenerateTangentSpaceError> {
+        let face_count = self.num_faces();
+        let is_degenerate = |face| {
+            let [a, b, c] = [0, 1, 2].map(|corner| self.position(face, corner));
+            a == b || b == c || c == a
+        };
+        let Some(first_degenerate) = (0..face_count).find(|&face| is_degenerate(face)) else {
+            return generate_tangents(self);
+        };
+        let faces: Vec<_> = (0..first_degenerate)
+            .chain((first_degenerate + 1..face_count).filter(|&face| !is_degenerate(face)))
+            .collect();
+        let mut corners = vec![[None; 3]; faces.len()];
+        if !faces.is_empty() {
+            generate_tangents(&mut TangentGeometry {
+                capture: Some(TangentCapture {
+                    faces: &faces,
+                    corners: &mut corners,
+                }),
+                tangents: &mut [],
+                ..*self
+            })?;
+        }
+
+        // MikkTSpace searches all nondegenerate corners for each degenerate corner.
+        // Index the first matching corner and replay writes in the original face order.
+        let mut first_tangents = HashMap::new();
+        for (&face, tangents) in faces.iter().zip(&corners) {
+            for (corner, &tangent) in tangents.iter().enumerate() {
+                if let Some(key) = self.weld_key(face, corner) {
+                    first_tangents.entry(key).or_insert(tangent);
+                }
+            }
+        }
+        let mut generated = faces.into_iter().zip(corners).peekable();
+        for face in 0..face_count {
+            let tangents = match generated.next_if(|(index, _)| *index == face) {
+                Some((_, tangents)) => tangents,
+                None => [0, 1, 2].map(|corner| {
+                    self.weld_key(face, corner)
+                        .and_then(|key| first_tangents.get(&key).copied().flatten())
+                }),
+            };
+            for (corner, tangent) in tangents.into_iter().enumerate() {
+                self.write_tangent(face, corner, tangent);
+            }
+        }
+        Ok(())
+    }
+
+    fn weld_key(&self, face: usize, corner: usize) -> Option<[u32; 8]> {
+        let [x, y, z] = self.position(face, corner);
+        let [nx, ny, nz] = self.normal(face, corner);
+        let [u, v] = self.tex_coord(face, corner);
+        let values = [x, y, z, nx, ny, nz, u, v];
+        (!values.iter().any(|value| value.is_nan())).then(|| values.map(|value| if value == 0.0 { 0 } else { value.to_bits() }))
+    }
+
+    fn vertex_index(&self, face: usize, corner: usize) -> usize {
+        let face = self.capture.as_ref().map_or(face, |capture| capture.faces[face]);
+        self.indices.at(face * 3 + corner) as usize
+    }
+
+    fn write_tangent(&mut self, face: usize, corner: usize, generated: Option<[f32; 4]>) {
+        let index = self.vertex_index(face, corner);
+        let tangent = &mut self.tangents[index];
+        if let Some(generated) = generated {
+            *tangent = generated;
+        } else if tangent[3] == 0.0 {
+            // A different corner sharing this vertex may already have supplied a tangent.
+            if let Some(axis) = orthogonal_tangent(self.normals[index]) {
+                *tangent = axis.extend(1.0).to_array();
+            }
+        }
+    }
 }
 
 impl Geometry for TangentGeometry<'_> {
     fn num_faces(&self) -> usize {
-        self.indices.len() / 3
+        self.capture.as_ref().map_or(self.indices.len() / 3, |capture| capture.faces.len())
     }
 
     fn num_vertices_of_face(&self, _face: usize) -> usize {
@@ -719,29 +830,27 @@ impl Geometry for TangentGeometry<'_> {
     }
 
     fn position(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.positions[self.indices.at(face * 3 + vert) as usize]
+        self.positions[self.vertex_index(face, vert)]
     }
 
     fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
-        self.normals[self.indices.at(face * 3 + vert) as usize]
+        self.normals[self.vertex_index(face, vert)]
     }
 
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
-        let uv = self.texcoords[self.indices.at(face * 3 + vert) as usize];
+        let uv = self.texcoords[self.vertex_index(face, vert)];
         self.transform.transform_point2(uv.into()).to_array()
     }
 
     fn set_tangent(&mut self, tangent_space: Option<TangentSpace>, face: usize, vert: usize) {
-        let index = self.indices.at(face * 3 + vert) as usize;
-        let tangent = &mut self.tangents[index];
-        if let Some(tangent_space) = tangent_space {
+        let tangent = tangent_space.map(|tangent_space| {
             let [x, y, z, w] = tangent_space.tangent_encoded();
-            *tangent = [x, y, z, -w]; // flip bitangent to match glTF coordinates
-        } else if tangent[3] == 0.0 {
-            // A different corner sharing this vertex may already have supplied a tangent.
-            if let Some(axis) = orthogonal_tangent(self.normals[index]) {
-                *tangent = axis.extend(1.0).to_array();
-            }
+            [x, y, z, -w] // flip bitangent to match glTF coordinates
+        });
+        if let Some(capture) = &mut self.capture {
+            capture.corners[face][vert] = tangent;
+        } else {
+            self.write_tangent(face, vert, tangent);
         }
     }
 }
@@ -769,7 +878,43 @@ fn linear_to_srgb_approx([x, y, z, a]: [f32; 4]) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Indices, mesh_range};
+    use super::{Indices, TangentGeometry, generate_tangents, mesh_range};
+    use glam::Affine2;
+
+    #[test]
+    fn degenerate_corners_inherit_tangents_across_duplicate_vertices() {
+        let indices = Indices::U16(vec![3, 4, 5, 0, 1, 2]);
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 6];
+        let texcoords = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.5, 0.0], [1.0, 0.0]];
+        let mut actual = [[0.0; 4]; 6];
+        let mut expected = actual;
+        let mut geometry = TangentGeometry {
+            indices: &indices,
+            positions: &positions,
+            normals: &normals,
+            texcoords: &texcoords,
+            transform: Affine2::IDENTITY,
+            tangents: &mut actual,
+            capture: None,
+        };
+        geometry.generate().unwrap();
+        generate_tangents(&mut TangentGeometry {
+            tangents: &mut expected,
+            ..geometry
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual[3], actual[0]);
+        assert_ne!(actual[4], actual[0]);
+    }
 
     #[test]
     fn checks_accumulated_mesh_ranges_at_the_u32_boundary() {

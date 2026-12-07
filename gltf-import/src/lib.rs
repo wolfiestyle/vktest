@@ -1,3 +1,4 @@
+mod draco;
 mod import;
 mod material;
 mod mesh;

@@ -1,3 +1,4 @@
+use crate::draco::{DRACO_EXTENSION, viewless_accessor_paths};
 use crate::material::{ImageId, Material, MaterialId, Texture, TextureInfo};
 use crate::mesh::{MeshData, MeshId};
 use crate::scene::{Camera, CameraId, Light, LightId, Node, NodeId, Scene};
@@ -55,7 +56,7 @@ impl GltfData {
         let unsupported: Vec<_> = gltf
             .document
             .extensions_required()
-            .filter(|ext| *ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext))
+            .filter(|ext| *ext != DRACO_EXTENSION && (*ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext)))
             .map(str::to_owned)
             .collect();
         if !unsupported.is_empty() {
@@ -63,8 +64,24 @@ impl GltfData {
         }
 
         let root = gltf.document.as_json();
+        let draco_accessors = viewless_accessor_paths(root);
+        let draco_required_path = root.extensions_required.iter().position(|ext| ext == DRACO_EXTENSION).map(|index| {
+            json::Path::new()
+                .field("extensionsRequired")
+                .index(index)
+                .value_str(DRACO_EXTENSION)
+        });
         let mut errors = Vec::new();
-        root.validate(root, json::Path::new, &mut |path, error| errors.push((path(), error)));
+        root.validate(root, json::Path::new, &mut |path, error| {
+            let path = path();
+            // gltf-json knows neither the extension nor its viewless accessors.
+            if error == json::validation::Error::Unsupported && draco_required_path.as_ref() == Some(&path)
+                || error == json::validation::Error::Missing && draco_accessors.contains(&path.0)
+            {
+                return;
+            }
+            errors.push((path, error));
+        });
         if !errors.is_empty() {
             return Err(gltf::Error::Validation(errors).into());
         }
