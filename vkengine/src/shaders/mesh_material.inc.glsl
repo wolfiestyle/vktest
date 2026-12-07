@@ -12,6 +12,8 @@ layout(push_constant) uniform PushConstants {
     uint extra_uv_count;
     uint extra_uv_base_vertex;
     float alpha_cutoff;
+    float transmission_factor;
+    uint extension_uv_sets;
 } material;
 
 bool normalMapEnabled() {

@@ -44,6 +44,7 @@ layout(location = 0) in FragIn {
     vec2 uvNormal;
     vec2 uvEmissive;
     vec2 uvOcclusion;
+    vec2 uvTransmission;
 } frag;
 
 layout(location = 0) out vec4 outColor;
@@ -120,5 +121,5 @@ void main() {
     normal *= gl_FrontFacing ? 1.0 : -1.0;
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion) + emissive;
     vec3 color = tonemapReinhard(radiance);
-    outColor = meshOutputColor(color, albedo.a);
+    outColor = meshOutputColor(color, albedo.a, metalrough.r, frag.uvTransmission);
 }

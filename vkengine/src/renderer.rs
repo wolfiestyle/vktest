@@ -53,7 +53,7 @@ pub enum MeshAlphaMode {
     Blend = 2,
 }
 
-type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode);
+type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode, bool);
 type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -109,7 +109,7 @@ impl MeshPipelineCache {
     fn get_pipeline<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant,
     ) -> VulkanResult<Arc<Pipeline>> {
-        let (topology, shading, alpha_mode) = variant;
+        let (topology, shading, alpha_mode, blend_enabled) = variant;
         let supported = match topology {
             vk::PrimitiveTopology::POINT_LIST
             | vk::PrimitiveTopology::LINE_LIST
@@ -176,7 +176,7 @@ impl MeshPipelineCache {
                     .dynamic_front_face()
                     .dynamic_cull_mode()
                     .topology(topology)
-                    .mode(if alpha_mode == MeshAlphaMode::Blend {
+                    .mode(if blend_enabled {
                         PipelineMode::Transparent
                     } else {
                         PipelineMode::Opaque
@@ -395,7 +395,10 @@ impl<V: VertexInput> MeshRenderer<V> {
         I: IndexInput + bytemuck::NoUninit,
     {
         let geometry = MeshGeometry::upload(&engine.device, vertices, indices, &[])?;
-        Self::from_geometry(engine, geometry, transform, pipeline_keys)
+        let variants = pipeline_keys
+            .into_iter()
+            .map(|(topology, shading, alpha_mode)| (topology, shading, alpha_mode, alpha_mode == MeshAlphaMode::Blend));
+        Self::from_geometry(engine, geometry, transform, variants)
     }
 
     pub(crate) fn from_geometry(
@@ -491,7 +494,7 @@ impl<V: VertexInput> MeshRenderer<V> {
 
         let mut recording = self.cmd_buffers.begin_draw(engine)?;
         if has_draws {
-            let name = if submeshes.clone().any(|draw| draw.alpha_mode == MeshAlphaMode::Blend) {
+            let name = if submeshes.clone().any(|draw| draw.uses_blending()) {
                 c"Mesh geometry"
             } else {
                 c"Opaque and masked geometry"
@@ -723,8 +726,12 @@ pub struct MeshRenderData {
 }
 
 impl MeshRenderData {
+    pub(crate) fn uses_blending(&self) -> bool {
+        self.alpha_mode == MeshAlphaMode::Blend || self.material_data.transmission_factor > 0.0
+    }
+
     pub(crate) fn pipeline_key(&self) -> MeshPipelineVariant {
-        (self.topology, self.shading, self.alpha_mode)
+        (self.topology, self.shading, self.alpha_mode, self.uses_blending())
     }
 }
 
@@ -849,7 +856,7 @@ struct ObjectUniforms {
     _padding: [f32; 2],
 }
 
-/// Six-bit UV selectors in the texture slot order used by mesh_vertex.inc.glsl.
+/// Six-bit UV selectors for core material textures in shader slot order.
 #[bitfield_struct::bitfield(u32, order = Lsb)]
 #[derive(Pod, Zeroable)]
 pub struct PackedUvSets {
@@ -880,6 +887,16 @@ impl PackedUvSets {
     }
 }
 
+/// Six-bit UV selectors for material extension textures in shader slot order.
+#[bitfield_struct::bitfield(u32, order = Lsb)]
+#[derive(Pod, Zeroable)]
+pub struct PackedExtensionUvSets {
+    #[bits(6)]
+    pub transmission: u8,
+    #[bits(26)]
+    __: u32,
+}
+
 /// Material flags packed into the shader's `uint shading_flags` word.
 #[bitfield_struct::bitfield(u32, order = Lsb)]
 #[derive(Pod, Zeroable)]
@@ -898,7 +915,7 @@ pub struct MaterialData {
     pub base_pbr: Vec3,
     pub normal_scale: f32,
     pub emissive: Vec3,
-    /// One packed UV selector per texture slot.
+    /// Packed UV selectors for core material textures.
     pub uv_sets: PackedUvSets,
     /// Material flags for draw recording and mesh shaders.
     pub shading_flags: MaterialShadingFlags,
@@ -910,13 +927,19 @@ pub struct MaterialData {
     pub extra_uv_base_vertex: u32,
     /// Minimum base color alpha for draws using [`MeshAlphaMode::Mask`].
     pub alpha_cutoff: f32,
+    pub transmission_factor: f32,
+    /// Packed UV selectors for material extension textures.
+    pub extension_uv_sets: PackedExtensionUvSets,
     #[doc(hidden)]
-    pub _padding: [u32; 3],
+    pub _padding: u32,
 }
 
 impl MaterialData {
     #[cfg(feature = "scene")]
-    pub(crate) fn from_desc(material: &crate::model::MaterialDesc, uv_sets: PackedUvSets) -> Self {
+    pub(crate) fn from_desc(material: &crate::model::MaterialDesc, uv_sets: PackedUvSets, transmission_uv: u8) -> VulkanResult<Self> {
+        let extension_uv_sets = PackedExtensionUvSets::new()
+            .with_transmission_checked(transmission_uv)
+            .map_err(|_| VkError::invalid_argument("MaterialData::from_desc", "transmission_uv", "local UV selector exceeds 63"))?;
         let mut data = Self {
             base_color: material.base_color,
             base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
@@ -924,10 +947,12 @@ impl MaterialData {
             emissive: material.emissive,
             uv_sets,
             alpha_cutoff: material.alpha_cutoff,
+            transmission_factor: material.transmission_factor,
+            extension_uv_sets,
             ..Self::default()
         };
         data.set_double_sided(material.double_sided);
-        data
+        Ok(data)
     }
 
     pub fn set_normal_map_enabled(&mut self, enabled: bool) {
@@ -984,17 +1009,19 @@ pub(crate) struct MaterialUvTransforms {
     normal: UvTransform,
     emissive: UvTransform,
     occlusion: UvTransform,
+    transmission: UvTransform,
 }
 
 #[cfg(feature = "scene")]
 impl MaterialUvTransforms {
-    pub(crate) fn from_affines([base_color, metallic_roughness, normal, emissive, occlusion]: [glam::Affine2; 5]) -> Self {
+    pub(crate) fn from_affines([base_color, metallic_roughness, normal, emissive, occlusion, transmission]: [glam::Affine2; 6]) -> Self {
         Self {
             base_color: UvTransform::from_affine(base_color),
             metallic_roughness: UvTransform::from_affine(metallic_roughness),
             normal: UvTransform::from_affine(normal),
             emissive: UvTransform::from_affine(emissive),
             occlusion: UvTransform::from_affine(occlusion),
+            transmission: UvTransform::from_affine(transmission),
         }
     }
 }
@@ -1141,6 +1168,8 @@ mod tests {
 
         assert_eq!(size_of::<PackedUvSets>(), size_of::<u32>());
         assert_eq!(align_of::<PackedUvSets>(), align_of::<u32>());
+        assert_eq!(size_of::<PackedExtensionUvSets>(), size_of::<u32>());
+        assert_eq!(align_of::<PackedExtensionUvSets>(), align_of::<u32>());
         assert_eq!(size_of::<MaterialShadingFlags>(), size_of::<u32>());
         assert_eq!(align_of::<MaterialShadingFlags>(), align_of::<u32>());
         assert_eq!(offset_of!(MaterialData, uv_sets), 44);
@@ -1149,6 +1178,8 @@ mod tests {
         assert_eq!(offset_of!(MaterialData, extra_uv_count), 56);
         assert_eq!(offset_of!(MaterialData, extra_uv_base_vertex), 60);
         assert_eq!(offset_of!(MaterialData, alpha_cutoff), 64);
+        assert_eq!(offset_of!(MaterialData, transmission_factor), 68);
+        assert_eq!(offset_of!(MaterialData, extension_uv_sets), 72);
         assert_eq!(size_of::<MaterialData>(), 80);
     }
 
@@ -1176,10 +1207,10 @@ mod tests {
     #[cfg(feature = "scene")]
     #[test]
     fn packs_mirrored_rotated_uvs_into_their_material_slot() {
-        let mut slots = [glam::Affine2::IDENTITY; 5];
-        slots[4] = glam::Affine2::from_scale_angle_translation([-2.0, 3.0].into(), -std::f32::consts::FRAC_PI_2, [0.1, 0.2].into());
+        let mut slots = [glam::Affine2::IDENTITY; 6];
+        slots[5] = glam::Affine2::from_scale_angle_translation([-2.0, 3.0].into(), -std::f32::consts::FRAC_PI_2, [0.1, 0.2].into());
         let transforms = MaterialUvTransforms::from_affines(slots);
-        assert_eq!(size_of::<MaterialUvTransforms>(), 5 * 32);
+        assert_eq!(size_of::<MaterialUvTransforms>(), 6 * 32);
 
         let uv = Vec4::new(0.25, 0.5, 1.0, 0.0);
         for transform in [
@@ -1187,12 +1218,13 @@ mod tests {
             transforms.metallic_roughness,
             transforms.normal,
             transforms.emissive,
+            transforms.occlusion,
         ] {
             assert_eq!(transform.u.dot(uv), 0.25);
             assert_eq!(transform.v.dot(uv), 0.5);
         }
-        assert!((transforms.occlusion.u.dot(uv) - 1.6).abs() < 1e-6);
-        assert!((transforms.occlusion.v.dot(uv) - 0.7).abs() < 1e-6);
+        assert!((transforms.transmission.u.dot(uv) - 1.6).abs() < 1e-6);
+        assert!((transforms.transmission.v.dot(uv) - 0.7).abs() < 1e-6);
     }
 
     #[test]

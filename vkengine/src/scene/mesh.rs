@@ -68,7 +68,7 @@ impl UploadedMesh {
                 draw,
                 bounds: bounds.filter(Aabb::is_valid),
             })
-            .partition(|primitive| primitive.draw.alpha_mode != MeshAlphaMode::Blend);
+            .partition(|primitive| !primitive.draw.uses_blending());
         Self {
             name,
             geometry,
@@ -88,6 +88,7 @@ impl SceneMesh {
             vk::PrimitiveTopology::TRIANGLE_LIST,
             MeshShading::Pbr,
             MeshAlphaMode::Opaque,
+            false,
         ));
         let pipeline_keys = mesh
             .opaque

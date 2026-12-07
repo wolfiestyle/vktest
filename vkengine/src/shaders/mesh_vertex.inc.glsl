@@ -1,5 +1,6 @@
-// Match PackedUvSets in renderer.rs.
+// Match PackedUvSets and PackedExtensionUvSets in renderer.rs.
 const int UV_BITS = 6;
+const int TRANSMISSION_UV_SLOT = 0;
 const int INLINE_UVS = 2;
 
 // Match the mesh vertex input layout in vertex.rs.
@@ -32,6 +33,7 @@ layout(set = 1, binding = 5, std140) uniform MaterialUvTransforms {
     UvTransform normal;
     UvTransform emissive;
     UvTransform occlusion;
+    UvTransform transmission;
 } uv_transforms;
 
 layout(set = 0, binding = 5, std430) readonly buffer ExtraUvBuffer {
@@ -42,8 +44,8 @@ layout(location = POSITION_LOCATION) in vec3 inPosition;
 layout(location = TEXCOORD_LOCATION) in vec2 inTexCoords[INLINE_UVS];
 layout(location = COLOR_LOCATION) in vec4 inColor;
 
-vec2 materialUV(int slot, UvTransform transform) {
-    uint uv_set = bitfieldExtract(material.uv_sets, slot * UV_BITS, UV_BITS);
+vec2 materialUV(uint uv_sets, int slot, UvTransform transform) {
+    uint uv_set = bitfieldExtract(uv_sets, slot * UV_BITS, UV_BITS);
     vec2 coords = vec2(0.0);
     if (uv_set < INLINE_UVS) {
         coords = inTexCoords[uv_set];
@@ -54,6 +56,10 @@ vec2 materialUV(int slot, UvTransform transform) {
     }
     vec3 uv = vec3(coords, 1.0);
     return vec2(dot(transform.u.xyz, uv), dot(transform.v.xyz, uv));
+}
+
+vec2 materialUV(int slot, UvTransform transform) {
+    return materialUV(material.uv_sets, slot, transform);
 }
 
 vec4 linearVertexColor() {

@@ -5,12 +5,15 @@
 layout(constant_id = 0) const bool targetIsSrgb = true;
 
 layout(set = 1, binding = 0) uniform sampler2D texColor;
+layout(set = 1, binding = 1) uniform sampler2D texMetalRough;
 layout(set = 1, binding = 3) uniform sampler2D texEmissive;
 
 layout(location = 0) in FragIn {
     vec4 Color;
     vec2 uvColor;
     vec2 uvEmissive;
+    vec2 uvMetalRough;
+    vec2 uvTransmission;
 } frag;
 
 layout(location = 0) out vec4 outColor;
@@ -23,5 +26,6 @@ void main() {
         color += texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     }
     // sRGB attachments encode linear RGB on write.
-    outColor = meshOutputColor(targetIsSrgb ? color : linearToSrgb(color), baseColor.a);
+    float metallic = material.transmission_factor > 0.0 ? texture(texMetalRough, frag.uvMetalRough).b * material.base_pbr.b : 0.0;
+    outColor = meshOutputColor(targetIsSrgb ? color : linearToSrgb(color), baseColor.a, metallic, frag.uvTransmission);
 }

@@ -120,7 +120,14 @@ impl MeshData {
 
         let uvs = draw.uvs;
         let uv_count = u32::from(Vertex::INLINE_UVS).saturating_add(uvs.extra_count).min(64);
-        for selector in [uvs.base_color, uvs.metallic_roughness, uvs.normal, uvs.emissive, uvs.occlusion] {
+        for selector in [
+            uvs.base_color,
+            uvs.metallic_roughness,
+            uvs.normal,
+            uvs.emissive,
+            uvs.occlusion,
+            uvs.transmission,
+        ] {
             if u32::from(selector) >= uv_count {
                 return Err("UV selector is outside the supported local UV sets");
             }

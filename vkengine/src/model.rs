@@ -151,6 +151,7 @@ pub struct PrimitiveUvs {
     pub normal: u8,
     pub emissive: u8,
     pub occlusion: u8,
+    pub transmission: u8,
     /// Starting pair in `MeshData::extra_uvs` for the first vertex of this primitive.
     pub extra_offset: u32,
     /// Extra UV pairs per vertex, after the two inline sets.
@@ -178,6 +179,8 @@ pub struct MaterialDesc {
     pub roughness: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    /// Fraction of light transmitted by the dielectric part of the material.
+    pub transmission_factor: f32,
     /// Linear RGB emissive factor.
     pub emissive: Vec3,
     /// Color texture bindings use sRGB for encoded color and linear alpha.
@@ -187,16 +190,18 @@ pub struct MaterialDesc {
     pub metallic_roughness_texture: Option<TextureBinding>,
     pub normal_texture: Option<TextureBinding>,
     pub occlusion_texture: Option<TextureBinding>,
+    pub transmission_texture: Option<TextureBinding>,
 }
 
 impl MaterialDesc {
-    pub(crate) fn texture_bindings(&self) -> [Option<TextureBinding>; 5] {
+    pub(crate) fn texture_bindings(&self) -> [Option<TextureBinding>; 6] {
         [
             self.base_color_texture,
             self.metallic_roughness_texture,
             self.normal_texture,
             self.emissive_texture,
             self.occlusion_texture,
+            self.transmission_texture,
         ]
     }
 }
@@ -214,12 +219,14 @@ impl Default for MaterialDesc {
             roughness: 1.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            transmission_factor: 0.0,
             emissive: Vec3::ZERO,
             base_color_texture: None,
             emissive_texture: None,
             metallic_roughness_texture: None,
             normal_texture: None,
             occlusion_texture: None,
+            transmission_texture: None,
         }
     }
 }

@@ -28,8 +28,8 @@ pub use format::FormatInfo;
 pub use instance::{DeviceInfo, DeviceSelection, DeviceType};
 pub use pipeline::{ComputePipelineBuilder, GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 pub use renderer::{
-    LightData, LightType, MaterialData, MaterialShadingFlags, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, PackedUvSets,
-    SkyboxRenderer,
+    LightData, LightType, MaterialData, MaterialShadingFlags, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading,
+    PackedExtensionUvSets, PackedUvSets, SkyboxRenderer,
 };
 pub use texture::{Texture, TextureOptions};
 pub use types::{VkError, VulkanResult, WindowSize};

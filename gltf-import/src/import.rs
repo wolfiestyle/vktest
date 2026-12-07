@@ -208,9 +208,14 @@ impl GltfData {
 
     fn set_srgb_images(&mut self) {
         for material in &self.materials {
-            for info in [material.normal_tex, material.metallic_roughness_tex, material.occlusion_tex]
-                .into_iter()
-                .flatten()
+            for info in [
+                material.normal_tex,
+                material.metallic_roughness_tex,
+                material.occlusion_tex,
+                material.transmission_tex,
+            ]
+            .into_iter()
+            .flatten()
             {
                 self.textures[info.id].srgb.get_or_insert(false);
             }

@@ -18,7 +18,7 @@ pub struct ModelResources {
 pub(crate) struct MaterialBindings<'a> {
     pub name: &'a str,
     pub uv_transforms: MaterialUvTransforms,
-    pub textures: [Option<TextureId>; 5],
+    pub textures: [Option<TextureId>; 6],
 }
 
 impl ModelResources {
@@ -28,7 +28,7 @@ impl ModelResources {
         let device = engine.device();
         let count = u32::try_from(bindings.len())
             .map_err(|_| VkError::invalid_argument("model material upload", "bindings", "too many model materials"))?;
-        let image_count = count.checked_mul(5).ok_or(VkError::invalid_argument(
+        let image_count = count.checked_mul(6).ok_or(VkError::invalid_argument(
             "model material upload",
             "bindings",
             "too many model material texture bindings",

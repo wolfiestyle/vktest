@@ -79,6 +79,7 @@ pub struct TextureUvSets {
     pub normal: u8,
     pub emissive: u8,
     pub occlusion: u8,
+    pub transmission: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +395,7 @@ impl PrimData {
             ("normal", material_data.normal_tex, &mut uv_sets.normal),
             ("emissive", material_data.emissive_tex, &mut uv_sets.emissive),
             ("occlusion", material_data.occlusion_tex, &mut uv_sets.occlusion),
+            ("transmission", material_data.transmission_tex, &mut uv_sets.transmission),
         ];
         let mut source_sets = Vec::new();
         for (slot, texture, _) in &texture_slots {

@@ -240,6 +240,7 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
             normal: source.uv_sets.normal,
             emissive: source.uv_sets.emissive,
             occlusion: source.uv_sets.occlusion,
+            transmission: source.uv_sets.transmission,
             extra_offset: source.extra_uv_offset,
             extra_count: source.extra_uv_count,
         },
@@ -338,13 +339,14 @@ fn convert_materials_and_textures(gltf: &GltfData, policy: GltfImagePolicy) -> V
     Ok((materials, textures))
 }
 
-fn material_texture_bindings(material: &Material) -> [(Option<TextureInfo>, bool); 5] {
+fn material_texture_bindings(material: &Material) -> [(Option<TextureInfo>, bool); 6] {
     [
         (material.color_tex, true),
         (material.metallic_roughness_tex, false),
         (material.normal_tex, false),
         (material.emissive_tex, true),
         (material.occlusion_tex, false),
+        (material.transmission_tex, false),
     ]
 }
 
@@ -355,6 +357,7 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
         normal_texture,
         emissive_texture,
         occlusion_texture,
+        transmission_texture,
     ] = material_texture_bindings(material).map(|(binding, srgb)| {
         binding.map(|binding| TextureBinding {
             texture: texture_id(binding.id, srgb),
@@ -376,12 +379,14 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
         roughness: material.roughness,
         normal_scale: material.normal_scale,
         occlusion_strength: material.occlusion_strength,
+        transmission_factor: material.transmission_factor,
         emissive: material.emissive.into(),
         base_color_texture,
         metallic_roughness_texture,
         normal_texture,
         emissive_texture,
         occlusion_texture,
+        transmission_texture,
     }
 }
 
@@ -631,7 +636,7 @@ impl MaterialData {
             uv_sets.occlusion,
         ])?;
         let material = convert_material(material, |index, _| TextureId(index));
-        Ok(Self::from_desc(&material, packed_uvs))
+        Self::from_desc(&material, packed_uvs, uv_sets.transmission)
     }
 }
 
@@ -697,18 +702,96 @@ mod tests {
     }
 
     #[test]
-    fn packs_five_six_bit_uv_selectors_in_shader_order() {
+    fn packs_core_and_extension_uv_selectors_in_shader_order() {
         let sets = TextureUvSets {
             base_color: 12,
             metallic_roughness: 23,
             normal: 34,
             emissive: 45,
             occlusion: 63,
+            transmission: 63,
         };
         let material = MaterialData::from_gltf(&Material::DEFAULT, sets).unwrap();
         assert_eq!(bytemuck::cast::<_, u32>(material.uv_sets), 0x3FB6_25CC);
+        assert_eq!(material.extension_uv_sets.transmission(), 63);
+        assert_eq!(bytemuck::cast::<_, u32>(material.extension_uv_sets), 0x3F);
         let out_of_range = TextureUvSets { normal: 64, ..sets };
         assert!(MaterialData::from_gltf(&Material::DEFAULT, out_of_range).is_err());
+        assert!(MaterialData::from_gltf(&Material::DEFAULT, TextureUvSets { transmission: 64, ..sets }).is_err());
+    }
+
+    #[test]
+    fn imports_transmission_texture_and_blends_without_changing_coverage() {
+        let document = GltfData::from_memory(
+            br#"{
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_transmission", "KHR_texture_transform"],
+                "extensionsRequired": ["KHR_materials_transmission", "KHR_texture_transform"],
+                "buffers": [{"uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8AAIA+", "byteLength": 36}],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": 12},
+                    {"buffer": 0, "byteOffset": 12, "byteLength": 8},
+                    {"buffer": 0, "byteOffset": 20, "byteLength": 8},
+                    {"buffer": 0, "byteOffset": 28, "byteLength": 8}
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3", "min": [0,0,0], "max": [0,0,0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 1, "type": "VEC2"},
+                    {"bufferView": 2, "componentType": 5126, "count": 1, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5126, "count": 1, "type": "VEC2"}
+                ],
+                "images": [{"uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQcZ4GAAF0APb9fABpAAAAAElFTkSuQmCC"}],
+                "textures": [{"source": 0}],
+                "materials": [{
+                    "alphaMode": "MASK",
+                    "alphaCutoff": 0.25,
+                    "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 0, "texCoord": 1}},
+                    "extensions": {"KHR_materials_transmission": {
+                        "transmissionFactor": 0.75,
+                        "transmissionTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"texCoord": 2, "offset": [0.25, 0.5]}}}
+                    }}
+                }, {"extensions": {"KHR_materials_transmission": {}}}],
+                "meshes": [{"primitives": [{
+                    "mode": 0,
+                    "attributes": {"POSITION": 0, "TEXCOORD_0": 1, "TEXCOORD_1": 2, "TEXCOORD_2": 3},
+                    "material": 0
+                }]}]
+            }"#,
+        )
+        .unwrap();
+        let model = ModelData::from_owned_gltf_with_image_policy(document, GltfImagePolicy::Strict).unwrap();
+        assert_eq!(model.validate(), Ok(()));
+        let mesh = &model.meshes[0];
+        let primitive = &mesh.primitives[0];
+        let material = &model.materials[0];
+        assert_eq!(material.transmission_factor, 0.75);
+        assert_eq!(material.alpha_mode, MeshAlphaMode::Mask);
+        let texture = material.transmission_texture.unwrap();
+        assert_eq!(texture.texture, material.metallic_roughness_texture.unwrap().texture);
+        assert_ne!(texture.texture, material.base_color_texture.unwrap().texture);
+        assert_eq!(texture.transform.translation, glam::Vec2::new(0.25, 0.5));
+        assert_eq!(mesh.extra_uvs, [[0.5, 0.25]]);
+        assert_eq!(model.materials[1].transmission_factor, 0.0);
+
+        let mut material = material.clone();
+        for (mode, expected_blending_at_zero) in [
+            (MeshAlphaMode::Opaque, false),
+            (MeshAlphaMode::Mask, false),
+            (MeshAlphaMode::Blend, true),
+        ] {
+            material.alpha_mode = mode;
+            for (factor, blended) in [(0.75, true), (0.0, expected_blending_at_zero)] {
+                material.transmission_factor = factor;
+                let draw = resolve_draw(primitive, &material, vk::DescriptorSet::null()).unwrap();
+                assert_eq!(
+                    draw.pipeline_key(),
+                    (vk::PrimitiveTopology::POINT_LIST, MeshShading::Unlit, mode, blended)
+                );
+                assert_eq!(draw.material_data.transmission_factor, factor);
+                assert_eq!(draw.material_data.extension_uv_sets.transmission(), 2);
+                assert_eq!(draw.material_data.alpha_cutoff, 0.25);
+            }
+        }
     }
 
     #[test]
@@ -754,7 +837,10 @@ mod tests {
             for (unlit, shading) in [(false, MeshShading::Pbr), (true, MeshShading::Unlit)] {
                 let material = Material { unlit, ..material.clone() };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
-                assert_eq!(draw.pipeline_key(), (vk::PrimitiveTopology::TRIANGLE_LIST, shading, mode));
+                assert_eq!(
+                    draw.pipeline_key(),
+                    (vk::PrimitiveTopology::TRIANGLE_LIST, shading, mode, mode == MeshAlphaMode::Blend)
+                );
                 assert_eq!(draw.material_data.alpha_cutoff, cutoff);
                 assert_eq!(draw.material_data.cull_mode(), cull_mode);
             }
@@ -798,7 +884,7 @@ mod tests {
                     extra_uv_count: 0,
                 };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
-                assert_eq!(draw.pipeline_key(), (topology, shading, MeshAlphaMode::Opaque));
+                assert_eq!(draw.pipeline_key(), (topology, shading, MeshAlphaMode::Opaque, false));
                 assert_eq!(draw.material_data.uv_sets.normal(), 1);
                 assert_eq!(draw.material_data.shading_flags.disable_normal_map(), !normal_map);
             }
@@ -845,7 +931,7 @@ mod tests {
                 extra_uv_count: 0,
             };
             let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null()).unwrap();
-            assert_eq!(draw.pipeline_key(), (topology, MeshShading::Unlit, MeshAlphaMode::Opaque));
+            assert_eq!(draw.pipeline_key(), (topology, MeshShading::Unlit, MeshAlphaMode::Opaque, false));
             assert!(draw.material_data.shading_flags.disable_normal_map());
             assert!(draw.material_data.shading_flags.unlit_base_color_only());
         }

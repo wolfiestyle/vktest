@@ -14,6 +14,7 @@ layout(location = 0) out FragOut {
     vec2 uvNormal;
     vec2 uvEmissive;
     vec2 uvOcclusion;
+    vec2 uvTransmission;
 } frag;
 
 void main() {
@@ -32,4 +33,5 @@ void main() {
     frag.uvNormal = materialUV(2, uv_transforms.normal);
     frag.uvEmissive = materialUV(3, uv_transforms.emissive);
     frag.uvOcclusion = materialUV(4, uv_transforms.occlusion);
+    frag.uvTransmission = materialUV(material.extension_uv_sets, TRANSMISSION_UV_SLOT, uv_transforms.transmission);
 }

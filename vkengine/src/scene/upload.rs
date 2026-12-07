@@ -138,7 +138,7 @@ pub(crate) fn resolve_draw(
     };
     let uvs = primitive.uvs;
     let uv_sets = PackedUvSets::from_selectors([uvs.base_color, uvs.metallic_roughness, uvs.normal, uvs.emissive, uvs.occlusion])?;
-    let mut material_data = MaterialData::from_desc(material, uv_sets);
+    let mut material_data = MaterialData::from_desc(material, uv_sets, uvs.transmission)?;
     if uvs.extra_count != 0 {
         material_data.extra_uv_offset = uvs.extra_offset;
         material_data.extra_uv_count = uvs.extra_count;
@@ -161,7 +161,11 @@ pub(crate) fn resolve_draw(
 pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<ModelResources> {
     let mut usage = vec![[false; 2]; data.textures.len()];
     for material in &data.materials {
-        for (texture, srgb) in material.texture_bindings().into_iter().zip([true, false, false, true, false]) {
+        for (texture, srgb) in material
+            .texture_bindings()
+            .into_iter()
+            .zip([true, false, false, true, false, false])
+        {
             if let Some(binding) = texture {
                 usage[binding.texture.0][usize::from(srgb)] = true;
             }
