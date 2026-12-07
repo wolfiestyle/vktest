@@ -696,7 +696,15 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                     current_cull_mode = Some(cull_mode);
                 }
                 recording.bind_descriptor_sets(1, slice::from_ref(&submesh.descriptor), &[])?;
-                recording.push_constant_block(&submesh.material_data)?;
+                if let Some(snapshot) = snapshot {
+                    let material = MaterialData {
+                        _padding: snapshot.lod_bias().to_bits(),
+                        ..submesh.material_data
+                    };
+                    recording.push_constant_block(&material)?;
+                } else {
+                    recording.push_constant_block(&submesh.material_data)?;
+                }
                 // SAFETY: The caller guarantees that the offset fits in i32 and the draw stays within the uploaded buffers.
                 self.device.cmd_draw_indexed(
                     cmd_buffer,
@@ -981,6 +989,7 @@ pub struct MaterialData {
     pub transmission_factor: f32,
     /// Packed UV selectors for material extension textures.
     pub extension_uv_sets: PackedExtensionUvSets,
+    // The renderer uses this word for the transmission snapshot bias in the draw's push constants.
     #[doc(hidden)]
     pub _padding: u32,
 }
@@ -1252,6 +1261,7 @@ mod tests {
         assert_eq!(offset_of!(MaterialData, alpha_cutoff), 64);
         assert_eq!(offset_of!(MaterialData, transmission_factor), 68);
         assert_eq!(offset_of!(MaterialData, extension_uv_sets), 72);
+        assert_eq!(offset_of!(MaterialData, _padding), 76);
         assert_eq!(size_of::<MaterialData>(), 80);
     }
 

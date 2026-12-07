@@ -129,6 +129,7 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     if (dielectricTransmission > 0.0) {
         vec2 uv = gl_FragCoord.xy / vec2(textureSize(opaqueScene, 0));
         float mip = roughness * float(textureQueryLevels(opaqueScene) - 1);
+        mip += material.transmission_lod_bias * smoothstep(0.0, 1.0, mip);
         vec3 background = textureLod(opaqueScene, uv, mip).rgb;
         ambient += background * albedo * max(Edss, vec3(0.0)) * transmission;
     }

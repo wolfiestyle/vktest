@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 mod compute;
 pub use compute::{ComputeCommands, ComputeContext, ComputePayload};
+#[cfg(feature = "scene")]
+mod downsample;
 pub(crate) mod offscreen;
 use offscreen::{CompositeFrame, OpaqueSnapshot, presentation_target};
 
@@ -608,7 +610,7 @@ impl VulkanEngine {
                             Some(&composite.scene.depth_attachment().store_op(vk::AttachmentStoreOp::STORE)),
                         );
                     }
-                    composite.scene.capture_opaque(&self.device, cmd_buffer, snapshot);
+                    composite.scene.capture_opaque(&self.device, cmd_buffer, snapshot)?;
                     {
                         let _rendering =
                             self.device
