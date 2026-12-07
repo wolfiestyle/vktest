@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 mod compute;
 pub use compute::{ComputeCommands, ComputeContext, ComputePayload};
 pub(crate) mod offscreen;
-use offscreen::{CompositeFrame, presentation_target};
+use offscreen::{CompositeFrame, OpaqueSnapshot, presentation_target};
 
 const SWAPCHAIN_IMAGE_COUNT: u32 = 3;
 pub(crate) const HDR_SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
@@ -77,6 +77,7 @@ pub struct VulkanEngine {
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
     pub(crate) mesh_pipelines: Mutex<MeshPipelineCache>,
     pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
+    pub(crate) transmission_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     prev_frame_time: Instant,
     last_frame_time: Instant,
     cpu_preparation_started: Option<Instant>,
@@ -165,6 +166,7 @@ impl VulkanEngine {
         // SAFETY: An empty cache has no initial-data pointer or external handles.
         let pipeline_cache = unsafe { info.create_owned(&device) }?;
         let image_desc_layout = Self::pbr_descriptor_layout(&device)?;
+        let transmission_desc_layout = OpaqueSnapshot::create_layout(&device)?;
 
         let camera = Camera::default();
         let now = Instant::now();
@@ -192,6 +194,7 @@ impl VulkanEngine {
             pipeline_cache,
             mesh_pipelines: Default::default(),
             pbr_desc_layout: image_desc_layout,
+            transmission_desc_layout,
             prev_frame_time: now,
             last_frame_time: now,
             cpu_preparation_started: None,
@@ -588,7 +591,37 @@ impl VulkanEngine {
                 pool.cmd_write(cmd_buffer, FrameTimestamp::Start);
             }
             if let Some(composite) = &draws.composite {
-                {
+                if let Some((snapshot, late_draws)) = &composite.transmission {
+                    {
+                        let label = if composite.scene.target.samples() == vk::SampleCountFlags::TYPE_1 {
+                            c"Opaque HDR scene"
+                        } else {
+                            c"Opaque HDR scene and snapshot resolve"
+                        };
+                        let _rendering = self.device.command_label(cmd_buffer, label, [0.25, 0.50, 0.65, 1.0]);
+                        composite.scene.prepare_opaque_resolve(&self.device, cmd_buffer, snapshot);
+                        self.record_draw_scope(
+                            cmd_buffer,
+                            composite.scene.render_area(),
+                            &draws.scene,
+                            &composite.scene.opaque_color_attachment(clear_color, snapshot),
+                            Some(&composite.scene.depth_attachment().store_op(vk::AttachmentStoreOp::STORE)),
+                        );
+                    }
+                    composite.scene.capture_opaque(&self.device, cmd_buffer, snapshot);
+                    {
+                        let _rendering =
+                            self.device
+                                .command_label(cmd_buffer, c"Transmission and blended HDR scene", [0.25, 0.50, 0.65, 1.0]);
+                        self.record_draw_scope(
+                            cmd_buffer,
+                            composite.scene.render_area(),
+                            slice::from_ref(late_draws),
+                            &composite.scene.resume_color_attachment(),
+                            Some(&composite.scene.depth_attachment().load_op(vk::AttachmentLoadOp::LOAD)),
+                        );
+                    }
+                } else {
                     let _rendering = self
                         .device
                         .command_label(cmd_buffer, c"HDR scene rendering", [0.25, 0.50, 0.65, 1.0]);
@@ -599,8 +632,8 @@ impl VulkanEngine {
                         &composite.scene.color_attachment(clear_color),
                         Some(&composite.scene.depth_attachment()),
                     );
-                    composite.scene.finish_rendering(cmd_buffer);
                 }
+                composite.scene.finish_rendering(cmd_buffer);
                 let _rendering = self
                     .device
                     .command_label(cmd_buffer, c"Fullscreen composite and overlay", [0.25, 0.50, 0.65, 1.0]);
@@ -781,12 +814,19 @@ impl VulkanEngine {
             .composite
             .as_ref()
             .map_or_else(|| GraphicsPipelineTarget::from_engine(self), |frame| frame.scene.target);
-        let passes = std::iter::once((draws.scene.as_slice(), scene_target)).chain(
-            draws
-                .composite
-                .as_ref()
-                .map(|frame| (frame.draws.as_slice(), presentation_target(self))),
-        );
+        let passes = std::iter::once((draws.scene.as_slice(), scene_target))
+            .chain(
+                draws
+                    .composite
+                    .as_ref()
+                    .and_then(|frame| frame.transmission.as_ref().map(|(_, draw)| (slice::from_ref(draw), scene_target))),
+            )
+            .chain(
+                draws
+                    .composite
+                    .as_ref()
+                    .map(|frame| (frame.draws.as_slice(), presentation_target(self))),
+            );
         if passes
             .flat_map(|(draws, target)| draws.iter().map(move |draw| (draw, target)))
             .any(|(draw, target)| draw.swapchain_generation != self.swapchain_generation || draw.target != target)
@@ -876,6 +916,9 @@ impl VulkanEngine {
         frame.wait_frame = next_frame;
         frame.payload = draws.scene;
         if let Some(composite) = draws.composite {
+            if let Some((_, late_draw)) = composite.transmission {
+                frame.payload.push(late_draw);
+            }
             frame.payload.extend(composite.draws);
         }
         frame.compute_passes = compute_passes;

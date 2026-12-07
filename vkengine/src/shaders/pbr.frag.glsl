@@ -26,6 +26,10 @@ layout(set = 0, binding = 2) uniform samplerCube irradianceMap;
 layout(set = 0, binding = 3) uniform samplerCube prefilterMap;
 layout(set = 0, binding = 4) uniform sampler2D BRDF_lut;
 
+#ifdef SCENE_TRANSMISSION
+layout(set = 2, binding = 0) uniform sampler2D opaqueScene;
+#endif
+
 layout(set = 1, binding = 0) uniform sampler2D texColor;
 layout(set = 1, binding = 1) uniform sampler2D texMetalRough;
 layout(set = 1, binding = 2) uniform sampler2D texNormal;
@@ -58,30 +62,51 @@ void decodeLight(LightData light, out vec3 L, out vec3 radiance) {
     radiance = light.color.rgb * spot * attenuation;
 }
 
-vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao) {
+vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, float transmission) {
     // Parallel view rays for orthographic cameras, rays to the eye for perspective.
     vec3 V = normalize(view_vector - frag.Pos * perspective);
     vec3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), Epsilon);
     vec3 F0 = mix(Fdielectric, albedo, metallic);
     float roughSq = roughness * roughness;
+#ifdef SCENE_TRANSMISSION
+    float dielectricTransmission = transmission * (1.0 - metallic);
+    // A finite lobe keeps punctual lights well defined for perfectly smooth glass.
+    const float minimumRoughness = 0.0625;
+    float directRoughSq = max(roughSq, minimumRoughness * minimumRoughness);
+#else
+    float directRoughSq = roughSq;
+#endif
 
     // direct lighting
     vec3 direct = vec3(0.0);
     for (int i = 0; i < num_lights; ++i) {
         vec3 L, radiance;
         decodeLight(lights[i], L, radiance);
+#ifdef SCENE_TRANSMISSION
+        float backNdotL = -dot(N, L);
+        if (backNdotL > 0.0 && dielectricTransmission > 0.0) {
+            // For a thin sheet, reflect the light direction through the tangent
+            // plane to form the transmission half vector.
+            vec3 halfSum = V + L + 2.0 * backNdotL * N;
+            vec3 Ht = halfSum * inversesqrt(max(dot(halfSum, halfSum), Epsilon));
+            float NDF = distributionGGX(max(dot(N, Ht), 0.0), directRoughSq);
+            float G = geometrySmith(backNdotL, NdotV, directRoughSq);
+            vec3 F = fresnelSchlick(clamp(dot(V, Ht), 0.0, 1.0), Fdielectric);
+            direct += albedo * dielectricTransmission * (1.0 - F) * radiance * (NDF * G / (4.0 * NdotV));
+        }
+#endif
         vec3 H = normalize(V + L);
 
         float NdotH = max(dot(N, H), Epsilon);
         float NdotL = max(dot(N, L), Epsilon);
-        float NDF = distributionGGX(NdotH, roughSq);
-        float G = geometrySmith(NdotL, NdotV, roughSq);
+        float NDF = distributionGGX(NdotH, directRoughSq);
+        float G = geometrySmith(NdotL, NdotV, directRoughSq);
         vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
         vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotL);
 
         vec3 kD = mix(vec3(1.0) - F, vec3(0.0), metallic);
-        vec3 diffuse = kD * albedo * InvPI;
+        vec3 diffuse = kD * albedo * (1.0 - transmission) * InvPI;
         direct += (diffuse + specular) * radiance * NdotL;
     }
 
@@ -96,10 +121,18 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao) {
     vec3 FmsEms = multiScatterIBL(envBRDF, FssEss, F0);
 
     vec3 Edss = mix(1.0 - FssEss - FmsEms, vec3(0.0), metallic);
-    vec3 iblDiffuse = irradiance * (albedo * Edss + FmsEms);
+    vec3 iblDiffuse = irradiance * (albedo * Edss * (1.0 - transmission) + FmsEms);
     vec3 iblSpec = radiance * FssEss;
     vec3 ambient = iblDiffuse * ao + iblSpec;
 
+#ifdef SCENE_TRANSMISSION
+    if (dielectricTransmission > 0.0) {
+        vec2 uv = gl_FragCoord.xy / vec2(textureSize(opaqueScene, 0));
+        float mip = roughness * float(textureQueryLevels(opaqueScene) - 1);
+        vec3 background = textureLod(opaqueScene, uv, mip).rgb;
+        ambient += background * albedo * max(Edss, vec3(0.0)) * transmission;
+    }
+#endif
     return direct + ambient;
 }
 
@@ -119,7 +152,14 @@ void main() {
         normal = normalize(mat3(T, B, normal) * normal_map);
     }
     normal *= gl_FrontFacing ? 1.0 : -1.0;
-    vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion) + emissive;
+#ifdef SCENE_TRANSMISSION
+    float transmission = meshTransmission(frag.uvTransmission);
+    vec3 radiance = pbrLight(normal, albedo.rgb, clamp(metalrough.r, 0.0, 1.0), clamp(metalrough.g, 0.0, 1.0), occlusion, transmission) + emissive;
+    float coverage = meshCoverage(albedo.a);
+    outColor = vec4(radiance * coverage, coverage);
+#else
+    vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion, 0.0) + emissive;
     vec3 color = linearHdr ? radiance : tonemapReinhard(radiance);
     outColor = meshOutputColor(color, albedo.a, metalrough.r, frag.uvTransmission);
+#endif
 }

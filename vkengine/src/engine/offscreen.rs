@@ -1,8 +1,10 @@
 use super::{DrawPayload, VulkanEngine};
-use crate::create::VkOwned;
-use crate::device::VkImage;
+use crate::VulkanResult;
+use crate::create::{CreateFromInfo, VkOwned};
+use crate::device::{VkImage, VulkanDevice};
 use crate::pipeline::GraphicsPipelineTarget;
 use ash::vk;
+use std::slice;
 use std::sync::Arc;
 
 struct Attachment {
@@ -22,6 +24,31 @@ pub(crate) struct HdrTarget {
 pub(crate) struct CompositeFrame {
     pub(crate) scene: Arc<HdrTarget>,
     pub(crate) draws: Vec<DrawPayload>,
+    pub(crate) transmission: Option<(Arc<OpaqueSnapshot>, DrawPayload)>,
+}
+
+pub(crate) struct OpaqueSnapshot {
+    // The pool and views must drop before the sampled image.
+    #[cfg(feature = "scene")]
+    _pool: VkOwned<vk::DescriptorPool>,
+    pub(crate) descriptor: vk::DescriptorSet,
+    #[cfg(feature = "scene")]
+    _sampled_view: VkOwned<vk::ImageView>,
+    base_view: VkOwned<vk::ImageView>,
+    image: VkImage,
+}
+
+impl OpaqueSnapshot {
+    pub(super) fn create_layout(device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<vk::DescriptorSetLayout>> {
+        let binding = vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT);
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(slice::from_ref(&binding));
+        // SAFETY: The slice supplies one binding and no immutable samplers are referenced.
+        unsafe { info.create_owned(device) }
+    }
 }
 
 pub(crate) fn presentation_target(engine: &VulkanEngine) -> GraphicsPipelineTarget {
@@ -42,6 +69,98 @@ impl HdrTarget {
 
     pub(super) fn depth_attachment(&self) -> vk::RenderingAttachmentInfo<'_> {
         crate::swapchain::rendering_depth_attachment(*self.depth.view, self.target.reverse_depth())
+    }
+
+    pub(super) fn opaque_color_attachment(&self, clear: Option<[f32; 4]>, snapshot: &OpaqueSnapshot) -> vk::RenderingAttachmentInfo<'_> {
+        let mut color = self.color_attachment(clear).store_op(vk::AttachmentStoreOp::STORE);
+        if self.msaa.is_some() {
+            color = color.resolve_image_view(*snapshot.base_view);
+        }
+        color
+    }
+
+    /// Start from the opaque contents and resolve the completed scene to HDR color.
+    pub(super) fn resume_color_attachment(&self) -> vk::RenderingAttachmentInfo<'_> {
+        crate::swapchain::rendering_color_attachment(*self.color.view, self.msaa.as_ref().map(|msaa| *msaa.view), None)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+    }
+
+    /// After the opaque scope, capture level zero and make the snapshot sampleable.
+    /// The scene attachments retain their opaque color and depth for the next scope.
+    pub(super) unsafe fn capture_opaque(&self, device: &VulkanDevice, commands: vk::CommandBuffer, snapshot: &OpaqueSnapshot) {
+        let color_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let transfer_dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let transfer_src = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        let depth_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        unsafe {
+            if let Some(msaa) = &self.msaa {
+                let base_range = vk::ImageSubresourceRange {
+                    level_count: 1,
+                    ..snapshot.image.props().subresource_range()
+                };
+                if snapshot.image.props().mip_levels > 1 {
+                    // Only the base mip was attached to the opaque pass.
+                    let remaining = vk::ImageSubresourceRange {
+                        base_mip_level: 1,
+                        level_count: snapshot.image.props().mip_levels - 1,
+                        ..base_range
+                    };
+                    device.transition_image_layout(
+                        commands,
+                        snapshot.image.handle(),
+                        remaining,
+                        vk::ImageLayout::UNDEFINED,
+                        transfer_dst,
+                    );
+                }
+                device.transition_image_layout(commands, snapshot.image.handle(), base_range, color_layout, transfer_dst);
+                msaa.image.cmd_transition_layout(commands, color_layout, color_layout);
+            } else {
+                let _label = device.command_label(commands, c"Copy opaque scene to transmission snapshot", [0.20, 0.55, 0.55, 1.0]);
+                self.color.image.cmd_transition_layout(commands, color_layout, transfer_src);
+                snapshot
+                    .image
+                    .cmd_transition_layout(commands, vk::ImageLayout::UNDEFINED, transfer_dst);
+                let layers = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1);
+                let region = vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(self.color.image.props().extent());
+                device.cmd_copy_image(
+                    commands,
+                    self.color.image.handle(),
+                    transfer_src,
+                    snapshot.image.handle(),
+                    transfer_dst,
+                    slice::from_ref(&region),
+                );
+                self.color.image.cmd_transition_layout(commands, transfer_src, color_layout);
+            }
+            self.depth.image.cmd_transition_layout(commands, depth_layout, depth_layout);
+            let _label = device.command_label(commands, c"Prepare transmission snapshot mips", [0.20, 0.55, 0.55, 1.0]);
+            snapshot.image.cmd_generate_mipmaps(commands);
+        }
+    }
+
+    /// Prepare the snapshot's attachment view when the opaque scope resolves directly into it.
+    pub(super) unsafe fn prepare_opaque_resolve(&self, device: &VulkanDevice, commands: vk::CommandBuffer, snapshot: &OpaqueSnapshot) {
+        if self.msaa.is_some() {
+            let base_range = vk::ImageSubresourceRange {
+                level_count: 1,
+                ..snapshot.image.props().subresource_range()
+            };
+            unsafe {
+                device.transition_image_layout(
+                    commands,
+                    snapshot.image.handle(),
+                    base_range,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                );
+            }
+        }
     }
 
     /// The submitting frame slot has completed, so all previous accesses to these images are finished.
@@ -95,6 +214,11 @@ mod compositor {
 
     const HDR_OUTPUT_USAGE: vk::ImageUsageFlags =
         vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw());
+    const HDR_COPY_USAGE: vk::ImageUsageFlags =
+        vk::ImageUsageFlags::from_raw(HDR_OUTPUT_USAGE.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
+    const SNAPSHOT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+        vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
+    );
 
     fn sample_counts(engine: &VulkanEngine, usage: vk::ImageUsageFlags) -> VulkanResult<vk::SampleCountFlags> {
         match engine
@@ -128,13 +252,17 @@ mod compositor {
     }
 
     impl HdrTarget {
-        fn new(engine: &VulkanEngine, target: GraphicsPipelineTarget, extent: vk::Extent2D) -> VulkanResult<Self> {
+        fn new(engine: &VulkanEngine, target: GraphicsPipelineTarget, extent: vk::Extent2D, copyable_color: bool) -> VulkanResult<Self> {
             let color = Attachment::new(
                 engine,
                 extent,
                 target.color_format(),
                 vk::SampleCountFlags::TYPE_1,
-                HDR_OUTPUT_USAGE,
+                if copyable_color && target.samples() == vk::SampleCountFlags::TYPE_1 {
+                    HDR_COPY_USAGE
+                } else {
+                    HDR_OUTPUT_USAGE
+                },
             )?;
             let msaa = (target.samples() != vk::SampleCountFlags::TYPE_1)
                 .then(|| {
@@ -164,8 +292,87 @@ mod compositor {
         }
     }
 
+    impl OpaqueSnapshot {
+        fn new(engine: &VulkanEngine, extent: vk::Extent2D, usage: vk::ImageUsageFlags) -> VulkanResult<Self> {
+            let width = extent.width;
+            let height = extent.height;
+            let mip_levels = if engine.device.supports_mipmap_blits(HDR_SCENE_FORMAT) {
+                width.max(height).ilog2() + 1
+            } else {
+                1
+            };
+            let params = ImageParams {
+                width,
+                height,
+                format: HDR_SCENE_FORMAT,
+                mip_levels,
+                ..Default::default()
+            };
+            let mut image = engine
+                .device
+                .allocate_image(params, vk::ImageCreateFlags::empty(), usage, MemoryLocation::GpuOnly)?;
+            image.set_debug_name("Opaque HDR transmission snapshot");
+            let base_range = vk::ImageSubresourceRange {
+                level_count: 1,
+                ..params.subresource_range()
+            };
+            // SAFETY: These 2D views reference the base mip for resolves and the full mip chain for sampling.
+            let (base_view, sampled_view) = unsafe {
+                (
+                    image.create_view_subresource(vk::ImageViewType::TYPE_2D, base_range)?,
+                    image.create_view(vk::ImageViewType::TYPE_2D)?,
+                )
+            };
+            let pool_size = vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 1,
+            };
+            let pool_info = vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(slice::from_ref(&pool_size));
+            // SAFETY: The pool is new and local, and the layout belongs to the device.
+            let pool = unsafe { pool_info.create_owned(&engine.device) }?;
+            let descriptor = unsafe { pool.allocate_sets(slice::from_ref(&*engine.transmission_desc_layout)) }?[0];
+            let filter = if engine.device.supports_linear_sampling(HDR_SCENE_FORMAT) {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            };
+            let sampler = engine.get_sampler(SamplerOptions {
+                mag_filter: filter,
+                min_filter: filter,
+                mipmapping: mip_levels > 1,
+                wrap_u: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+                wrap_v: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+                ..Default::default()
+            })?;
+            let info = vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(*sampled_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(descriptor)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(slice::from_ref(&info));
+            // SAFETY: The set is unused. Sampling happens after the primary populates and transitions the image.
+            unsafe { engine.device.update_descriptor_sets(slice::from_ref(&write), &[]) };
+            tracing::debug!(width, height, mip_levels, "Created opaque HDR transmission snapshot");
+            Ok(Self {
+                _pool: pool,
+                descriptor,
+                _sampled_view: sampled_view,
+                base_view,
+                image,
+            })
+        }
+    }
+
     pub(crate) struct HdrCompositor {
         targets: [Option<Arc<HdrTarget>>; QUEUE_DEPTH],
+        snapshots: [Option<Arc<OpaqueSnapshot>>; QUEUE_DEPTH],
+        snapshot_copy: bool,
+        snapshot_resolve: bool,
         pub(crate) supported_samples: vk::SampleCountFlags,
         layout: VkOwned<vk::DescriptorSetLayout>,
         shader: Shader,
@@ -190,6 +397,10 @@ mod compositor {
             if !supported_samples.contains(samples) || !sample_counts(engine, HDR_OUTPUT_USAGE)?.contains(vk::SampleCountFlags::TYPE_1) {
                 return Ok(None);
             }
+            let snapshot_copy = sample_counts(engine, HDR_COPY_USAGE)?.contains(vk::SampleCountFlags::TYPE_1)
+                && sample_counts(engine, SNAPSHOT_USAGE)?.contains(vk::SampleCountFlags::TYPE_1);
+            let snapshot_resolve =
+                sample_counts(engine, SNAPSHOT_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT)?.contains(vk::SampleCountFlags::TYPE_1);
             let sampler = engine.get_sampler(SamplerOptions::from(vk::Filter::NEAREST))?;
             let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -212,12 +423,37 @@ mod compositor {
             }?;
             Ok(Some(Self {
                 targets: Default::default(),
+                snapshots: Default::default(),
+                snapshot_copy,
+                snapshot_resolve,
                 supported_samples,
                 layout,
                 shader,
                 pipeline: None,
                 commands: CmdBufferRing::new(&engine.device)?,
             }))
+        }
+
+        pub(crate) fn snapshot(&mut self, engine: &VulkanEngine) -> VulkanResult<Option<Arc<OpaqueSnapshot>>> {
+            let resolve = engine.swapchain.samples != vk::SampleCountFlags::TYPE_1;
+            if (resolve && !self.snapshot_resolve) || (!resolve && !self.snapshot_copy) {
+                return Ok(None);
+            }
+            let slot = &mut self.snapshots[(engine.get_current_frame() % QUEUE_DEPTH as u64) as usize];
+            let extent = engine.swapchain.extent;
+            let usage = if resolve {
+                SNAPSHOT_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT
+            } else {
+                SNAPSHOT_USAGE
+            };
+            if slot.as_ref().is_none_or(|snapshot| {
+                snapshot.image.props().width != extent.width
+                    || snapshot.image.props().height != extent.height
+                    || !snapshot.image.usage().contains(usage)
+            }) {
+                *slot = Some(Arc::new(OpaqueSnapshot::new(engine, extent, usage)?));
+            }
+            Ok(slot.clone())
         }
 
         pub(crate) fn record(&mut self, engine: &VulkanEngine) -> VulkanResult<CompositeFrame> {
@@ -233,7 +469,7 @@ mod compositor {
                 .as_ref()
                 .is_none_or(|frame| frame.extent != extent || frame.target != scene_target)
             {
-                *slot = Some(Arc::new(HdrTarget::new(engine, scene_target, extent)?));
+                *slot = Some(Arc::new(HdrTarget::new(engine, scene_target, extent, self.snapshot_copy)?));
             }
             let scene = Arc::clone(slot.as_ref().unwrap());
             let target = presentation_target(engine);
@@ -275,6 +511,7 @@ mod compositor {
             Ok(CompositeFrame {
                 scene,
                 draws: vec![draw.finish()?],
+                transmission: None,
             })
         }
     }

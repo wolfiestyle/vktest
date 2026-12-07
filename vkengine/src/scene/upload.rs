@@ -708,6 +708,7 @@ mod tests {
         assert_eq!((draw.index_offset, draw.index_count, draw.vertex_offset), (12, 6, 4));
         assert_eq!(draw.shading, MeshShading::Pbr);
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
+        assert!(!draw.uses_scene_transmission());
         assert_eq!(draw.material_data.alpha_cutoff, 0.25);
         assert_eq!(draw.material_data.uv_sets.normal(), 2);
         assert_eq!(draw.material_data.extra_uv_offset, 8);
@@ -717,12 +718,19 @@ mod tests {
         assert!(draw.material_data.shading_flags.disable_normal_map());
 
         primitive.has_tangents = true;
+        let material = MaterialDesc {
+            transmission_factor: 0.75,
+            ..material
+        };
         let draw = resolve_draw(&primitive, &material, vk::DescriptorSet::null()).unwrap();
         assert!(!draw.material_data.shading_flags.disable_normal_map());
+        assert!(draw.uses_scene_transmission());
+        assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
 
         primitive.has_normals = false;
         let draw = resolve_draw(&primitive, &material, vk::DescriptorSet::null()).unwrap();
         assert_eq!(draw.shading, MeshShading::Unlit);
+        assert!(!draw.uses_scene_transmission());
         assert!(draw.material_data.shading_flags.disable_normal_map());
     }
 }

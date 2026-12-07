@@ -656,7 +656,7 @@ impl VulkanDevice {
         })
     }
 
-    fn supports_mipmap_blits(&self, format: vk::Format) -> bool {
+    pub(crate) fn supports_mipmap_blits(&self, format: vk::Format) -> bool {
         let required =
             vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
         self.format_properties(format).optimal_tiling_features.contains(required)

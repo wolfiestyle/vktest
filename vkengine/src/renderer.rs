@@ -1,5 +1,6 @@
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkBuffer, VulkanDevice};
+use crate::engine::offscreen::OpaqueSnapshot;
 use crate::engine::{CmdBufferRing, DrawPayload, RecordingDrawCommands, UploadBuffer, VulkanEngine};
 use crate::format::FormatInfo;
 use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
@@ -24,14 +25,18 @@ pub enum MeshShading {
 }
 
 impl MeshShading {
-    fn create_shader(self, device: &Arc<VulkanDevice>) -> VulkanResult<Shader> {
+    fn create_shader(self, device: &Arc<VulkanDevice>, scene_transmission: bool) -> VulkanResult<Shader> {
         // SAFETY: Both variants use stage modules compiled from the engine shaders.
         unsafe {
             match self {
                 Self::Pbr => Shader::new(
                     device,
                     include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl),
-                    include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl),
+                    if scene_transmission {
+                        include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl, D SCENE_TRANSMISSION)
+                    } else {
+                        include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl)
+                    },
                 ),
                 Self::Unlit => Shader::new(
                     device,
@@ -68,6 +73,7 @@ struct MeshVertexAttribute {
 struct MeshPipelineKey {
     target: GraphicsPipelineTarget,
     variant: MeshPipelineVariant,
+    scene_transmission: bool,
     binding: u32,
     stride: u32,
     input_rate: vk::VertexInputRate,
@@ -78,7 +84,7 @@ struct MeshPipelineKey {
 pub(crate) struct MeshPipelineCache {
     // Keep pipelines alive for recorded draws, including across render target changes.
     pipelines: HashMap<MeshPipelineKey, Arc<Pipeline>>,
-    shaders: HashMap<MeshShading, Shader>,
+    shaders: HashMap<(MeshShading, bool), Shader>,
     push_desc_layout: Option<VkOwned<vk::DescriptorSetLayout>>,
 }
 
@@ -93,7 +99,7 @@ impl MeshPipelineCache {
         let mut pipelines = HashMap::new();
         for variant in variants {
             if let Entry::Vacant(entry) = pipelines.entry(variant) {
-                entry.insert(self.get_pipeline::<V>(engine, target, variant)?);
+                entry.insert(self.get_pipeline::<V>(engine, target, variant, false)?);
             }
         }
         if pipelines.is_empty() {
@@ -107,7 +113,7 @@ impl MeshPipelineCache {
     }
 
     fn get_pipeline<V: VertexInput>(
-        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant,
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant, scene_transmission: bool,
     ) -> VulkanResult<Arc<Pipeline>> {
         let (topology, shading, alpha_mode, blend_enabled) = variant;
         let supported = match topology {
@@ -142,6 +148,7 @@ impl MeshPipelineCache {
         let key = MeshPipelineKey {
             target,
             variant,
+            scene_transmission,
             binding: binding.binding,
             stride: binding.stride,
             input_rate: binding.input_rate,
@@ -162,11 +169,12 @@ impl MeshPipelineCache {
                     Some(layout) => **layout,
                     None => **self.push_desc_layout.insert(Self::create_push_desc_layout(engine)?),
                 };
-                let shader = match self.shaders.entry(shading) {
+                let shader = match self.shaders.entry((shading, scene_transmission)) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device)?),
+                    Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device, scene_transmission)?),
                 };
-                let layouts = [push_desc_layout, engine.pbr_desc_layout()];
+                let layouts = [push_desc_layout, engine.pbr_desc_layout(), *engine.transmission_desc_layout];
+                let layout_count = if scene_transmission { 3 } else { 2 };
                 let push_constants = [vk::PushConstantRange {
                     stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     offset: 0,
@@ -176,12 +184,12 @@ impl MeshPipelineCache {
                     .dynamic_front_face()
                     .dynamic_cull_mode()
                     .topology(topology)
-                    .mode(if blend_enabled {
+                    .mode(if blend_enabled && (!scene_transmission || alpha_mode == MeshAlphaMode::Blend) {
                         PipelineMode::Transparent
                     } else {
                         PipelineMode::Opaque
                     })
-                    .descriptor_layouts(&layouts)
+                    .descriptor_layouts(&layouts[..layout_count])
                     .push_constants(&push_constants);
                 builder.binding_desc.push(binding);
                 builder.attrib_desc = attributes;
@@ -325,6 +333,8 @@ struct MeshDrawResources<'a, V> {
     geometry: &'a Arc<MeshGeometry<V>>,
     uniforms: &'a Arc<VkBuffer>,
     model: Affine3A,
+    target: GraphicsPipelineTarget,
+    snapshot: Option<&'a OpaqueSnapshot>,
 }
 
 impl<V: VertexInput> MeshRenderer<V> {
@@ -515,6 +525,8 @@ impl<V: VertexInput> MeshRenderer<V> {
                 geometry: &self.geometry,
                 uniforms: self.obj_uniforms.shared_buffer(engine.get_current_frame()),
                 model: self.model,
+                target,
+                snapshot: None,
             };
             // SAFETY: The caller validates the draws and the renderer prepared the uniforms and pipelines above.
             unsafe { resources.record(engine, &mut recording, submeshes, irrmap, prefmap, brdf_lut) }?;
@@ -544,7 +556,7 @@ impl<V: VertexInput> MeshRenderer<V> {
     #[cfg(feature = "scene")]
     pub(crate) unsafe fn record_draws<'a>(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
-        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+        lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>,
     ) -> VulkanResult<()>
     where
         V: 'static,
@@ -555,13 +567,35 @@ impl<V: VertexInput> MeshRenderer<V> {
             geometry: &self.geometry,
             uniforms: self.object_uniforms(engine),
             model: self.model,
+            target: self.pipeline_target,
+            snapshot,
         };
+        let [irrmap, prefmap, brdf_lut] = lighting;
         // SAFETY: The caller validates the draws, prepared resources, and recording context.
         unsafe { resources.record(engine, recording, submeshes, irrmap, prefmap, brdf_lut) }
     }
 }
 
-impl<V: 'static> MeshDrawResources<'_, V> {
+impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
+    fn bind_draw_pipeline(
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, key: MeshPipelineVariant,
+        snapshot: Option<&OpaqueSnapshot>,
+    ) -> VulkanResult<()> {
+        if let Some(snapshot) = snapshot {
+            let pipeline = engine
+                .mesh_pipelines
+                .lock()
+                .unwrap()
+                .get_pipeline::<V>(engine, self.target, key, true)?;
+            recording.bind_pipeline(&pipeline)?;
+            // SAFETY: The frame retains this snapshot and its descriptor pool. Both
+            // pipeline layouts share the same object/material sets and push constants.
+            unsafe { recording.bind_descriptor_sets(2, slice::from_ref(&snapshot.descriptor), &[]) }
+        } else {
+            recording.bind_pipeline(&self.pipelines[&key])
+        }
+    }
+
     /// # Safety
     /// The draws must satisfy the mesh renderer's safety contract. The resources must be
     /// prepared for this frame and the guard must be recording on the supplied engine.
@@ -595,9 +629,10 @@ impl<V: 'static> MeshDrawResources<'_, V> {
         for texture in [irrmap, prefmap, brdf_lut] {
             recording.keep_alive(texture.storage.clone());
         }
-        // All mesh pipelines use identical descriptor layouts and push constant ranges.
-        let mut current_pipeline = first.pipeline_key();
-        recording.bind_pipeline(&self.pipelines[&current_pipeline])?;
+        // All mesh pipelines share the object/material sets and push constant ranges.
+        let snapshot_for_draw = |draw: &MeshRenderData| self.snapshot.filter(|_| draw.uses_scene_transmission());
+        let mut current_pipeline = (first.pipeline_key(), snapshot_for_draw(first).is_some());
+        self.bind_draw_pipeline(engine, recording, current_pipeline.0, snapshot_for_draw(first))?;
         let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
             vk::FrontFace::CLOCKWISE
         } else {
@@ -649,10 +684,10 @@ impl<V: 'static> MeshDrawResources<'_, V> {
             )?;
             let mut current_cull_mode = None;
             for submesh in submeshes {
-                let key = submesh.pipeline_key();
+                let snapshot = snapshot_for_draw(submesh);
+                let key = (submesh.pipeline_key(), snapshot.is_some());
                 if current_pipeline != key {
-                    let pipeline = &self.pipelines[&key];
-                    recording.bind_pipeline(pipeline)?;
+                    self.bind_draw_pipeline(engine, recording, key.0, snapshot)?;
                     current_pipeline = key;
                 }
                 let cull_mode = submesh.material_data.cull_mode();
@@ -738,6 +773,10 @@ pub struct MeshRenderData {
 }
 
 impl MeshRenderData {
+    pub(crate) fn uses_scene_transmission(&self) -> bool {
+        self.shading == MeshShading::Pbr && self.material_data.transmission_factor > 0.0
+    }
+
     pub(crate) fn uses_blending(&self) -> bool {
         self.alpha_mode == MeshAlphaMode::Blend || self.material_data.transmission_factor > 0.0
     }

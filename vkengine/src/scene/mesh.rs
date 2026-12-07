@@ -1,5 +1,6 @@
 use super::ModelResources;
 use super::frustum::Frustum;
+use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::MeshGeometry;
 use crate::{
@@ -121,6 +122,12 @@ impl SceneMesh {
         self.visible_opaque.len() + self.visible_blended.len()
     }
 
+    pub(super) fn has_visible_transmission(&self) -> bool {
+        self.visible_blended
+            .iter()
+            .any(|&index| self.mesh.blended[index].draw.uses_scene_transmission())
+    }
+
     /// Cull against the current camera, record visible opaque and masked draws, and prepare visible blended draws.
     pub fn render(&mut self, engine: &VulkanEngine, irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture) -> VulkanResult<DrawPayload> {
         let target = GraphicsPipelineTarget::from_engine(engine);
@@ -228,15 +235,14 @@ impl BlendRenderer {
             engine,
             GraphicsPipelineTarget::from_engine(engine),
             meshes,
-            irrmap,
-            prefmap,
-            brdf_lut,
+            [irrmap, prefmap, brdf_lut],
+            None,
         )
     }
 
     pub(crate) fn render_for_target<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: impl IntoIterator<Item = &'a SceneMesh>,
-        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+        lighting: [&Texture; 3], snapshot: Option<&Arc<OpaqueSnapshot>>,
     ) -> VulkanResult<Option<DrawPayload>> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
@@ -268,10 +274,16 @@ impl BlendRenderer {
         if draws.is_empty() {
             return Ok(None);
         }
+        // Resolve coverage-opaque transmission before any alpha-blended draws.
         // Stable sorting preserves scene and primitive order for equal depths.
-        draws.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let writes_depth =
+            |draw: &MeshRenderData| snapshot.is_some() && draw.uses_scene_transmission() && draw.alpha_mode != MeshAlphaMode::Blend;
+        draws.sort_by(|a, b| writes_depth(b.2).cmp(&writes_depth(a.2)).then_with(|| b.0.total_cmp(&a.0)));
 
         let mut recording = self.cmd_buffers.begin_draw_for_target(engine, target)?;
+        if let Some(snapshot) = snapshot {
+            recording.keep_alive(snapshot.clone());
+        }
         let cmd_buffer = recording.command_buffer();
         {
             let _label = self
@@ -283,10 +295,13 @@ impl BlendRenderer {
                 // and frame preparation checks. The guard retains the materials and is
                 // recording on this engine.
                 unsafe {
-                    run[0]
-                        .1
-                        .renderer
-                        .record_draws(engine, &mut recording, run.iter().map(|entry| entry.2), irrmap, prefmap, brdf_lut)
+                    run[0].1.renderer.record_draws(
+                        engine,
+                        &mut recording,
+                        run.iter().map(|entry| entry.2),
+                        lighting,
+                        snapshot.map(Arc::as_ref),
+                    )
                 }?;
             }
         }

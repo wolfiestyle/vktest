@@ -14,12 +14,19 @@ void applyAlphaMask(float alpha) {
     }
 }
 
+float meshCoverage(float baseAlpha) {
+    return ALPHA_MODE == ALPHA_BLEND ? baseAlpha : 1.0;
+}
+
+float meshTransmission(vec2 transmissionUV) {
+    return clamp(material.transmission_factor * texture(texTransmission, transmissionUV).r, 0.0, 1.0);
+}
+
 vec4 meshOutputColor(vec3 color, float baseAlpha, float metallic, vec2 transmissionUV) {
-    float alpha = ALPHA_MODE == ALPHA_BLEND ? baseAlpha : 1.0;
+    float alpha = meshCoverage(baseAlpha);
     if (material.transmission_factor > 0.0) {
         // Approximate optical transmission with the existing premultiplied blend pass.
-        float transmission = clamp(material.transmission_factor * texture(texTransmission, transmissionUV).r, 0.0, 1.0);
-        alpha *= 1.0 - transmission * (1.0 - clamp(metallic, 0.0, 1.0));
+        alpha *= 1.0 - meshTransmission(transmissionUV) * (1.0 - clamp(metallic, 0.0, 1.0));
     }
     return vec4(color * alpha, alpha);
 }

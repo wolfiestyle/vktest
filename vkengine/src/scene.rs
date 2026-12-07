@@ -628,9 +628,13 @@ impl SceneRenderer {
             .iter()
             .zip(&self.mesh_draws)
             .filter_map(|(mesh, draw)| draw.as_ref().is_some_and(Result::is_ok).then_some(mesh));
-        let blended = self
-            .blend_renderer
-            .render_for_target(engine, scene_target, prepared, irradiance, prefiltered, brdf);
+        let snapshot = match &mut self.hdr_compositor {
+            Some(compositor) if prepared.clone().any(SceneMesh::has_visible_transmission) => compositor.snapshot(engine)?,
+            _ => None,
+        };
+        let blended =
+            self.blend_renderer
+                .render_for_target(engine, scene_target, prepared, [irradiance, prefiltered, brdf], snapshot.as_ref());
         let mut overlay_draw = overlay_draw;
         let log_draw = |result| match result {
             Ok(draw) => Some(draw),
@@ -639,8 +643,12 @@ impl SceneRenderer {
                 None
             }
         };
+        let mut blended = blended.transpose().and_then(log_draw);
         if let Some(frame) = &mut composite {
             frame.draws.extend(overlay_draw.take().and_then(log_draw));
+            if let Some(snapshot) = snapshot {
+                frame.transmission = blended.take().map(|draw| (snapshot, draw));
+            }
         }
         let draws = self
             .mesh_draws
@@ -648,9 +656,9 @@ impl SceneRenderer {
             .flatten()
             .filter_map(Result::transpose)
             .chain(skybox_draw)
-            .chain(blended.transpose())
-            .chain(overlay_draw)
-            .filter_map(log_draw);
+            .filter_map(log_draw)
+            .chain(blended)
+            .chain(overlay_draw.and_then(log_draw));
         match self.engine.submit_frame_passes(compute_passes, draws, clear_color, composite)? {
             true => {
                 self.last_primitive_visibility = Some((frame.scene, visibility));
