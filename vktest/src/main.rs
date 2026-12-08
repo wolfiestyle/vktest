@@ -8,18 +8,16 @@ use args::{Arguments, Placement};
 use asset_loading::{AssetLoads, DecodedAsset, load_model};
 use clap::Parser;
 use file_picker::FilePicker;
-use glam::{Affine3A, Vec3};
+use glam::Affine3A;
 use gui::{BackgroundControls, Gui, GuiFrame};
-use image::{DynamicImage, Rgb, Rgb32FImage};
 use std::error::Error;
-use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::model::{ModelData, SceneData};
 use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, SceneId, SceneRenderer};
-use vkengine::{Camera, CameraController, CameraInput, LightData, VkError, VulkanResult};
+use vkengine::{Camera, CameraController, CameraInput, LightData, ProceduralSky, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -195,7 +193,7 @@ fn initialize_renderer<'a>(
         .map(|path| renderer.load_environment(path, environment_options))
         .transpose()?;
     if has_geometry && environment.is_none() && !args.no_environment {
-        environment = create_studio_environment(&mut renderer);
+        environment = create_default_environment(&mut renderer, environment_options);
     }
     let mut gui = (!args.no_gui)
         .then(|| Gui::new(&window, renderer.device(), camera.projection, camera_index, lights.len()))
@@ -325,7 +323,7 @@ fn initialize_renderer<'a>(
                             camera = loaded.camera;
                             lights = loaded.lights;
                             if environment.is_none() && !args.no_environment {
-                                environment = create_studio_environment(&mut renderer);
+                                environment = create_default_environment(&mut renderer, environment_options);
                             }
                             controller = CameraController {
                                 flying: controller.flying,
@@ -430,28 +428,13 @@ fn upload_loaded_model(renderer: &mut SceneRenderer, data: &ModelData) -> Vulkan
     })
 }
 
-fn create_studio_environment(renderer: &mut SceneRenderer) -> Option<EnvironmentId> {
-    const WIDTH: u32 = 64;
-    const HEIGHT: u32 = WIDTH / 2;
-    let key_direction = Vec3::new(-0.5, 0.7, 0.6).normalize();
-    let panorama = Rgb32FImage::from_fn(WIDTH, HEIGHT, |x, y| {
-        let longitude = (x as f32 + 0.5) / WIDTH as f32 * TAU - PI;
-        let polar_angle = (y as f32 + 0.5) / HEIGHT as f32 * PI;
-        let (sin_longitude, cos_longitude) = longitude.sin_cos();
-        let (sin_polar, cos_polar) = polar_angle.sin_cos();
-        let direction = Vec3::new(sin_polar * cos_longitude, cos_polar, sin_polar * sin_longitude);
-        let ambient = 0.18 + 0.18 * direction.y.max(0.0);
-        let key = 1.4 * direction.dot(key_direction).max(0.0).powi(16);
-        Rgb([ambient + key; 3])
-    });
-    let options = EnvironmentOptions { max_size: Some(HEIGHT) };
-    match renderer.create_environment(&DynamicImage::ImageRgb32F(panorama), options) {
-        Ok(environment) => {
-            tracing::info!("Generated studio environment");
-            Some(environment)
-        }
+fn create_default_environment(renderer: &mut SceneRenderer, options: EnvironmentOptions) -> Option<EnvironmentId> {
+    const DEFAULT_FACE_SIZE: u32 = 256;
+    let face_size = options.max_size.unwrap_or(DEFAULT_FACE_SIZE).min(DEFAULT_FACE_SIZE);
+    match renderer.create_procedural_environment(face_size, ProceduralSky::default()) {
+        Ok(environment) => Some(environment),
         Err(error) => {
-            tracing::warn!(%error, "Could not generate studio environment");
+            tracing::warn!(%error, "Could not generate the default sky");
             None
         }
     }

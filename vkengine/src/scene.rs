@@ -20,8 +20,8 @@ use crate::engine::offscreen::{HdrCompositor, TransmissionFrame, presentation_ta
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::model::{MeshId, ModelData};
 use crate::{
-    Baker, Camera, ComputePayload, CubeData, DeviceSelection, DrawPayload, GraphicsPipelineTarget, ImageData, LightData, SkyboxRenderer,
-    Texture, VkError, VulkanDevice, VulkanEngine, VulkanResult,
+    Baker, Camera, ComputePayload, CubeData, DeviceSelection, DrawPayload, GraphicsPipelineTarget, ImageData, LightData, ProceduralSky,
+    SkyboxRenderer, Texture, VkError, VulkanDevice, VulkanEngine, VulkanResult,
 };
 
 pub use crate::{ComputeContext, OverlayContext};
@@ -468,6 +468,12 @@ impl SceneRenderer {
         let baker = Baker::new(&self.engine)?;
         let skybox = baker.equirect_to_cubemap(&panorama, true, options.max_size)?;
         self.bake_environment(&baker, skybox)
+    }
+
+    /// Generate an HDR sky cubemap and bake its lighting maps.
+    pub fn create_procedural_environment(&mut self, face_size: u32, sky: ProceduralSky) -> VulkanResult<EnvironmentId> {
+        let cubemap = Baker::generate_sky_cubemap(&self.engine, face_size, sky)?;
+        self.create_environment_from_cubemap(cubemap)
     }
 
     /// Use an uploaded cubemap as the skybox and bake its lighting maps.

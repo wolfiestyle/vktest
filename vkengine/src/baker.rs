@@ -1,11 +1,14 @@
 use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::{ImageParams, VulkanDevice};
+use crate::device::{ComputeRecording, ImageParams, VulkanDevice};
 use crate::engine::{SamplerOptions, VulkanEngine};
 use crate::pipeline::Pipeline;
 use crate::texture::Texture;
 use crate::types::*;
 use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 use inline_spirv::include_spirv;
+use std::ffi::CStr;
 use std::mem::size_of;
 use std::slice;
 use std::sync::Arc;
@@ -23,6 +26,43 @@ pub struct Baker {
     _eq2cube_desc_layout: VkOwned<vk::DescriptorSetLayout>,
 }
 
+/// Parameters for a cloudless sky with a ground color and a broad sun glow.
+/// All colors are linear RGB radiance.
+#[derive(Debug, Clone, Copy)]
+pub struct ProceduralSky {
+    pub sky_color: Vec3,
+    pub horizon_color: Vec3,
+    pub ground_color: Vec3,
+    /// Half-width of the horizon blend measured in the direction's vertical component.
+    pub horizon_softness: f32,
+    /// Direction from the scene toward the sun. The baker normalizes it.
+    pub sun_direction: Vec3,
+    pub sun_radiance: Vec3,
+}
+
+impl Default for ProceduralSky {
+    fn default() -> Self {
+        Self {
+            sky_color: Vec3::new(0.11, 0.32, 0.78),
+            horizon_color: Vec3::new(0.65, 0.75, 0.85),
+            ground_color: Vec3::new(0.22, 0.20, 0.17),
+            horizon_softness: 0.035,
+            sun_direction: Vec3::new(-0.5, 0.7, 0.6),
+            sun_radiance: Vec3::new(1.7, 1.45, 1.1),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkyConstants {
+    sky_color: [f32; 4],
+    horizon_color: [f32; 4],
+    ground_color_and_softness: [f32; 4],
+    sun_direction: [f32; 4],
+    sun_radiance: [f32; 4],
+}
+
 const IRRMAP_SIZE: u32 = 32;
 const IRRMAP_WG: u32 = IRRMAP_SIZE / 16;
 const PREFILTERED_SIZE: u32 = 256;
@@ -30,7 +70,8 @@ const PREFILTERED_WG: u32 = PREFILTERED_SIZE / 8;
 const PREFILTERED_MIP_LEVELS: u32 = PREFILTERED_SIZE.ilog2() + 1;
 const BRDFLUT_SIZE: u32 = 256;
 const BRDFLUT_WG: u32 = BRDFLUT_SIZE / 16;
-const EQ2CUBE_WG_SIZE: u32 = 16;
+const CUBEMAP_WG_SIZE: u32 = 16;
+const CUBEMAP_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const BAKE_LABEL_COLOR: [f32; 4] = [0.55, 0.35, 0.75, 1.0];
 
 impl Baker {
@@ -355,61 +396,32 @@ impl Baker {
                 "cubemap face size must be nonzero",
             ));
         }
-        let params = ImageParams {
-            width: size,
-            height: size,
-            layers: 6,
-            mip_levels: if gen_mipmaps { size.ilog2() + 1 } else { 1 },
-            format: vk::Format::R16G16B16A16_SFLOAT,
-            ..Default::default()
-        };
-        let mut cubemap = Texture::new_empty_with_name(
-            &self.device,
-            params,
-            vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            None,
-            Some("Cubemap image"),
-        )?;
-        let mut commands = self.device.begin_one_time_commands()?;
-        let cmd_buffer = commands.buffer();
-        let label = self
-            .device
-            .command_label(cmd_buffer, c"Convert HDR panorama to cubemap", BAKE_LABEL_COLOR);
-        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-        unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
-        // SAFETY: The panorama and storage image match the shader and remain live through the wait.
-        unsafe {
-            let mut compute = commands.compute();
-            compute.bind_pipeline(&self.eq2cube_pipeline)?;
-            compute.push_descriptor_set(
-                0,
-                &[
-                    vk::WriteDescriptorSet::default()
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(slice::from_ref(&equirect.info)),
-                    vk::WriteDescriptorSet::default()
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(slice::from_ref(&cubemap.info)),
-                ],
-            )?;
-            let wg_size = size.div_ceil(EQ2CUBE_WG_SIZE);
-            compute.dispatch([wg_size, wg_size, 6])?;
-        }
-        if gen_mipmaps {
-            // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-            unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
-            unsafe {
-                cubemap.image().cmd_generate_mipmaps(cmd_buffer);
-            }
-            cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-        } else {
-            // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-            unsafe { cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
-        }
-        drop(label);
-        commands.submit_and_wait()?;
+        // SAFETY: The panorama and pipeline are on this device and remain live through
+        // the wait. The shader reads the panorama and writes the base level of the cube.
+        let cubemap = unsafe {
+            write_cubemap(
+                &self.device,
+                size,
+                gen_mipmaps,
+                c"Convert HDR panorama to cubemap",
+                |compute, output| {
+                    compute.bind_pipeline(&self.eq2cube_pipeline)?;
+                    compute.push_descriptor_set(
+                        0,
+                        &[
+                            vk::WriteDescriptorSet::default()
+                                .dst_binding(0)
+                                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                                .image_info(slice::from_ref(&equirect.info)),
+                            vk::WriteDescriptorSet::default()
+                                .dst_binding(1)
+                                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                                .image_info(slice::from_ref(output)),
+                        ],
+                    )
+                },
+            )
+        }?;
         tracing::info!(
             face_size = size,
             generate_mipmaps = gen_mipmaps,
@@ -418,4 +430,121 @@ impl Baker {
         );
         Ok(cubemap)
     }
+
+    /// Generate a linear HDR sky cubemap with a full mip chain on the engine's device.
+    pub fn generate_sky_cubemap(engine: &VulkanEngine, face_size: u32, sky: ProceduralSky) -> VulkanResult<Texture> {
+        let started = Instant::now();
+        let invalid = |argument, reason| VkError::invalid_argument("Baker::generate_sky_cubemap", argument, reason);
+        if face_size == 0 {
+            return Err(invalid("face_size", "cubemap face size must be nonzero"));
+        }
+        for color in [sky.sky_color, sky.horizon_color, sky.ground_color, sky.sun_radiance] {
+            if !color.is_finite() || color.min_element() < 0.0 {
+                return Err(invalid("sky", "colors must be finite and nonnegative"));
+            }
+        }
+        if !sky.horizon_softness.is_finite() || !(0.0 < sky.horizon_softness && sky.horizon_softness <= 1.0) {
+            return Err(invalid("sky.horizon_softness", "must be greater than zero and at most one"));
+        }
+        let sun_direction = sky
+            .sun_direction
+            .try_normalize()
+            .ok_or_else(|| invalid("sky.sun_direction", "must be a normalizable direction"))?;
+        let constants = SkyConstants {
+            sky_color: sky.sky_color.extend(0.0).to_array(),
+            horizon_color: sky.horizon_color.extend(0.0).to_array(),
+            ground_color_and_softness: sky.ground_color.extend(sky.horizon_softness).to_array(),
+            sun_direction: sun_direction.extend(0.0).to_array(),
+            sun_radiance: sky.sun_radiance.extend(0.0).to_array(),
+        };
+
+        let device = engine.device();
+        let binding = vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE);
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+            .bindings(slice::from_ref(&binding));
+        let push_constants = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<SkyConstants>() as u32);
+        let shader_info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/procedural_sky.comp.glsl", comp, glsl));
+        // SAFETY: The shader, descriptor layout, and push constants match and are on the engine device.
+        let (pipeline, _layout) = unsafe {
+            let shader = shader_info.create_owned(device)?;
+            let layout = layout_info.create_owned(device)?;
+            let pipeline = Pipeline::builder_compute(*shader)
+                .descriptor_layout(&layout)
+                .push_constants(slice::from_ref(&push_constants))
+                .build(engine)?;
+            (pipeline, layout)
+        };
+        // SAFETY: The pipeline and layout remain live through the wait. The shader
+        // uses the supplied constants and writes the base level of the cube.
+        let cubemap = unsafe {
+            write_cubemap(device, face_size, true, c"Generate procedural sky cubemap", |compute, output| {
+                compute.bind_pipeline(&pipeline)?;
+                compute.push_constant_block(&constants)?;
+                compute.push_descriptor_set(
+                    0,
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(slice::from_ref(output))],
+                )
+            })
+        }?;
+        tracing::info!(face_size, elapsed = ?started.elapsed(), "Generated procedural sky cubemap");
+        Ok(cubemap)
+    }
+}
+
+/// # Safety
+/// Bind a pipeline with 16 by 16 workgroups and descriptors that write each cubemap
+/// face at mip zero. Keep the pipeline and any other referenced resources live until
+/// this function returns.
+unsafe fn write_cubemap(
+    device: &Arc<VulkanDevice>, face_size: u32, gen_mipmaps: bool, label: &CStr,
+    bind: impl FnOnce(&mut ComputeRecording<'_>, &vk::DescriptorImageInfo) -> VulkanResult<()>,
+) -> VulkanResult<Texture> {
+    if gen_mipmaps && face_size > 1 && !device.supports_mipmap_blits(CUBEMAP_FORMAT) {
+        return Err(VkError::invalid_argument(
+            "write_cubemap",
+            "gen_mipmaps",
+            "cubemap format does not support linear mipmap blits",
+        ));
+    }
+    let params = ImageParams {
+        width: face_size,
+        height: face_size,
+        layers: 6,
+        mip_levels: if gen_mipmaps { face_size.ilog2() + 1 } else { 1 },
+        format: CUBEMAP_FORMAT,
+        ..Default::default()
+    };
+    let mut cubemap = Texture::new_empty_with_name(device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, None, Some("Cubemap image"))?;
+    let mut commands = device.begin_one_time_commands()?;
+    let cmd_buffer = commands.buffer();
+    let label = device.command_label(cmd_buffer, label, BAKE_LABEL_COLOR);
+    // SAFETY: The image and recording are exclusive to this bake. The caller binds
+    // the resources used by the dispatch, and the blits use the checked format.
+    unsafe {
+        cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
+        let mut compute = commands.compute();
+        bind(&mut compute, &cubemap.info)?;
+        let workgroups = face_size.div_ceil(CUBEMAP_WG_SIZE);
+        compute.dispatch([workgroups, workgroups, 6])?;
+        if gen_mipmaps {
+            cubemap.transition_layout(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            cubemap.image().cmd_generate_mipmaps(cmd_buffer);
+            cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        } else {
+            cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+    drop(label);
+    commands.submit_and_wait()?;
+    Ok(cubemap)
 }

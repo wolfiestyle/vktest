@@ -9,7 +9,7 @@ Requires Vulkan 1.3 and a device with `VK_KHR_push_descriptor`.
 Run `cargo run -p vktest` to open an empty scene with a solid background.
 Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR
 skybox. Either option can be used on its own. When you load a model first,
-the app generates a studio skybox. Use the Background controls or
+the app generates a clear sky with a ground horizon. Use the Background controls or
 `--solid-background` to keep its lighting with a solid background. Use
 `--no-environment` to use only the scene's own lights.
 

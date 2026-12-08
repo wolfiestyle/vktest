@@ -14,7 +14,7 @@ mod types;
 mod vertex;
 mod window_surface;
 
-pub use baker::Baker;
+pub use baker::{Baker, ProceduralSky};
 #[cfg(feature = "winit")]
 pub use camera::CameraInput;
 pub use camera::{Camera, CameraController, CameraProjection};
