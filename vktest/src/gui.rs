@@ -17,7 +17,7 @@ pub(crate) struct Gui {
 
 pub(crate) struct GuiFrame<'a> {
     pub renderer: &'a mut SceneRenderer,
-    pub model: ModelId,
+    pub model: Option<ModelId>,
     pub cur_scene: &'a mut SceneId,
     pub settings: &'a mut RenderSettings,
     pub camera: &'a mut Camera,
@@ -111,39 +111,41 @@ impl Gui {
                         });
                     ui.checkbox(&mut settings.vsync, "VSync");
                     ui.add_space(10.0);
-                    let previous_scene = *cur_scene;
-                    egui::ComboBox::from_label("Scene")
-                        .selected_text(format!("Scene {}", cur_scene.index()))
-                        .show_ui(ui, |ui| {
-                            let mut s = cur_scene.index();
-                            for i in 0..renderer.scenes(model).unwrap().len() {
-                                ui.selectable_value(&mut s, i, format!("Scene {i}"));
-                            }
-                            if s != cur_scene.index() {
-                                *cur_scene = renderer.scene_id(model, s).unwrap();
-                            }
-                        });
-                    let scene = renderer.scene(*cur_scene).unwrap();
-                    let scene_changed = *cur_scene != previous_scene;
-                    if scene_changed {
-                        lights.clone_from(&scene.lights);
-                        *num_lights = lights.len();
-                        *camera_index = 0;
-                    }
-                    let selected_camera = camera_picker(ui, &scene.cameras, *camera_index);
-                    if scene_changed || selected_camera.is_some() {
-                        *camera_index = selected_camera.unwrap_or(*camera_index);
-                        *camera = scene
-                            .cameras
-                            .get(*camera_index)
-                            .copied()
-                            .unwrap_or_else(|| renderer.initial_camera(*cur_scene).unwrap());
-                        *clip_planes = ClipPlaneInputs::new(camera.projection);
-                        *controller = CameraController {
-                            flying: controller.flying,
-                            ..CameraController::new(camera)
-                        };
-                        *camera_input = CameraInput::default();
+                    if let Some(model) = model {
+                        let previous_scene = *cur_scene;
+                        egui::ComboBox::from_label("Scene")
+                            .selected_text(format!("Scene {}", cur_scene.index()))
+                            .show_ui(ui, |ui| {
+                                let mut s = cur_scene.index();
+                                for i in 0..renderer.scenes(model).unwrap().len() {
+                                    ui.selectable_value(&mut s, i, format!("Scene {i}"));
+                                }
+                                if s != cur_scene.index() {
+                                    *cur_scene = renderer.scene_id(model, s).unwrap();
+                                }
+                            });
+                        let scene = renderer.scene(*cur_scene).unwrap();
+                        let scene_changed = *cur_scene != previous_scene;
+                        if scene_changed {
+                            lights.clone_from(&scene.lights);
+                            *num_lights = lights.len();
+                            *camera_index = 0;
+                        }
+                        let selected_camera = camera_picker(ui, &scene.cameras, *camera_index);
+                        if scene_changed || selected_camera.is_some() {
+                            *camera_index = selected_camera.unwrap_or(*camera_index);
+                            *camera = scene
+                                .cameras
+                                .get(*camera_index)
+                                .copied()
+                                .unwrap_or_else(|| renderer.initial_camera(*cur_scene).unwrap());
+                            *clip_planes = ClipPlaneInputs::new(camera.projection);
+                            *controller = CameraController {
+                                flying: controller.flying,
+                                ..CameraController::new(camera)
+                            };
+                            *camera_input = CameraInput::default();
+                        }
                     }
                     camera_controls(ui, camera, controller);
                     clip_planes.show(ui, &mut camera.projection);
@@ -151,13 +153,17 @@ impl Gui {
                     light_controls(ui, lights, num_lights);
                     ui.add_space(10.0);
                     let meshes = renderer.scene_meshes_mut(*cur_scene).unwrap();
-                    ui.collapsing(format!("{} Meshes", meshes.len()), |ui| {
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for mesh in meshes {
-                                ui.add(egui::Checkbox::new(mesh.visible, mesh.name));
-                            }
+                    if model.is_some() || meshes.len() > 0 {
+                        ui.collapsing(format!("{} Meshes", meshes.len()), |ui| {
+                            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                for mesh in meshes {
+                                    ui.add(egui::Checkbox::new(mesh.visible, mesh.name));
+                                }
+                            });
                         });
-                    });
+                    } else {
+                        ui.label("No model loaded.");
+                    }
                     ui.add_space(10.0);
                     background.show(ui, has_environment);
                     should_exit |= ui.button("Exit").clicked();

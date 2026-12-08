@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
-use vkengine::model::ModelData;
+use vkengine::model::{ModelData, SceneData};
 use vkengine::scene::{EnvironmentOptions, Frame, FrameOutcome, SceneRenderer};
 use vkengine::{CameraController, CameraInput, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
@@ -61,15 +61,22 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         GltfImagePolicy::Fallback
     };
-    let model_path = args.model.as_deref().unwrap_or(Path::new("data/model.glb"));
-    let data = load_model(model_path, "primary", image_policy).map_err(|source| ModelFileError {
-        operation: "load model",
-        path: model_path.to_owned(),
-        source,
-    })?;
+    let primary_model = args
+        .model
+        .as_deref()
+        .map(|path| {
+            load_model(path, "primary", image_policy)
+                .map(|data| (path, data))
+                .map_err(|source| ModelFileError {
+                    operation: "load model",
+                    path: path.to_owned(),
+                    source,
+                })
+        })
+        .transpose()?;
 
     let event_loop = EventLoop::new()?;
-    let mut initialize = Some(|elwt: &ActiveEventLoop| initialize_renderer(elwt, &args, placements, model_path, image_policy, data));
+    let mut initialize = Some(|elwt: &ActiveEventLoop| initialize_renderer(elwt, &args, placements, image_policy, primary_model));
     let mut handle_event = None;
     let mut error = None;
 
@@ -101,8 +108,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn initialize_renderer<'a>(
-    event_loop: &ActiveEventLoop, args: &'a Arguments, placements: Vec<Placement<'_>>, model_path: &Path, image_policy: GltfImagePolicy,
-    data: ModelData,
+    event_loop: &ActiveEventLoop, args: &'a Arguments, placements: Vec<Placement<'_>>, image_policy: GltfImagePolicy,
+    primary_model: Option<(&Path, ModelData)>,
 ) -> Result<impl FnMut(Event<()>, &ActiveEventLoop, &mut Option<Box<dyn Error>>) + use<'a>, Box<dyn Error>> {
     let window = Arc::new(
         event_loop.create_window(
@@ -120,16 +127,23 @@ fn initialize_renderer<'a>(
     } else if args.hdr_composite {
         renderer.set_hdr_compositing(true)?;
     }
-    let model = renderer.upload_model(&data).map_err(|source| ModelFileError {
-        operation: "upload model",
-        path: model_path.to_owned(),
-        source,
-    })?;
-    drop(data);
-
-    let mut cur_scene = match args.scene {
-        Some(index) => renderer.scene_id(model, index)?,
-        None => renderer.default_scene(model)?,
+    let (model, mut cur_scene) = if let Some((path, data)) = primary_model {
+        let model = renderer.upload_model(&data).map_err(|source| ModelFileError {
+            operation: "upload model",
+            path: path.to_owned(),
+            source,
+        })?;
+        let scene = match args.scene {
+            Some(index) => renderer.scene_id(model, index)?,
+            None => renderer.default_scene(model)?,
+        };
+        (Some(model), scene)
+    } else {
+        let empty = renderer.upload_model(&ModelData {
+            scenes: vec![SceneData::default()],
+            ..ModelData::default()
+        })?;
+        (None, renderer.default_scene(empty)?)
     };
     for placement in placements {
         load_model(placement.path, "placement", image_policy)
@@ -159,14 +173,14 @@ fn initialize_renderer<'a>(
     let mut controller = CameraController::new(&camera);
     let mut lights = scene.lights.clone();
 
-    let environment = if args.no_environment {
-        None
-    } else {
+    let environment = if let Some(path) = &args.skybox {
         let mut options = EnvironmentOptions::default();
         if let Some(size) = args.skybox_size {
             options.max_size = (size != 0).then_some(size);
         }
-        Some(renderer.load_environment(args.skybox.as_deref().unwrap_or(Path::new("data/skybox.exr")), options)?)
+        Some(renderer.load_environment(path, options)?)
+    } else {
+        None
     };
     let mut gui = (!args.no_gui)
         .then(|| Gui::new(&window, renderer.device(), camera.projection, camera_index, lights.len()))

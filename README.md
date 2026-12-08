@@ -6,6 +6,10 @@ This might become a full blown 3D engine someday, maybe.
 
 Requires Vulkan 1.3 and a device with `VK_KHR_push_descriptor`.
 
+Run `cargo run -p vktest` to open an empty scene with a solid background.
+Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR
+skybox. Either option can be used on its own.
+
 ## Repeatable profiling runs
 
 Start from a fixed view down the main hall of Sponza. Use the model from a
@@ -25,8 +29,9 @@ that have no authored cameras. The app prints the actual framebuffer size and
 present mode after swapchain creation.
 
 Repeat `--place FILE X,Y,Z` to place additional glTF or GLB files in the initial
-scene selected by `-m` and `--scene`. Each placement adds the source file's
-default scene, or its first scene, as a mesh group. The root scene supplies the cameras and lights.
+scene selected by `-m` and `--scene`, or in the empty scene if you omit `-m`.
+Each placement adds the source file's default scene, or its first scene, as a
+mesh group. The root scene supplies the cameras and lights.
 
 ```sh
 cargo run -p vktest -- -m /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf \

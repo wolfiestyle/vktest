@@ -38,9 +38,9 @@ pub(crate) struct Arguments {
     pub hdr_composite: bool,
     #[arg(long, help = "Render directly to the swapchain without HDR compositing")]
     pub no_hdr_composite: bool,
-    #[arg(long, help = "Initial glTF scene index (zero-based)")]
+    #[arg(long, requires = "model", help = "Initial glTF scene index (zero-based)")]
     pub scene: Option<usize>,
-    #[arg(long, value_parser = value_parser!(u32).range(1..), help = "Initial camera number in the selected scene (one-based)")]
+    #[arg(long, requires = "model", value_parser = value_parser!(u32).range(1..), help = "Initial camera number in the selected scene (one-based)")]
     pub camera: Option<u32>,
     #[arg(long, value_name = "X,Y,Z", value_parser = parse_vec3, allow_hyphen_values = true, help = "Initial camera position in world coordinates")]
     camera_position: Option<Vec3>,
@@ -242,6 +242,8 @@ mod tests {
             "off",
             "--no-gui",
             "--hdr-composite",
+            "--model",
+            "scene.glb",
             "--scene",
             "2",
             "--camera",
@@ -308,6 +310,15 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn requires_a_model_for_scene_and_camera_selection() {
+        for option in ["--scene=0", "--camera=1"] {
+            let error = Arguments::try_parse_from(["vktest", option]).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{option}");
+            assert!(error.to_string().contains("--model"));
+        }
     }
 
     #[test]
