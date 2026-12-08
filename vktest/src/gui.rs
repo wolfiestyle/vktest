@@ -150,7 +150,6 @@ impl Gui {
                 .auto_sized()
                 .vscroll(true)
                 .show(ui.ctx(), |ui| {
-                    output.open_files |= ui.button("Open files…").clicked();
                     show_stats(ui, renderer, *cur_scene, timings);
                     ui.add_space(10.0);
                     egui::ComboBox::from_label("MSAA")
@@ -215,7 +214,10 @@ impl Gui {
                     }
                     ui.add_space(10.0);
                     background.show(ui, has_environment);
-                    output.should_exit |= ui.button("Exit").clicked();
+                    ui.horizontal(|ui| {
+                        output.open_files |= ui.button("Open files…").clicked();
+                        output.should_exit |= ui.button("Exit").clicked();
+                    });
                 });
         });
         output
