@@ -459,7 +459,12 @@ impl SceneRenderer {
             path: path.to_owned(),
             source,
         })?;
-        let panorama = Texture::from_dynamicimage(self.engine.device(), &image, false, false, None)?;
+        self.create_environment(&image, options)
+    }
+
+    /// Bake lighting and skybox maps from a decoded, linear equirectangular image.
+    pub fn create_environment(&mut self, image: &image::DynamicImage, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
+        let panorama = Texture::from_dynamicimage(self.engine.device(), image, false, false, None)?;
         let baker = Baker::new(&self.engine)?;
         let skybox = baker.equirect_to_cubemap(&panorama, true, options.max_size)?;
         let irradiance = baker.generate_irradiance_map(&skybox)?;

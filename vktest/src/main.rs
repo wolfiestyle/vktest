@@ -4,9 +4,11 @@ mod logging;
 
 use args::{Arguments, Placement};
 use clap::Parser;
-use glam::Affine3A;
+use glam::{Affine3A, Vec3};
 use gui::{BackgroundControls, Gui, GuiFrame};
+use image::{DynamicImage, Rgb, Rgb32FImage};
 use std::error::Error;
+use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use std::time::Instant;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
 use vkengine::model::{ModelData, SceneData};
-use vkengine::scene::{EnvironmentOptions, Frame, FrameOutcome, ModelId, SceneId, SceneRenderer};
+use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, SceneId, SceneRenderer};
 use vkengine::{Camera, CameraController, CameraInput, LightData, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
@@ -177,6 +179,7 @@ fn initialize_renderer<'a>(
     let mut camera = args.configure_camera(initial_camera)?;
     let mut controller = CameraController::new(&camera);
     let mut lights = scene.lights.clone();
+    let has_geometry = !scene.meshes.is_empty();
 
     let mut environment_options = EnvironmentOptions::default();
     if let Some(size) = args.skybox_size {
@@ -187,6 +190,11 @@ fn initialize_renderer<'a>(
         .as_deref()
         .map(|path| renderer.load_environment(path, environment_options))
         .transpose()?;
+    let mut preview_lighting = if has_geometry && environment.is_none() && !args.no_environment {
+        create_preview_lighting(&mut renderer)
+    } else {
+        None
+    };
     let mut gui = (!args.no_gui)
         .then(|| Gui::new(&window, renderer.device(), camera.projection, camera_index, lights.len()))
         .transpose()?;
@@ -255,7 +263,7 @@ fn initialize_renderer<'a>(
                         scene: cur_scene,
                         camera: &camera,
                         lights: &lights,
-                        environment,
+                        environment: environment.or(preview_lighting),
                         background: background.background(environment.is_some()),
                         overlay: gui.as_mut().map(Gui::overlay),
                     };
@@ -312,6 +320,9 @@ fn initialize_renderer<'a>(
                             cur_scene = loaded.scene;
                             camera = loaded.camera;
                             lights = loaded.lights;
+                            if environment.is_none() && preview_lighting.is_none() && !args.no_environment {
+                                preview_lighting = create_preview_lighting(&mut renderer);
+                            }
                             controller = CameraController {
                                 flying: controller.flying,
                                 ..CameraController::new(&camera)
@@ -326,13 +337,14 @@ fn initialize_renderer<'a>(
                     },
                     Some(AssetKind::Environment) if !args.no_environment => match renderer.load_environment(&path, environment_options) {
                         Ok(loaded) => {
-                            if let Some(previous) = environment {
+                            if let Some(previous) = environment.or(preview_lighting) {
                                 if let Err(err) = renderer.unload_environment(previous) {
                                     *error = Some(err.into());
                                     elwt.exit();
                                     return;
                                 }
                             }
+                            preview_lighting = None;
                             environment = Some(loaded);
                             Ok(())
                         }
@@ -429,6 +441,33 @@ fn load_dropped_model(renderer: &mut SceneRenderer, path: &Path, image_policy: G
         camera: renderer.initial_camera(scene)?,
         lights: renderer.scene(scene)?.lights.clone(),
     })
+}
+
+fn create_preview_lighting(renderer: &mut SceneRenderer) -> Option<EnvironmentId> {
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = WIDTH / 2;
+    let key_direction = Vec3::new(-0.5, 0.7, 0.6).normalize();
+    let panorama = Rgb32FImage::from_fn(WIDTH, HEIGHT, |x, y| {
+        let longitude = (x as f32 + 0.5) / WIDTH as f32 * TAU - PI;
+        let polar_angle = (y as f32 + 0.5) / HEIGHT as f32 * PI;
+        let (sin_longitude, cos_longitude) = longitude.sin_cos();
+        let (sin_polar, cos_polar) = polar_angle.sin_cos();
+        let direction = Vec3::new(sin_polar * cos_longitude, cos_polar, sin_polar * sin_longitude);
+        let ambient = 0.18 + 0.18 * direction.y.max(0.0);
+        let key = 1.4 * direction.dot(key_direction).max(0.0).powi(16);
+        Rgb([ambient + key; 3])
+    });
+    let options = EnvironmentOptions { max_size: Some(HEIGHT) };
+    match renderer.create_environment(&DynamicImage::ImageRgb32F(panorama), options) {
+        Ok(environment) => {
+            tracing::info!("Generated preview lighting");
+            Some(environment)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not generate preview lighting");
+            None
+        }
+    }
 }
 
 fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
