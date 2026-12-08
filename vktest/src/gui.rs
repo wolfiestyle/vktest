@@ -1,9 +1,14 @@
+use std::borrow::Cow;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vkengine::scene::{Background, FrameStats, ModelId, Overlay, RenderSettings, SceneId, SceneRenderer, SkyboxView, TransmissionPasses};
 use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightData, LightType, VulkanDevice, VulkanResult};
 use vkengine_egui::{EguiOverlay, egui};
 use winit::{event::WindowEvent, window::Window};
+
+const TOAST_DURATION: Duration = Duration::from_secs(5);
+const TOAST_FADE: Duration = Duration::from_millis(750);
 
 pub(crate) struct Gui {
     overlay: EguiOverlay,
@@ -13,6 +18,7 @@ pub(crate) struct Gui {
     num_lights: usize,
     sample_start: Option<FrameStats>,
     timings: Option<(f64, f64, f64, Duration)>,
+    load_error: Option<LoadErrorToast>,
 }
 
 pub(crate) struct GuiFrame<'a> {
@@ -26,7 +32,13 @@ pub(crate) struct GuiFrame<'a> {
     pub lights: &'a mut Vec<LightData>,
     pub background: &'a mut BackgroundControls,
     pub has_environment: bool,
-    pub load_error: Option<&'a str>,
+    pub loading_path: Option<&'a Path>,
+}
+
+#[derive(Default)]
+pub(crate) struct GuiOutput {
+    pub should_exit: bool,
+    pub loading_indicator_visible: bool,
 }
 
 impl Gui {
@@ -41,6 +53,7 @@ impl Gui {
             num_lights,
             sample_start: None,
             timings: None,
+            load_error: None,
         })
     }
 
@@ -56,6 +69,19 @@ impl Gui {
         self.camera_index = 0;
         self.clip_planes = ClipPlaneInputs::new(camera.projection);
         self.num_lights = num_lights;
+    }
+
+    pub(crate) fn report_load_error(&mut self, path: &Path, error: &str) {
+        let mut chars = error.lines().next().unwrap_or_default().chars();
+        let mut detail: String = chars.by_ref().take(160).collect();
+        if chars.next().is_some() {
+            detail.push('…');
+        }
+        self.load_error = Some(LoadErrorToast {
+            title: format!("Could not load {}", file_name(path)),
+            detail,
+            shown_at: Instant::now(),
+        });
     }
 
     pub(crate) fn overlay(&mut self) -> &mut dyn Overlay {
@@ -75,7 +101,7 @@ impl Gui {
         }
     }
 
-    pub(crate) fn run(&mut self, window: &Window, frame: GuiFrame<'_>) -> bool {
+    pub(crate) fn run(&mut self, window: &Window, frame: GuiFrame<'_>) -> GuiOutput {
         let GuiFrame {
             renderer,
             model,
@@ -87,8 +113,15 @@ impl Gui {
             lights,
             background,
             has_environment,
-            load_error,
+            loading_path,
         } = frame;
+        if self
+            .load_error
+            .as_ref()
+            .is_some_and(|error| error.shown_at.elapsed() >= TOAST_DURATION)
+        {
+            self.load_error = None;
+        }
         let Self {
             overlay,
             open,
@@ -96,11 +129,19 @@ impl Gui {
             clip_planes,
             num_lights,
             timings,
+            load_error,
             ..
         } = self;
         let timings = *timings;
-        let mut should_exit = false;
+        let mut output = GuiOutput::default();
         overlay.run(window, |ui| {
+            let ctx = ui.ctx();
+            if loading_path.is_some() || (model.is_none() && renderer.scene(*cur_scene).is_ok_and(|scene| scene.meshes.is_empty())) {
+                output.loading_indicator_visible |= show_asset_prompt(ctx, loading_path);
+            }
+            if let Some(error) = load_error.as_ref() {
+                error.show(ctx);
+            }
             egui::Window::new("VKtest 3D engine")
                 .open(open)
                 .default_pos([12.0, 12.0])
@@ -108,9 +149,6 @@ impl Gui {
                 .auto_sized()
                 .vscroll(true)
                 .show(ui.ctx(), |ui| {
-                    if let Some(message) = load_error {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
-                    }
                     show_stats(ui, renderer, *cur_scene, timings);
                     ui.add_space(10.0);
                     egui::ComboBox::from_label("MSAA")
@@ -172,16 +210,74 @@ impl Gui {
                                 }
                             });
                         });
-                    } else {
-                        ui.label("Drop a .gltf or .glb file to load a model.");
                     }
                     ui.add_space(10.0);
                     background.show(ui, has_environment);
-                    should_exit |= ui.button("Exit").clicked();
+                    output.should_exit |= ui.button("Exit").clicked();
                 });
         });
-        should_exit
+        output
     }
+}
+
+fn show_asset_prompt(ctx: &egui::Context, path: Option<&Path>) -> bool {
+    let loading = path.is_some();
+    let message = match path {
+        Some(path) => format!("Loading {}…", file_name(path)),
+        None => "Drop a .gltf or .glb file to load a model".to_owned(),
+    };
+    egui::Area::new(egui::Id::unique(if loading { "asset_loading" } else { "drop_hint" }))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(if loading { egui::Order::Foreground } else { egui::Order::Middle })
+        .interactable(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_max_width((ctx.content_rect().width() - 32.0).clamp(1.0, 420.0));
+            let visible = ui.is_visible();
+            egui::Frame::popup(ui.style()).inner_margin(12).show(ui, |ui| {
+                if loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add(egui::Label::new(message).truncate());
+                    });
+                } else {
+                    ui.add(egui::Label::new(message).wrap());
+                }
+            });
+            loading && visible
+        })
+        .inner
+}
+
+struct LoadErrorToast {
+    title: String,
+    detail: String,
+    shown_at: Instant,
+}
+
+impl LoadErrorToast {
+    fn show(&self, ctx: &egui::Context) {
+        let remaining = TOAST_DURATION.saturating_sub(self.shown_at.elapsed());
+        let opacity = (remaining.as_secs_f32() / TOAST_FADE.as_secs_f32()).min(1.0);
+        egui::Area::new(egui::Id::unique("asset_load_error"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 32.0).clamp(1.0, 400.0));
+                ui.multiply_opacity(opacity);
+                egui::Frame::popup(ui.style()).inner_margin(12).show(ui, |ui| {
+                    let title = egui::RichText::new(&self.title).strong().color(ui.visuals().error_fg_color);
+                    ui.add(egui::Label::new(title).truncate());
+                    ui.add(egui::Label::new(&self.detail).wrap());
+                });
+            });
+    }
+}
+
+fn file_name(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
 }
 
 pub(crate) struct BackgroundControls {

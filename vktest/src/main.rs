@@ -1,8 +1,10 @@
 mod args;
+mod asset_loading;
 mod gui;
 mod logging;
 
 use args::{Arguments, Placement};
+use asset_loading::{AssetLoads, DecodedAsset, load_model};
 use clap::Parser;
 use glam::{Affine3A, Vec3};
 use gui::{BackgroundControls, Gui, GuiFrame};
@@ -12,9 +14,7 @@ use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
 use vkengine::gltf::GltfImagePolicy;
-use vkengine::gltf::import::GltfData;
 use vkengine::model::{ModelData, SceneData};
 use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, SceneId, SceneRenderer};
 use vkengine::{Camera, CameraController, CameraInput, LightData, VkError, VulkanResult};
@@ -202,8 +202,7 @@ fn initialize_renderer<'a>(
     let mut background = BackgroundControls::new(args.solid_background);
     let mut should_exit = false;
     let mut camera_input = CameraInput::default();
-    let mut dropped_files = Vec::new();
-    let mut load_error = None;
+    let mut asset_loads = AssetLoads::default();
 
     // Vulkan needs a window handle during setup. Show the window once loading
     // is complete, before trying to present to its surface.
@@ -218,7 +217,7 @@ fn initialize_renderer<'a>(
             }
             let consumed = gui.as_mut().is_some_and(|gui| gui.handle_event(&window, &event));
             if let WindowEvent::DroppedFile(path) = event {
-                dropped_files.push(path);
+                asset_loads.enqueue(path);
                 return;
             }
             if !args.lock_camera {
@@ -267,6 +266,7 @@ fn initialize_renderer<'a>(
                     };
                     match renderer.render(frame) {
                         Ok(FrameOutcome::Presented) => {
+                            asset_loads.frame_presented();
                             if let Some(remaining) = &mut remaining_frames {
                                 *remaining -= 1;
                                 if *remaining == 0 {
@@ -300,12 +300,9 @@ fn initialize_renderer<'a>(
                 return;
             }
 
-            if !dropped_files.is_empty() {
-                load_error = None;
-            }
-            for path in dropped_files.drain(..) {
-                let result = match AssetKind::from_path(&path) {
-                    Some(AssetKind::Model) => match load_dropped_model(&mut renderer, &path, image_policy) {
+            if let Some((path, decoded)) = asset_loads.poll(image_policy, !args.no_environment, gui.is_some()) {
+                let result = match decoded {
+                    Ok(DecodedAsset::Model(data)) => match upload_dropped_model(&mut renderer, &data) {
                         Ok(loaded) => {
                             if let Err(err) = renderer.unload_models(&scene_models) {
                                 *error = Some(err.into());
@@ -331,9 +328,9 @@ fn initialize_renderer<'a>(
                             }
                             Ok(())
                         }
-                        Err(err) => Err(err),
+                        Err(err) => Err(err.to_string()),
                     },
-                    Some(AssetKind::Environment) if !args.no_environment => match renderer.load_environment(&path, environment_options) {
+                    Ok(DecodedAsset::Environment(image)) => match renderer.create_environment(&image, environment_options) {
                         Ok(loaded) => {
                             if let Some(previous) = environment {
                                 if let Err(err) = renderer.unload_environment(previous) {
@@ -345,20 +342,17 @@ fn initialize_renderer<'a>(
                             environment = Some(loaded);
                             Ok(())
                         }
-                        Err(err) => Err(err),
+                        Err(err) => Err(err.to_string()),
                     },
-                    Some(AssetKind::Environment) => Err(VkError::invalid_argument(
-                        "Load skybox",
-                        "file",
-                        "environment lighting is disabled by --no-environment",
-                    )),
-                    None => Err(VkError::invalid_argument("Load asset", "file", "expected .gltf, .glb, or .exr")),
+                    Err(err) => Err(err),
                 };
                 match result {
                     Ok(()) => tracing::info!(path = %path.display(), "Loaded dropped asset"),
                     Err(err) => {
                         tracing::warn!(path = %path.display(), error = %err, "Failed to load dropped asset");
-                        load_error = Some(format!("Could not load {}. {err}", path.display()));
+                        if let Some(gui) = &mut gui {
+                            gui.report_load_error(&path, &err);
+                        }
                     }
                 }
             }
@@ -373,7 +367,7 @@ fn initialize_renderer<'a>(
                 return;
             };
 
-            should_exit = gui.run(
+            let output = gui.run(
                 &window,
                 GuiFrame {
                     renderer: &mut renderer,
@@ -386,9 +380,13 @@ fn initialize_renderer<'a>(
                     lights: &mut lights,
                     background: &mut background,
                     has_environment: environment.is_some(),
-                    load_error: load_error.as_deref(),
+                    loading_path: asset_loads.loading_path(),
                 },
             );
+            should_exit |= output.should_exit;
+            if output.loading_indicator_visible {
+                asset_loads.indicator_built();
+            }
             if let Err(err) = renderer.set_settings(settings) {
                 *error = Some(err.into());
                 elwt.exit();
@@ -402,25 +400,6 @@ fn initialize_renderer<'a>(
     Ok(handle_event)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum AssetKind {
-    Model,
-    Environment,
-}
-
-impl AssetKind {
-    fn from_path(path: &Path) -> Option<Self> {
-        let extension = path.extension()?.to_str()?;
-        if extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb") {
-            Some(Self::Model)
-        } else if extension.eq_ignore_ascii_case("exr") {
-            Some(Self::Environment)
-        } else {
-            None
-        }
-    }
-}
-
 struct LoadedModel {
     model: ModelId,
     scene: SceneId,
@@ -428,9 +407,8 @@ struct LoadedModel {
     lights: Vec<LightData>,
 }
 
-fn load_dropped_model(renderer: &mut SceneRenderer, path: &Path, image_policy: GltfImagePolicy) -> VulkanResult<LoadedModel> {
-    let data = load_model(path, "dropped", image_policy)?;
-    let model = renderer.upload_model(&data)?;
+fn upload_dropped_model(renderer: &mut SceneRenderer, data: &ModelData) -> VulkanResult<LoadedModel> {
+    let model = renderer.upload_model(data)?;
     let scene = renderer.default_scene(model)?;
     Ok(LoadedModel {
         model,
@@ -467,42 +445,11 @@ fn create_studio_environment(renderer: &mut SceneRenderer) -> Option<Environment
     }
 }
 
-fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
-    let started = Instant::now();
-    let gltf = GltfData::from_file(path)?;
-    if gltf.scenes.is_empty() {
-        return Err(VkError::GltfNoScenes);
-    }
-    tracing::info!(
-        path = %path.display(),
-        model_role,
-        meshes = gltf.meshes.len(),
-        images = gltf.images.len(),
-        materials = gltf.materials.len(),
-        cameras = gltf.cameras.len(),
-        lights = gltf.lights.len(),
-        elapsed = ?started.elapsed(),
-        "Imported glTF model"
-    );
-    ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Arguments, AssetKind};
+    use super::Arguments;
     use clap::{Parser, error::ErrorKind};
     use std::path::Path;
-
-    #[test]
-    fn routes_dropped_assets_by_case_insensitive_extension() {
-        for path in ["scene.gltf", "Scene.GLB"] {
-            assert_eq!(AssetKind::from_path(Path::new(path)), Some(AssetKind::Model));
-        }
-        assert_eq!(AssetKind::from_path(Path::new("studio.EXR")), Some(AssetKind::Environment));
-        for path in ["scene", "scene.glb.zip", "scene.exr/texture.png"] {
-            assert_eq!(AssetKind::from_path(Path::new(path)), None);
-        }
-    }
 
     #[test]
     fn leaves_unspecified_options_unset() {
