@@ -461,6 +461,49 @@ fn promotes_mixed_width_indices_and_shares_vertices() {
 }
 
 #[test]
+fn shares_indices_across_vertex_ranges_but_expands_different_topologies_separately() {
+    let model = triangle_model(
+        &[0, 1, 2, 0],
+        4,
+        r#"{"attributes":{"POSITION":0},"indices":3,"mode":1},
+           {"attributes":{"POSITION":0,"NORMAL":1},"indices":3,"mode":1},
+           {"attributes":{"POSITION":0},"indices":3,"mode":2},
+           {"attributes":{"POSITION":0},"indices":3,"mode":2}"#,
+    );
+    let data = GltfData::from_memory(model.as_bytes()).unwrap();
+    let mesh = &data.meshes[0];
+    assert_eq!(mesh.indices, Indices::U16(vec![0, 1, 2, 0, 0, 1, 1, 2, 2, 0, 0, 0]));
+    assert_eq!(mesh.primitives[0].vertex_range(), 0..3);
+    assert_eq!(mesh.primitives[1].vertex_range(), 3..6);
+    assert_eq!(mesh.primitives[0].index_range(), 0..4);
+    assert_eq!(mesh.primitives[1].index_range(), 0..4);
+    assert_eq!(mesh.primitives[2].index_range(), 4..12);
+    assert_eq!(mesh.primitives[3].index_range(), 4..12);
+}
+
+#[test]
+fn validates_shared_indices_against_each_primitive_vertex_count() {
+    let model = triangle_model(
+        &[0, 1, 2],
+        3,
+        r#"{"attributes":{"POSITION":0},"indices":3,"mode":0},
+           {"attributes":{"POSITION":4},"indices":3,"mode":0}"#,
+    );
+    // Accessor 4 views the same position data, but only exposes the first two vertices.
+    let index_accessor = r#"{"bufferView": 3, "byteOffset": 0, "componentType": 5121, "count": 3, "type": "SCALAR"}"#;
+    let model = model.replace(
+        index_accessor,
+        &format!(r#"{index_accessor}, {{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3","min":[0,0,0],"max":[1,0,0]}}"#),
+    );
+    let error = GltfData::from_memory(model.as_bytes()).unwrap_err();
+    assert!(matches!(
+        error,
+        ImportError::InvalidPrimitive { mesh: 0, primitive: 1, reason }
+            if reason == "index 2 at element 2 is outside the 2 vertices"
+    ));
+}
+
+#[test]
 fn shares_generated_tangents_only_for_matching_triangle_inputs() {
     let model = triangle_model_with_accessors(
         &[(&[0, 1, 2], 3, 5121), (&[0, 2, 1], 3, 5121)],
@@ -475,7 +518,7 @@ fn shares_generated_tangents_only_for_matching_triangle_inputs() {
     assert_eq!(mesh.primitives[0].vertex_range(), 0..3);
     assert_eq!(mesh.primitives[1].vertex_range(), 3..6);
     assert_eq!(mesh.primitives[2].vertex_range(), 0..3);
-    assert_eq!(mesh.primitives[2].index_range(), 6..9);
+    assert_eq!(mesh.primitives[2].index_range(), 0..3);
 }
 
 #[test]

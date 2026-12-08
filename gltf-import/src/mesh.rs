@@ -10,6 +10,7 @@ use gltf::mesh::{BoundingBox, Mode, Primitive, util::ReadIndices};
 use gltf::{Accessor, Semantic, buffer::View};
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VertexAttribs {
@@ -195,6 +196,7 @@ impl MeshData {
                 .map(|mesh| {
                     let mesh_id = mesh.index();
                     let mut vertex_sources = HashMap::new();
+                    let mut index_sources = HashMap::new();
                     mesh.primitives()
                         .map(|prim| {
                             let layout = PrimitiveUvLayout::new(&prim, materials);
@@ -209,7 +211,16 @@ impl MeshData {
                                         None
                                     }
                                 });
-                            scope.spawn(move || PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared))
+                            let index_source = IndexSource::key(&prim).map(|key| {
+                                index_sources
+                                    .entry(key)
+                                    .or_insert_with(|| IndexSource {
+                                        primitive: prim.index(),
+                                        data: Arc::new(OnceLock::new()),
+                                    })
+                                    .clone()
+                            });
+                            scope.spawn(move || PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -252,8 +263,19 @@ impl MeshData {
             primitive,
             reason: reason.into(),
         };
-        let (index_offset, index_count) =
-            mesh_range(self.indices.len(), prims.indices.len()).ok_or_else(|| invalid("index buffer exceeds the 32-bit index range"))?;
+        let (index_offset, index_count) = match prims.indices {
+            PrimitiveIndices::Shared(source) => {
+                let source = &self.primitives[source];
+                (source.index_offset, source.index_count)
+            }
+            indices => {
+                let indices = indices.into_owned();
+                let range =
+                    mesh_range(self.indices.len(), indices.len()).ok_or_else(|| invalid("index buffer exceeds the 32-bit index range"))?;
+                self.indices.append(indices);
+                range
+            }
+        };
         let (vertex_offset, vertex_count, extra_uv_offset, extra_uv_count) = match prims.vertices {
             PrimitiveVertices::New(vertices) => self.append_vertices(vertices, invalid)?,
             PrimitiveVertices::Shared(source) => {
@@ -266,7 +288,6 @@ impl MeshData {
                 )
             }
         };
-        self.indices.append(prims.indices);
 
         self.primitives.push(Primitives {
             index_offset,
@@ -340,8 +361,59 @@ struct PrimData {
     material: Option<MaterialId>,
     uv_sets: TextureUvSets,
     position_bounds: BoundingBox,
-    indices: Indices,
+    indices: PrimitiveIndices,
     vertices: PrimitiveVertices,
+}
+
+type SharedIndices = Arc<OnceLock<Result<PreparedIndices, String>>>;
+
+#[derive(Clone)]
+struct IndexSource {
+    primitive: usize,
+    data: SharedIndices,
+}
+
+impl IndexSource {
+    fn key(prim: &Primitive<'_>) -> Option<(usize, u32)> {
+        let mode = prim.mode();
+        // Draco indices come from the compressed stream. Flat normals replace the authored indices.
+        if prim.extension_value(DRACO_EXTENSION).is_some()
+            || (matches!(mode, Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) && prim.get(&Semantic::Normals).is_none())
+        {
+            return None;
+        }
+        Some((prim.indices()?.index(), mode.as_gl_enum()))
+    }
+}
+
+struct PreparedIndices {
+    mode: PrimitiveMode,
+    indices: Indices,
+    max_index: Option<u32>,
+}
+
+enum PrimitiveIndices {
+    New(Indices),
+    Source(SharedIndices),
+    Shared(usize),
+}
+
+impl PrimitiveIndices {
+    fn into_owned(self) -> Indices {
+        match self {
+            Self::New(indices) => indices,
+            Self::Source(data) => {
+                // All workers have joined, and only the first primitive retained the cache.
+                Arc::into_inner(data)
+                    .expect("one owner of the prepared indices")
+                    .into_inner()
+                    .expect("indices were prepared")
+                    .expect("index preparation succeeded")
+                    .indices
+            }
+            Self::Shared(_) => unreachable!("shared indices already have a mesh range"),
+        }
+    }
 }
 
 enum PrimitiveVertices {
@@ -503,7 +575,7 @@ impl VertexSource {
 impl PrimData {
     fn read_primitive(
         document: &gltf::Document, buffers: &[BufferData], mesh: usize, prim: Primitive<'_>, layout: Result<PrimitiveUvLayout, String>,
-        shared: Option<usize>,
+        shared: Option<usize>, index_source: Option<IndexSource>,
     ) -> ImportResult<Self> {
         let invalid = |reason| ImportError::InvalidPrimitive {
             mesh,
@@ -558,42 +630,43 @@ impl PrimData {
         }
         // glTF tangents depend on the authored normals.
         attribs.tangent &= attribs.normal;
-        let mode = if draco.is_some() { Mode::Triangles } else { prim.mode() };
+        let prim_mode = if draco.is_some() { Mode::Triangles } else { prim.mode() };
         let layout = layout.map_err(invalid)?;
 
         let reader = prim.reader(|buffer| buffers.get(buffer.index())?.data.get(..buffer.length()));
 
-        let index_accessor = prim.indices();
-        if index_accessor.as_ref().is_some_and(|accessor| {
-            accessor.dimensions() != Dimensions::Scalar || !matches!(accessor.data_type(), DataType::U8 | DataType::U16 | DataType::U32)
-        }) {
-            return Err(invalid("unreadable index accessor: expected unsigned scalar indices".into()));
-        }
-        let indices = if let Some(draco) = &draco {
-            draco.indices(prim.mode(), index_accessor.as_ref()).map_err(invalid)?
-        } else if let Some(accessor) = index_accessor {
-            validate_accessor(&accessor, buffers).map_err(|reason| invalid(format!("unreadable index accessor: {reason}")))?;
-            let indices = match reader.read_indices().ok_or_else(|| invalid("unreadable index accessor".into()))? {
-                ReadIndices::U8(indices) => Indices::U16(indices.map(u16::from).collect()),
-                ReadIndices::U16(indices) => Indices::U16(indices.collect()),
-                ReadIndices::U32(indices) => Indices::U32(indices.collect()),
-            };
-            if indices.len() != accessor.count() {
-                return Err(invalid(format!("decoded {} indices, expected {}", indices.len(), accessor.count())));
-            }
-            indices
-        } else {
-            let count = u32::try_from(vert_count).map_err(|_| invalid("too many vertices to generate indices".into()))?;
-            Indices::sequential(count)
+        let read_indices = || Self::read_indices(&prim, buffers, draco.as_ref(), vert_count as u32);
+        let prepare_indices = || {
+            let indices = read_indices()?;
+            let (mode, index_count) = list_topology(prim_mode, indices.len())?;
+            let max_index = indices.iter().max();
+            Ok(PreparedIndices {
+                mode,
+                indices: indices.expand(prim_mode, index_count),
+                max_index,
+            })
         };
-        let (list_mode, index_count) = list_topology(mode, indices.len()).map_err(invalid)?;
-        if let Some((offset, index)) = indices.iter().enumerate().find(|&(_, index)| index as usize >= vert_count) {
-            return Err(invalid(format!(
-                "index {index} at element {offset} is outside the {vert_count} vertices"
-            )));
+        let mut local_indices = None;
+        let prepared = if let Some(source) = &index_source {
+            source
+                .data
+                .get_or_init(prepare_indices)
+                .as_ref()
+                .map_err(|reason| invalid(reason.clone()))?
+        } else {
+            local_indices.insert(prepare_indices().map_err(invalid)?)
+        };
+        if prepared.max_index.is_some_and(|index| index as usize >= vert_count) {
+            // Recover the first invalid source element before topology expansion.
+            let indices = read_indices().map_err(invalid)?;
+            if let Some((offset, index)) = indices.iter().enumerate().find(|&(_, index)| index as usize >= vert_count) {
+                return Err(invalid(format!(
+                    "index {index} at element {offset} is outside the {vert_count} vertices"
+                )));
+            }
         }
-        let mut indices = indices.expand(mode, index_count);
-        let mode = list_mode;
+        let mode = prepared.mode;
+        let indices = &prepared.indices;
         let make_primitive = |indices, vertices| Self {
             mode,
             attributes: attribs,
@@ -604,7 +677,10 @@ impl PrimData {
             vertices,
         };
         if let Some(source) = shared {
-            return Ok(make_primitive(indices, PrimitiveVertices::Shared(source)));
+            return Ok(make_primitive(
+                Self::finish_indices(None, index_source, local_indices, prim.index()),
+                PrimitiveVertices::Shared(source),
+            ));
         }
         let PrimitiveUvLayout {
             uv_sets,
@@ -698,11 +774,12 @@ impl PrimData {
             return Err(invalid("decoded vertex attributes have inconsistent lengths".into()));
         }
 
-        let source_indices = if flat_normals {
+        let corner_indices = if flat_normals {
             let corner_count =
                 u32::try_from(indices.len()).map_err(|_| invalid("triangle corner count exceeds the 32-bit index range".into()))?;
             tracing::debug!(triangle_corners = corner_count, "Generating flat normals");
-            Some(vertices.split_triangle_corners(&mut indices, corner_count))
+            vertices.split_triangle_corners(indices);
+            Some(Indices::sequential(corner_count))
         } else {
             None
         };
@@ -722,15 +799,12 @@ impl PrimData {
                     _ => {
                         // Preserve the authored UV0 tangent fallback when remapping displaced it.
                         let coords = read_texcoords(tangent_uv_set)?;
-                        source_coords = match &source_indices {
-                            Some(indices) => copy_corners(&coords, indices),
-                            None => coords,
-                        };
+                        source_coords = if flat_normals { copy_corners(&coords, indices) } else { coords };
                         &source_coords
                     }
                 };
                 let mut geometry = TangentGeometry {
-                    indices: &indices,
+                    indices: corner_indices.as_ref().unwrap_or(indices),
                     positions: &vertices.positions,
                     normals: &vertices.normals,
                     texcoords,
@@ -743,20 +817,59 @@ impl PrimData {
                     .map_err(|err| invalid(format!("MikkTSpace tangent generation failed: {err}")))?;
             }
         }
+        let indices = Self::finish_indices(corner_indices, index_source, local_indices, prim.index());
         Ok(make_primitive(indices, PrimitiveVertices::New(vertices)))
+    }
+
+    fn finish_indices(
+        corners: Option<Indices>, source: Option<IndexSource>, local: Option<PreparedIndices>, primitive: usize,
+    ) -> PrimitiveIndices {
+        match (corners, source) {
+            (Some(indices), _) => PrimitiveIndices::New(indices),
+            (None, Some(source)) if source.primitive == primitive => PrimitiveIndices::Source(source.data),
+            (None, Some(source)) => PrimitiveIndices::Shared(source.primitive),
+            (None, None) => PrimitiveIndices::New(local.expect("uncached indices were prepared").indices),
+        }
+    }
+
+    fn read_indices(
+        prim: &Primitive<'_>, buffers: &[BufferData], draco: Option<&DracoPrimitive>, vert_count: u32,
+    ) -> Result<Indices, String> {
+        let reader = prim.reader(|buffer| buffers.get(buffer.index())?.data.get(..buffer.length()));
+        let index_accessor = prim.indices();
+        if index_accessor.as_ref().is_some_and(|accessor| {
+            accessor.dimensions() != Dimensions::Scalar || !matches!(accessor.data_type(), DataType::U8 | DataType::U16 | DataType::U32)
+        }) {
+            return Err("unreadable index accessor: expected unsigned scalar indices".into());
+        }
+        if let Some(draco) = draco {
+            draco.indices(prim.mode(), index_accessor.as_ref())
+        } else if let Some(accessor) = index_accessor {
+            validate_accessor(&accessor, buffers).map_err(|reason| format!("unreadable index accessor: {reason}"))?;
+            let indices = match reader.read_indices().ok_or("unreadable index accessor")? {
+                ReadIndices::U8(indices) => Indices::U16(indices.map(u16::from).collect()),
+                ReadIndices::U16(indices) => Indices::U16(indices.collect()),
+                ReadIndices::U32(indices) => Indices::U32(indices.collect()),
+            };
+            if indices.len() != accessor.count() {
+                return Err(format!("decoded {} indices, expected {}", indices.len(), accessor.count()));
+            }
+            Ok(indices)
+        } else {
+            Ok(Indices::sequential(vert_count))
+        }
     }
 }
 
 impl PrimVertices {
-    fn split_triangle_corners(&mut self, indices: &mut Indices, corner_count: u32) -> Indices {
-        let source_indices = std::mem::replace(indices, Indices::sequential(corner_count));
-        self.positions = copy_corners(&self.positions, &source_indices);
-        self.texcoords0 = copy_corners(&self.texcoords0, &source_indices);
-        self.texcoords1 = copy_corners(&self.texcoords1, &source_indices);
+    fn split_triangle_corners(&mut self, source_indices: &Indices) {
+        self.positions = copy_corners(&self.positions, source_indices);
+        self.texcoords0 = copy_corners(&self.texcoords0, source_indices);
+        self.texcoords1 = copy_corners(&self.texcoords1, source_indices);
         for coords in &mut self.extra_uvs {
-            *coords = copy_corners(coords, &source_indices);
+            *coords = copy_corners(coords, source_indices);
         }
-        self.colors = copy_corners(&self.colors, &source_indices);
+        self.colors = copy_corners(&self.colors, source_indices);
         self.normals = self
             .positions
             .as_chunks::<3>()
@@ -769,7 +882,6 @@ impl PrimVertices {
             })
             .collect();
         self.tangents.resize(self.positions.len(), [0.0; 4]);
-        source_indices
     }
 
     fn generate_tangents_fallback(&mut self) {
