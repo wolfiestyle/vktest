@@ -190,11 +190,9 @@ fn initialize_renderer<'a>(
         .as_deref()
         .map(|path| renderer.load_environment(path, environment_options))
         .transpose()?;
-    let mut preview_lighting = if has_geometry && environment.is_none() && !args.no_environment {
-        create_preview_lighting(&mut renderer)
-    } else {
-        None
-    };
+    if has_geometry && environment.is_none() && !args.no_environment {
+        environment = create_studio_environment(&mut renderer);
+    }
     let mut gui = (!args.no_gui)
         .then(|| Gui::new(&window, renderer.device(), camera.projection, camera_index, lights.len()))
         .transpose()?;
@@ -263,7 +261,7 @@ fn initialize_renderer<'a>(
                         scene: cur_scene,
                         camera: &camera,
                         lights: &lights,
-                        environment: environment.or(preview_lighting),
+                        environment,
                         background: background.background(environment.is_some()),
                         overlay: gui.as_mut().map(Gui::overlay),
                     };
@@ -320,8 +318,8 @@ fn initialize_renderer<'a>(
                             cur_scene = loaded.scene;
                             camera = loaded.camera;
                             lights = loaded.lights;
-                            if environment.is_none() && preview_lighting.is_none() && !args.no_environment {
-                                preview_lighting = create_preview_lighting(&mut renderer);
+                            if environment.is_none() && !args.no_environment {
+                                environment = create_studio_environment(&mut renderer);
                             }
                             controller = CameraController {
                                 flying: controller.flying,
@@ -337,14 +335,13 @@ fn initialize_renderer<'a>(
                     },
                     Some(AssetKind::Environment) if !args.no_environment => match renderer.load_environment(&path, environment_options) {
                         Ok(loaded) => {
-                            if let Some(previous) = environment.or(preview_lighting) {
+                            if let Some(previous) = environment {
                                 if let Err(err) = renderer.unload_environment(previous) {
                                     *error = Some(err.into());
                                     elwt.exit();
                                     return;
                                 }
                             }
-                            preview_lighting = None;
                             environment = Some(loaded);
                             Ok(())
                         }
@@ -443,7 +440,7 @@ fn load_dropped_model(renderer: &mut SceneRenderer, path: &Path, image_policy: G
     })
 }
 
-fn create_preview_lighting(renderer: &mut SceneRenderer) -> Option<EnvironmentId> {
+fn create_studio_environment(renderer: &mut SceneRenderer) -> Option<EnvironmentId> {
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = WIDTH / 2;
     let key_direction = Vec3::new(-0.5, 0.7, 0.6).normalize();
@@ -460,11 +457,11 @@ fn create_preview_lighting(renderer: &mut SceneRenderer) -> Option<EnvironmentId
     let options = EnvironmentOptions { max_size: Some(HEIGHT) };
     match renderer.create_environment(&DynamicImage::ImageRgb32F(panorama), options) {
         Ok(environment) => {
-            tracing::info!("Generated preview lighting");
+            tracing::info!("Generated studio environment");
             Some(environment)
         }
         Err(error) => {
-            tracing::warn!(%error, "Could not generate preview lighting");
+            tracing::warn!(%error, "Could not generate studio environment");
             None
         }
     }
