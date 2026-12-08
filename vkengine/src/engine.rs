@@ -634,7 +634,7 @@ impl VulkanEngine {
                                 cmd_buffer,
                                 composite.scene.render_area(),
                                 slice::from_ref(snapshot_blends),
-                                &snapshot.blend_color_attachment(),
+                                &snapshot.blend_color_attachment(composite.scene.target.samples()),
                                 Some(
                                     &composite.scene.depth_attachment()
                                         .load_op(vk::AttachmentLoadOp::LOAD)

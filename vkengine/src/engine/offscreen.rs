@@ -60,13 +60,18 @@ impl OpaqueSnapshot {
         if samples == vk::SampleCountFlags::TYPE_1 {
             self.image.usage().contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
         } else {
-            self.blend_msaa.as_ref().is_some_and(|msaa| msaa.image.props().samples == samples)
+            self.blend_msaa_for_samples(samples).is_some()
         }
     }
 
-    pub(super) fn blend_color_attachment(&self) -> vk::RenderingAttachmentInfo<'_> {
-        crate::swapchain::rendering_color_attachment(*self.base_view, self.blend_msaa.as_ref().map(|msaa| *msaa.view), None)
-            .load_op(vk::AttachmentLoadOp::LOAD)
+    fn blend_msaa_for_samples(&self, samples: vk::SampleCountFlags) -> Option<&Attachment> {
+        // The single-sample snapshot can survive an MSAA change with its old scratch attachment.
+        self.blend_msaa.as_ref().filter(|msaa| msaa.image.props().samples == samples)
+    }
+
+    pub(super) fn blend_color_attachment(&self, samples: vk::SampleCountFlags) -> vk::RenderingAttachmentInfo<'_> {
+        let msaa = self.blend_msaa_for_samples(samples).map(|msaa| *msaa.view);
+        crate::swapchain::rendering_color_attachment(*self.base_view, msaa, None).load_op(vk::AttachmentLoadOp::LOAD)
     }
 
     pub(crate) fn lod_bias(&self) -> f32 {
@@ -191,7 +196,10 @@ impl HdrTarget {
 
     pub(super) unsafe fn prepare_snapshot_blends(&self, device: &VulkanDevice, commands: vk::CommandBuffer, snapshot: &OpaqueSnapshot) {
         let (source, destination) = if let Some(msaa) = &self.msaa {
-            (&msaa.image, &snapshot.blend_msaa.as_ref().unwrap().image)
+            let blend_msaa = snapshot
+                .blend_msaa_for_samples(self.target.samples())
+                .expect("missing matching snapshot blend attachment");
+            (&msaa.image, &blend_msaa.image)
         } else {
             (&self.color.image, &snapshot.image)
         };
