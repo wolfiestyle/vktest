@@ -132,6 +132,18 @@ pub struct PrimitiveVisibility {
     pub total: usize,
 }
 
+/// Transmission passes used by a presented scene frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransmissionPasses {
+    Inactive,
+    AlphaFallback,
+    Snapshot {
+        msaa_resolve: bool,
+        blend_redraw: bool,
+        mip_levels: u32,
+    },
+}
+
 pub struct Frame<'a> {
     pub scene: SceneId,
     pub camera: &'a Camera,
@@ -178,6 +190,12 @@ struct FramePerformanceWindow {
     presented_frames: u64,
 }
 
+struct PresentedSceneFrame {
+    scene: SceneId,
+    visibility: PrimitiveVisibility,
+    transmission: TransmissionPasses,
+}
+
 /// Owns uploaded scenes, environments, and the standard scene passes. Keep the
 /// window alive until after the renderer and any overlays have been dropped.
 ///
@@ -195,7 +213,7 @@ pub struct SceneRenderer {
     blend_renderer: BlendRenderer,
     pool: yastl::Pool,
     mesh_draws: Vec<Option<VulkanResult<Option<DrawPayload>>>>,
-    last_primitive_visibility: Option<(SceneId, PrimitiveVisibility)>,
+    last_scene_frame: Option<PresentedSceneFrame>,
     frame_performance_window: Option<FramePerformanceWindow>,
     settings: RenderSettings,
     engine: VulkanEngine,
@@ -253,7 +271,7 @@ impl SceneRenderer {
             blend_renderer,
             pool: yastl::Pool::new(workers),
             mesh_draws: Vec::new(),
-            last_primitive_visibility: None,
+            last_scene_frame: None,
             frame_performance_window: None,
             settings,
             engine,
@@ -503,9 +521,18 @@ impl SceneRenderer {
 
     /// Return the culling counts if the last presented frame used this scene.
     pub fn primitive_visibility(&self, scene: SceneId) -> Option<PrimitiveVisibility> {
-        self.last_primitive_visibility
-            .filter(|&(last_scene, _)| last_scene == scene)
-            .map(|(_, visibility)| visibility)
+        self.last_scene_frame
+            .as_ref()
+            .filter(|frame| frame.scene == scene)
+            .map(|frame| frame.visibility)
+    }
+
+    /// Return the transmission passes if the last presented frame used this scene.
+    pub fn transmission_passes(&self, scene: SceneId) -> Option<TransmissionPasses> {
+        self.last_scene_frame
+            .as_ref()
+            .filter(|frame| frame.scene == scene)
+            .map(|frame| frame.transmission)
     }
 
     pub fn memory_info(&self) -> String {
@@ -628,8 +655,9 @@ impl SceneRenderer {
             .iter()
             .zip(&self.mesh_draws)
             .filter_map(|(mesh, draw)| draw.as_ref().is_some_and(Result::is_ok).then_some(mesh));
+        let has_visible_transmission = prepared.clone().any(SceneMesh::has_visible_transmission);
         let snapshot = match &mut self.hdr_compositor {
-            Some(compositor) if prepared.clone().any(SceneMesh::has_visible_transmission) => {
+            Some(compositor) if has_visible_transmission => {
                 compositor.snapshot(engine, prepared.clone().any(SceneMesh::has_visible_non_transmissive_blends))?
             }
             _ => None,
@@ -649,6 +677,7 @@ impl SceneRenderer {
             tracing::warn!(error = %err, "Skipping blended draw commands");
             mesh::BlendPasses::default()
         });
+        let fallback = snapshot.is_none() && has_visible_transmission && blended.scene.is_some();
         if let Some(frame) = &mut composite {
             frame.draws.extend(overlay_draw.take().and_then(log_draw));
             if let Some(snapshot) = snapshot {
@@ -659,6 +688,15 @@ impl SceneRenderer {
                 });
             }
         }
+        let transmission = match composite.as_ref().and_then(|frame| frame.transmission.as_ref()) {
+            Some(pass) => TransmissionPasses::Snapshot {
+                msaa_resolve: scene_target.samples() != vk::SampleCountFlags::TYPE_1,
+                blend_redraw: pass.snapshot_blends.is_some(),
+                mip_levels: pass.snapshot.mip_levels(),
+            },
+            None if fallback => TransmissionPasses::AlphaFallback,
+            None => TransmissionPasses::Inactive,
+        };
         let draws = self
             .mesh_draws
             .drain(..)
@@ -670,7 +708,11 @@ impl SceneRenderer {
             .chain(overlay_draw.and_then(log_draw));
         match self.engine.submit_frame_passes(compute_passes, draws, clear_color, composite)? {
             true => {
-                self.last_primitive_visibility = Some((frame.scene, visibility));
+                self.last_scene_frame = Some(PresentedSceneFrame {
+                    scene: frame.scene,
+                    visibility,
+                    transmission,
+                });
                 self.log_frame_performance(visibility);
                 Ok(FrameOutcome::Presented)
             }

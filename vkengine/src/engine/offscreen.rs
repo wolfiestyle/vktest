@@ -51,6 +51,11 @@ pub(crate) struct OpaqueSnapshot {
 
 impl OpaqueSnapshot {
     #[cfg(feature = "scene")]
+    pub(crate) fn mip_levels(&self) -> u32 {
+        self.image.props().mip_levels
+    }
+
+    #[cfg(feature = "scene")]
     pub(crate) fn can_capture_blends(&self, samples: vk::SampleCountFlags) -> bool {
         if samples == vk::SampleCountFlags::TYPE_1 {
             self.image.usage().contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
 use vkengine::model::ModelData;
-use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, Overlay, SceneRenderer, SkyboxView};
+use vkengine::scene::{Background, EnvironmentOptions, Frame, FrameOutcome, Overlay, SceneRenderer, SkyboxView, TransmissionPasses};
 use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightType, VkError, VulkanResult};
 use vkengine_egui::{EguiOverlay, egui};
 use winit::dpi::PhysicalSize;
@@ -320,6 +320,27 @@ fn initialize_renderer<'a>(
                         }
                         if let Some(visibility) = renderer.primitive_visibility(cur_scene) {
                             ui.label(format!("Visible primitives {} / {}", visibility.visible, visibility.total));
+                        }
+                        if let Some(transmission) = renderer.transmission_passes(cur_scene) {
+                            let label = match transmission {
+                                TransmissionPasses::Inactive => "Transmission: inactive".into(),
+                                TransmissionPasses::AlphaFallback => "Transmission: fallback".into(),
+                                TransmissionPasses::Snapshot {
+                                    msaa_resolve,
+                                    blend_redraw,
+                                    mip_levels,
+                                } => {
+                                    let capture = match (msaa_resolve, blend_redraw) {
+                                        (false, false) => "copy",
+                                        (true, false) => "resolve",
+                                        (false, true) => "copy blend",
+                                        (true, true) => "copy blend resolve",
+                                    };
+                                    let mips = if mip_levels > 1 { " mips" } else { "" };
+                                    format!("Transmission: {capture}{mips}")
+                                }
+                            };
+                            ui.label(label);
                         }
                         ui.add_space(10.0);
                         egui::ComboBox::from_label("MSAA")
