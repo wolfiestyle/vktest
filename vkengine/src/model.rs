@@ -27,14 +27,35 @@ pub struct MaterialId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureId(pub usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageId(pub usize);
+
 #[derive(Debug, Default)]
 pub struct ModelData {
     pub meshes: Vec<MeshData>,
     pub materials: Vec<MaterialDesc>,
+    /// Image payloads shared by texture entries in this model.
+    pub images: Vec<TextureImage>,
     pub textures: Vec<TextureData>,
     pub scenes: Vec<SceneData>,
     /// Index into `scenes`. Asset-only packages may have no scenes.
     pub default_scene: Option<usize>,
+    /// How to handle unavailable glTF image sources during upload.
+    #[cfg(feature = "gltf")]
+    pub gltf_image_policy: GltfImagePolicy,
+    #[cfg(feature = "gltf")]
+    pub gltf_image_diagnostics: GltfImageDiagnostics,
+}
+
+/// What to do when none of a glTF texture's declared image sources can be used.
+#[cfg(feature = "gltf")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GltfImagePolicy {
+    /// Use a checkerboard for missing base color and neutral defaults for other slots.
+    #[default]
+    Fallback,
+    /// Return an error if no usable image source is available.
+    Strict,
 }
 
 #[derive(Debug, Default)]
@@ -252,48 +273,129 @@ pub struct TextureData {
     pub name: Option<String>,
     pub sampler: SamplerOptions,
     pub source: TextureSource,
+    /// Selection for decoded pixels, including the pixel alternate of a Basis image.
+    pub upload: TextureUploadOptions,
+}
+
+impl TextureData {
+    /// Creates a texture that samples a pixel image from this model's image table.
+    pub fn new(image: ImageId, sampler: SamplerOptions) -> Self {
+        Self {
+            name: None,
+            sampler,
+            source: TextureSource::Pixels(image),
+            upload: TextureUploadOptions::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextureUploadOptions {
+    pub format: TextureFormatSelection,
+    pub mipmaps: TextureMipSelection,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextureFormatSelection {
+    /// Use the format declared by the image.
+    #[default]
+    Source,
+    /// Try the source format first, then compatible formats for this sampler and mip chain.
+    Automatic,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextureMipSelection {
+    /// Use the image's `TextureOptions::gen_mipmaps` setting.
+    #[default]
+    FromImage,
+    /// Generate mipmaps when the sampler uses them.
+    FromSampler,
+    /// Upload only the base level.
+    BaseOnly,
+    /// Generate a complete mip chain.
+    Generate,
+}
+
+/// Owned pixel or compressed image data.
+#[derive(Debug)]
+pub enum TextureImage {
+    Pixels(TexturePixels),
+    BasisKtx2(Vec<u8>),
 }
 
 #[derive(Debug)]
 pub enum TextureSource {
-    Pixels(TexturePixels),
-    /// Basis Universal data in KTX2, with an optional decoded alternative for upload.
+    Pixels(ImageId),
+    /// A Basis image with an optional pixel image to try if transcoding fails.
     BasisKtx2 {
-        bytes: Vec<u8>,
-        fallback: Option<TexturePixels>,
+        image: ImageId,
+        fallback: Option<ImageId>,
         /// Expected transfer function when there is no material binding to infer it from.
         expected_srgb: Option<bool>,
     },
-    /// Imported image data with diagnostics and a fallback policy for failed glTF images.
+    /// The asset declared an image, but no usable source was available during import.
     #[cfg(feature = "gltf")]
-    Gltf(GltfTextureSource),
+    Missing(GltfImageFailure),
 }
 
+// Model validation checks the references. Only scene upload reads the resolved payloads.
+#[cfg_attr(not(feature = "scene"), allow(dead_code))]
+pub(crate) enum ResolvedTextureSource<'a> {
+    Pixels(ImageId, &'a TexturePixels),
+    BasisKtx2 {
+        image: ImageId,
+        bytes: &'a [u8],
+        fallback: Option<(ImageId, &'a TexturePixels)>,
+        expected_srgb: Option<bool>,
+    },
+    #[cfg(feature = "gltf")]
+    Missing(&'a GltfImageFailure),
+}
+
+impl TextureSource {
+    pub(crate) fn resolve<'a>(&'a self, images: &'a [TextureImage]) -> Result<ResolvedTextureSource<'a>, ImageId> {
+        let pixels = |image: ImageId| match images.get(image.0) {
+            Some(TextureImage::Pixels(pixels)) => Ok((image, pixels)),
+            _ => Err(image),
+        };
+        match self {
+            Self::Pixels(image) => {
+                let (image, pixels) = pixels(*image)?;
+                Ok(ResolvedTextureSource::Pixels(image, pixels))
+            }
+            Self::BasisKtx2 {
+                image,
+                fallback,
+                expected_srgb,
+            } => {
+                let Some(TextureImage::BasisKtx2(bytes)) = images.get(image.0) else {
+                    return Err(*image);
+                };
+                Ok(ResolvedTextureSource::BasisKtx2 {
+                    image: *image,
+                    bytes,
+                    fallback: fallback.map(pixels).transpose()?,
+                    expected_srgb: *expected_srgb,
+                })
+            }
+            #[cfg(feature = "gltf")]
+            Self::Missing(error) => Ok(ResolvedTextureSource::Missing(error)),
+        }
+    }
+}
+
+/// Image provenance and warnings collected during a glTF model load.
 #[cfg(feature = "gltf")]
-#[derive(Debug)]
-pub struct GltfTextureSource {
-    pub(crate) source: Result<GltfTextureImage, GltfImageFailure>,
-    pub(crate) allow_missing: bool,
-    pub(crate) basis_image: Option<usize>,
-    /// The image decoded into pixels, directly or as a Basis fallback.
-    pub(crate) pixel_image: Option<usize>,
+#[derive(Debug, Default)]
+pub struct GltfImageDiagnostics {
+    pub(crate) original_indices: std::collections::HashMap<ImageId, usize>,
     pub(crate) warnings: Vec<GltfImageFailure>,
 }
 
 #[cfg(feature = "gltf")]
 #[derive(Debug)]
-pub(crate) enum GltfTextureImage {
-    Pixels(std::sync::Arc<TexturePixels>),
-    BasisKtx2 {
-        bytes: std::sync::Arc<[u8]>,
-        fallback: Option<std::sync::Arc<TexturePixels>>,
-        expected_srgb: Option<bool>,
-    },
-}
-
-#[cfg(feature = "gltf")]
-#[derive(Debug)]
-pub(crate) struct GltfImageFailure {
+pub struct GltfImageFailure {
     pub image: usize,
     pub reason: String,
 }

@@ -2,7 +2,7 @@
 
 use vkengine::VkError;
 use vkengine::gltf::import::{GltfData, ImageData, ImportError, NodeId};
-use vkengine::model::{ModelData, ModelError, TextureId};
+use vkengine::model::{ImageId, ModelData, ModelError};
 
 #[test]
 fn malformed_image_view_is_recorded_as_missing_during_import() {
@@ -48,8 +48,8 @@ fn import_rejects_cyclic_scene_nodes() {
 fn native_material_rejects_integer_texture() {
     assert_eq!(
         integer_texture_model().validate(),
-        Err(ModelError::Texture {
-            texture: TextureId(0),
+        Err(ModelError::Image {
+            image: ImageId(0),
             reason: "material textures must use a format sampled as floating-point color",
         })
     );
@@ -57,19 +57,16 @@ fn native_material_rejects_integer_texture() {
 
 fn integer_texture_model() -> ModelData {
     use ash::vk;
-    use vkengine::model::{MaterialDesc, TextureBinding, TextureData, TextureId, TexturePixels, TextureSource};
+    use vkengine::model::{MaterialDesc, TextureBinding, TextureData, TextureId, TextureImage, TexturePixels};
 
     ModelData {
-        textures: vec![TextureData {
-            name: None,
-            sampler: vk::Filter::NEAREST.into(),
-            source: TextureSource::Pixels(TexturePixels {
-                size: [1, 1],
-                format: vk::Format::R8_UINT,
-                bytes: vec![255],
-                options: Default::default(),
-            }),
-        }],
+        images: vec![TextureImage::Pixels(TexturePixels {
+            size: [1, 1],
+            format: vk::Format::R8_UINT,
+            bytes: vec![255],
+            options: Default::default(),
+        })],
+        textures: vec![TextureData::new(ImageId(0), vk::Filter::NEAREST.into())],
         materials: vec![MaterialDesc {
             base_color_texture: Some(TextureBinding { texture: TextureId(0), transform: glam::Affine2::IDENTITY }),
             ..Default::default()
@@ -100,7 +97,7 @@ fn renderer_rejects_invalid_application_names_and_material_textures() -> Result<
     let mut renderer = SceneRenderer::new(window, "scene safety audit", Default::default())?;
     assert!(matches!(
         renderer.upload_model(&integer_texture_model()),
-        Err(VkError::Model(ModelError::Texture { texture: TextureId(0), .. }))
+        Err(VkError::Model(ModelError::Image { image: ImageId(0), .. }))
     ));
     Ok(())
 }

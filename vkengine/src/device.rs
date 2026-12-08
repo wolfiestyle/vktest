@@ -558,7 +558,7 @@ impl VulkanDevice {
     const BASE_UPLOAD_USAGE: vk::ImageUsageFlags =
         vk::ImageUsageFlags::from_raw(Self::MIP_UPLOAD_USAGE.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
 
-    #[cfg(feature = "gltf")]
+    #[cfg(feature = "scene")]
     pub(crate) fn supports_texture_upload(
         &self, size: UVec2, format: vk::Format, mip_levels: u32, linear_filtering: bool,
     ) -> VulkanResult<bool> {
@@ -572,7 +572,16 @@ impl VulkanDevice {
             mip_levels,
             ..Default::default()
         };
-        match self.validate_image_creation(params, vk::ImageCreateFlags::empty(), Self::BASE_UPLOAD_USAGE) {
+        let block = FormatInfo::try_from(format)?.block_extent;
+        let usage = if block.width == 1 && block.height == 1 {
+            Self::BASE_UPLOAD_USAGE
+        } else {
+            if mip_levels > 1 {
+                return Ok(false);
+            }
+            Self::MIP_UPLOAD_USAGE
+        };
+        match self.validate_image_creation(params, vk::ImageCreateFlags::empty(), usage) {
             Ok(()) => Ok(true),
             Err(VkError::InvalidArgument { .. }) => Ok(false),
             Err(error) => Err(error),

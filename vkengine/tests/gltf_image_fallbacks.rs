@@ -4,6 +4,7 @@ use std::sync::Arc;
 use vkengine::VkError;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
+use vkengine::model::ModelData;
 use vkengine::scene::{Frame, FrameOutcome, SceneRenderer};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::EventLoopBuilderExtWindows as _;
@@ -54,6 +55,18 @@ fn check_decoded_texture_mip_levels(window: Arc<Window>) -> Result<(), Box<dyn s
     assert_eq!(mipmapped.image().props().mip_levels, 3);
     assert_ne!(base_color.image().handle(), linear.image().handle());
     assert_ne!(base_color.image().props().format, linear.image().props().format);
+
+    let mut gltf = GltfData::from_memory(
+        br#"{
+            "asset":{"version":"2.0"},
+            "extensionsUsed":["KHR_texture_basisu"],
+            "images":[{"uri":"data:image/ktx2;base64,AQID"},{"uri":"data:application/octet-stream;base64,AA=="}],
+            "textures":[{"source":1,"extensions":{"KHR_texture_basisu":{"source":0}}}]
+        }"#,
+    )?;
+    gltf.images[1].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+    let resources = engine.create_resources_for_model(&gltf)?;
+    assert_eq!(resources.textures[0].image().props().width, 4);
     Ok(())
 }
 
@@ -70,7 +83,14 @@ fn scene_renders_with_missing_images_but_strict_loading_rejects_them() -> Result
         renderer.upload_gltf_with_image_policy(&gltf, GltfImagePolicy::Strict),
         Err(VkError::GltfImage { image: 0, .. })
     ));
-    let model = renderer.upload_gltf(&gltf)?;
+    let mut model_data = ModelData::from_gltf(&gltf)?;
+    model_data.gltf_image_policy = GltfImagePolicy::Strict;
+    assert!(matches!(
+        renderer.upload_model(&model_data),
+        Err(VkError::GltfImage { image: 0, .. })
+    ));
+    model_data.gltf_image_policy = GltfImagePolicy::Fallback;
+    let model = renderer.upload_model(&model_data)?;
     let scene = renderer.default_scene(model)?;
     let camera = renderer.initial_camera(scene)?;
     let lights = renderer.scene(scene)?.lights.clone();

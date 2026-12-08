@@ -76,9 +76,9 @@ pub enum VkError {
     #[error("The glTF texture has no decodable image source")]
     GltfTextureMissingImageSource,
 
-    #[cfg(feature = "gltf")]
-    #[error("Failed to reserve {bytes} bytes for a converted glTF texture")]
-    GltfTextureAllocation {
+    #[cfg(feature = "scene")]
+    #[error("Failed to reserve {bytes} bytes for a converted texture")]
+    TextureConversionAllocation {
         bytes: usize,
         #[source]
         source: std::collections::TryReserveError,

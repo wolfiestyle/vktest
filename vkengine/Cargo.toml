@@ -7,10 +7,10 @@ rust-version = "1.95"
 
 [features]
 default = ["scene"]
-gltf = ["dep:gltf-import", "dep:half", "scene"]
+gltf = ["dep:gltf-import", "scene"]
 gpu-markers = []
 image = ["dep:image"]
-scene = ["dep:basisu", "dep:ktx2", "dep:yastl", "image"]
+scene = ["dep:basisu", "dep:half", "dep:ktx2", "dep:yastl", "image"]
 
 [dependencies]
 ash = { workspace = true }

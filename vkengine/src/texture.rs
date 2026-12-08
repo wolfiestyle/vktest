@@ -35,6 +35,7 @@ impl Texture {
         self.info
     }
 
+    #[cfg(feature = "scene")]
     pub(crate) fn with_sampler(&self, sampler: vk::Sampler) -> Self {
         Self {
             storage: Arc::clone(&self.storage),

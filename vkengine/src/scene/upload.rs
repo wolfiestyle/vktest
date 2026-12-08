@@ -1,9 +1,11 @@
 use super::basis_texture::BasisUpload;
 use super::material::{MaterialBindings, ModelResources};
 use super::{Scene, SceneMesh, SceneModel, UploadedMesh};
+#[cfg(feature = "gltf")]
+use crate::model::{GltfImageFailure, GltfImagePolicy};
 use crate::model::{
-    Indices, MaterialDesc, MeshData, MeshPrimitive, ModelData, PrimitiveTopology, TextureData, TextureId, TexturePixels, TextureSource,
-    Vertex,
+    ImageId, Indices, MaterialDesc, MeshData, MeshPrimitive, ModelData, PrimitiveTopology, ResolvedTextureSource, TextureData,
+    TextureFormatSelection, TextureId, TextureImage, TextureMipSelection, TexturePixels, Vertex,
 };
 use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{FormatInfo, ImageData, MaterialData, MeshRenderData, MeshShading, PackedUvSets, Texture, VkError, VulkanEngine, VulkanResult};
@@ -177,6 +179,10 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
     let mut uploaded_images = UploadedImages::default();
     #[cfg(feature = "gltf")]
     let mut reported = HashSet::new();
+    #[cfg(feature = "gltf")]
+    for warning in &data.gltf_image_diagnostics.warnings {
+        warning.report_once(&mut reported);
+    }
     for (index, (texture, usage)) in data.textures.iter().zip(usage).enumerate() {
         let id = TextureId(index);
         let uploaded = upload_material_texture(
@@ -185,6 +191,7 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
             texture,
             usage,
             &mut uploaded_images,
+            data,
             #[cfg(feature = "gltf")]
             &mut reported,
         )?;
@@ -241,213 +248,174 @@ enum SourceFailure {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ImageUploadKey {
-    // These pointers identify the shared glTF payloads, which outlive this per-model cache.
-    Basis(*const u8, Option<bool>),
-    #[cfg(feature = "gltf")]
-    Pixels(*const TexturePixels, vk::Format, u32),
+    Basis(ImageId),
+    Pixels(ImageId, vk::Format, u32),
 }
 
 #[derive(Default)]
 struct UploadedImages(HashMap<ImageUploadKey, Texture>);
 
 impl UploadedImages {
-    fn get(&self, key: Option<ImageUploadKey>, sampler: crate::SamplerOptions) -> VulkanResult<Option<Texture>> {
-        key.and_then(|key| self.0.get(&key))
-            .map(|texture| Ok(texture.with_sampler(texture.device().get_sampler(sampler)?)))
-            .transpose()
+    fn get(&self, key: ImageUploadKey) -> Option<&Texture> {
+        self.0.get(&key)
     }
 
-    fn remember(&mut self, key: Option<ImageUploadKey>, texture: &Texture) {
-        if let Some(key) = key {
-            self.0.insert(key, texture.with_sampler(texture.info().sampler));
-        }
+    fn remember(&mut self, key: ImageUploadKey, texture: &Texture) {
+        self.0.insert(key, texture.with_sampler(texture.info().sampler));
     }
 }
 
 #[cfg(feature = "gltf")]
-pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData) -> VulkanResult<Texture> {
-    upload_texture_strict(engine, id, data, [false, false], &mut UploadedImages::default())
+pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage]) -> VulkanResult<Texture> {
+    upload_texture_strict(engine, id, data, images, [false, false], &mut UploadedImages::default())
 }
 
 fn upload_texture_strict(
-    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], uploaded: &mut UploadedImages,
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage], usage: [bool; 2], uploaded: &mut UploadedImages,
 ) -> VulkanResult<Texture> {
-    upload_texture_source(engine, id, data, usage, uploaded, |failure, reason| {
-        let error = VkError::ModelTexture { texture: id, reason };
-        match failure {
-            SourceFailure::Basis { has_fallback: true } => {
-                tracing::warn!(texture_id = id.0, error = %error, "Trying decoded pixels after Basis transcode failed");
-                Ok(())
-            }
-            SourceFailure::Basis { has_fallback: false } | SourceFailure::Pixels => Err(error),
-        }
+    upload_texture_source(engine, id, data, images, usage, uploaded, |_, failure, reason| {
+        strict_source_failure(id, failure, reason)
     })?
     .ok_or(VkError::internal("upload_texture", "strict texture upload returned no texture"))
 }
 
+fn strict_source_failure(id: TextureId, failure: SourceFailure, reason: String) -> VulkanResult<()> {
+    let error = VkError::ModelTexture { texture: id, reason };
+    match failure {
+        SourceFailure::Basis { has_fallback: true } => {
+            tracing::warn!(texture_id = id.0, error = %error, "Trying decoded pixels after Basis transcode failed");
+            Ok(())
+        }
+        SourceFailure::Basis { has_fallback: false } | SourceFailure::Pixels => Err(error),
+    }
+}
+
 fn upload_material_texture(
-    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], uploaded: &mut UploadedImages,
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], uploaded: &mut UploadedImages, model: &ModelData,
     #[cfg(feature = "gltf")] reported: &mut HashSet<usize>,
 ) -> VulkanResult<Option<Texture>> {
     #[cfg(feature = "gltf")]
-    if let TextureSource::Gltf(imported) = &data.source
-        && imported.allow_missing
-    {
-        use crate::model::GltfImageFailure;
-
-        for warning in &imported.warnings {
-            warning.report_once(reported);
-        }
-        if let Err(error) = &imported.source {
+    if model.gltf_image_policy == GltfImagePolicy::Fallback {
+        if let crate::model::TextureSource::Missing(error) = &data.source {
             error.report_once(reported);
             return Ok(None);
         }
-        // Report the failed image once and continue with its fallback, or without the texture.
-        return upload_texture_source(engine, id, data, usage, uploaded, |failure, reason| {
-            let image = match failure {
-                SourceFailure::Basis { .. } => imported
-                    .basis_image
-                    .ok_or(VkError::internal("upload_material_texture", "missing Basis image index"))?,
-                SourceFailure::Pixels => imported
-                    .pixel_image
-                    .ok_or(VkError::internal("upload_material_texture", "missing decoded image index"))?,
-            };
-            GltfImageFailure { image, reason }.report_once(reported);
-            Ok(())
+        return upload_texture_source(engine, id, data, &model.images, usage, uploaded, |image, failure, reason| {
+            if let Some(&image) = model.gltf_image_diagnostics.original_indices.get(&image) {
+                GltfImageFailure { image, reason }.report_once(reported);
+                Ok(())
+            } else {
+                strict_source_failure(id, failure, reason)
+            }
         });
     }
-    upload_texture_strict(engine, id, data, usage, uploaded).map(Some)
-}
-
-struct BasisSource<'a> {
-    bytes: &'a [u8],
-    expected_srgb: Option<bool>,
+    upload_texture_strict(engine, id, data, &model.images, usage, uploaded).map(Some)
 }
 
 fn upload_texture_source(
-    engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2], uploaded: &mut UploadedImages,
-    mut on_failure: impl FnMut(SourceFailure, String) -> VulkanResult<()>,
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage], [linear, srgb]: [bool; 2],
+    uploaded: &mut UploadedImages, mut on_failure: impl FnMut(ImageId, SourceFailure, String) -> VulkanResult<()>,
 ) -> VulkanResult<Option<Texture>> {
     let device = engine.device();
-    let (pixels, basis, imported) = match &data.source {
-        TextureSource::Pixels(pixels) => (Some(pixels), None, false),
+    let source = data
+        .source
+        .resolve(images)
+        .map_err(|image| crate::model::ModelError::TextureImageReference { texture: id, image })?;
+    let (image_id, pixels, basis_fallback) = match source {
+        ResolvedTextureSource::Pixels(image, pixels) => (image, pixels, false),
         #[cfg(feature = "gltf")]
-        TextureSource::Gltf(imported) => {
-            use crate::model::GltfTextureImage;
-            match imported.source.as_ref().map_err(|error| VkError::GltfImage {
+        ResolvedTextureSource::Missing(error) => {
+            return Err(VkError::GltfImage {
                 image: error.image,
                 reason: error.reason.clone(),
-            })? {
-                GltfTextureImage::Pixels(pixels) => (Some(pixels.as_ref()), None, true),
-                GltfTextureImage::BasisKtx2 {
-                    bytes,
-                    fallback,
-                    expected_srgb,
-                } => (
-                    fallback.as_deref(),
-                    Some(BasisSource {
-                        bytes,
-                        expected_srgb: *expected_srgb,
-                    }),
-                    true,
-                ),
-            }
+            });
         }
-        TextureSource::BasisKtx2 {
+        ResolvedTextureSource::BasisKtx2 {
+            image,
             bytes,
             fallback,
             expected_srgb,
-        } => (
-            fallback.as_ref(),
-            Some(BasisSource {
-                bytes,
-                expected_srgb: *expected_srgb,
-            }),
-            false,
-        ),
+        } => {
+            if linear && srgb {
+                return Err(VkError::ModelTexture {
+                    texture: id,
+                    reason: "use separate textures for linear and sRGB bindings".into(),
+                });
+            }
+            let expected_srgb = (linear || srgb).then_some(srgb).or(expected_srgb);
+            let key = ImageUploadKey::Basis(image);
+            if let Some(texture) = uploaded.get(key)
+                && expected_srgb.is_none_or(|srgb| FormatInfo::is_srgb(texture.image().props().format) == srgb)
+            {
+                return Ok(Some(texture.with_sampler(device.get_sampler(data.sampler)?)));
+            }
+            match BasisUpload::prepare(device, bytes, expected_srgb) {
+                Ok(upload) => {
+                    let texture = upload.upload(device, data.sampler)?;
+                    trace_texture_selection(id, upload.source_format, "basis_transcode", false, &texture);
+                    uploaded.remember(key, &texture);
+                    return Ok(Some(texture));
+                }
+                Err(reason) => {
+                    on_failure(
+                        image,
+                        SourceFailure::Basis {
+                            has_fallback: fallback.is_some(),
+                        },
+                        reason,
+                    )?;
+                    let Some((image, pixels)) = fallback else { return Ok(None) };
+                    (image, pixels, true)
+                }
+            }
+        }
     };
-    if let Some(BasisSource { bytes, expected_srgb }) = basis {
-        if linear && srgb {
-            return Err(VkError::ModelTexture {
-                texture: id,
-                reason: "use separate textures for linear and sRGB bindings".into(),
-            });
-        }
-        let expected_srgb = (linear || srgb).then_some(srgb).or(expected_srgb);
-        let key = imported.then(|| ImageUploadKey::Basis(bytes.as_ptr(), expected_srgb));
-        if let Some(texture) = uploaded.get(key, data.sampler)? {
-            return Ok(Some(texture));
-        }
-        match BasisUpload::prepare(device, bytes, expected_srgb) {
-            Ok(upload) => {
-                let texture = upload.upload(device, data.sampler)?;
-                trace_texture_selection(id, upload.source_format, "basis_transcode", false, &texture);
-                uploaded.remember(key, &texture);
-                return Ok(Some(texture));
-            }
-            Err(reason) => {
-                on_failure(
-                    SourceFailure::Basis {
-                        has_fallback: pixels.is_some(),
-                    },
-                    reason,
-                )?;
-            }
-        }
-    }
-    let Some(pixels) = pixels else { return Ok(None) };
-    let basis_fallback = basis.is_some();
-    // Material textures are bound to float samplers. Recheck here because not every
-    // caller validates the whole model first.
+    // Standalone texture uploads also use this path without validating a full model.
     pixels.validate().map_err(|reason| VkError::ModelTexture {
         texture: id,
         reason: reason.into(),
     })?;
     let source_format = pixels.format;
-    #[cfg(feature = "gltf")]
-    let converted;
-    #[cfg(feature = "gltf")]
-    let (pixels, options, key) = if imported {
-        let (format, mip_levels) = select_gltf_pixel_format(pixels, data.sampler, |format, levels, linear| {
-            device.supports_texture_upload(pixels.size.into(), format, levels, linear)
-        })?;
-        let Some(format) = format else {
+    let mip_levels = pixel_mip_levels(pixels, data.upload.mipmaps, data.sampler);
+    let automatic_format = data.upload.format == TextureFormatSelection::Automatic;
+    let format = if automatic_format {
+        let Some(format) = select_pixel_format(source_format, |format| {
+            device.supports_texture_upload(pixels.size.into(), format, mip_levels, data.sampler.uses_linear_filtering())
+        })?
+        else {
             on_failure(
+                image_id,
                 SourceFailure::Pixels,
-                format!(
-                    "no compatible format for {:?} supports this image, sampler and mip count ({mip_levels})",
-                    pixels.format
-                ),
+                format!("no compatible format for {source_format:?} supports this image, sampler and mip count ({mip_levels})"),
             )?;
             return Ok(None);
         };
-        let key = Some(ImageUploadKey::Pixels(std::ptr::from_ref(pixels), format, mip_levels));
-        if let Some(texture) = uploaded.get(key, data.sampler)? {
-            return Ok(Some(texture));
-        }
-        let pixels = if format == pixels.format {
-            pixels
-        } else {
-            converted = convert_gltf_pixels(pixels, format)?;
-            &converted
-        };
-        let options = crate::TextureOptions {
-            gen_mipmaps: mip_levels > 1,
-            ..pixels.options
-        };
-        (pixels, options, key)
+        format
     } else {
-        (pixels, pixels.options, None)
+        source_format
     };
-    #[cfg(not(feature = "gltf"))]
-    let (options, key) = (pixels.options, None);
-    let TexturePixels { size, format, bytes, .. } = pixels;
-    if data.sampler.uses_linear_filtering() && !device.supports_linear_sampling(*format) {
+    if data.sampler.uses_linear_filtering() && !device.supports_linear_sampling(format) {
         let reason = format!("{format:?} does not support linear filtering on this device; use a nearest-filtering sampler");
-        on_failure(SourceFailure::Pixels, reason)?;
+        on_failure(image_id, SourceFailure::Pixels, reason)?;
         return Ok(None);
     }
-    let block = FormatInfo::try_from(*format)?.block_extent;
+    let options = crate::TextureOptions {
+        gen_mipmaps: mip_levels > 1,
+        ..pixels.options
+    };
+    let key = ImageUploadKey::Pixels(image_id, format, mip_levels);
+    if let Some(texture) = uploaded.get(key) {
+        return Ok(Some(texture.with_sampler(device.get_sampler(data.sampler)?)));
+    }
+    let converted;
+    let pixels = if format == source_format {
+        pixels
+    } else {
+        converted = convert_pixels(pixels, format)?;
+        &converted
+    };
+    let TexturePixels { size, bytes, .. } = pixels;
+    let block = FormatInfo::try_from(format)?.block_extent;
     let compressed = block.width != 1 || block.height != 1;
     let texture = if compressed {
         if options.gen_mipmaps && *size != [1, 1] {
@@ -456,22 +424,22 @@ fn upload_texture_source(
                 reason: "cannot generate mipmaps from compressed pixels".into(),
             });
         }
-        Texture::from_mip_levels_with_swizzle(device, (*size).into(), *format, &[bytes], Some(data.sampler), options.swizzle)?
+        Texture::from_mip_levels_with_swizzle(device, (*size).into(), format, &[bytes], Some(data.sampler), options.swizzle)?
     } else {
         Texture::new(
             device,
             (*size).into(),
-            *format,
+            format,
             ImageData::Single(bytes),
             Some(data.sampler),
             options,
         )?
     };
-    let upload_path = if *format != source_format {
+    let upload_path = if format != source_format {
         "pixel_conversion"
     } else if compressed {
         "compressed_pixels"
-    } else if imported || basis_fallback {
+    } else if automatic_format || basis_fallback {
         "decoded_pixels"
     } else {
         "native_pixels"
@@ -499,17 +467,23 @@ fn trace_texture_selection(
     );
 }
 
-#[cfg(feature = "gltf")]
-fn select_gltf_pixel_format(
-    pixels: &TexturePixels, sampler: crate::SamplerOptions, mut supports: impl FnMut(vk::Format, u32, bool) -> VulkanResult<bool>,
-) -> VulkanResult<(Option<vk::Format>, u32)> {
-    use vk::Format;
-    let mip_levels = if pixels.options.gen_mipmaps && sampler.mipmapping {
+fn pixel_mip_levels(pixels: &TexturePixels, selection: TextureMipSelection, sampler: crate::SamplerOptions) -> u32 {
+    let generate = match selection {
+        TextureMipSelection::FromImage => pixels.options.gen_mipmaps,
+        TextureMipSelection::FromSampler => sampler.mipmapping,
+        TextureMipSelection::BaseOnly => false,
+        TextureMipSelection::Generate => true,
+    };
+    if generate {
         pixels.size[0].max(pixels.size[1]).ilog2() + 1
     } else {
         1
-    };
-    let alternatives: &[_] = match pixels.format {
+    }
+}
+
+fn select_pixel_format(source: vk::Format, mut supports: impl FnMut(vk::Format) -> VulkanResult<bool>) -> VulkanResult<Option<vk::Format>> {
+    use vk::Format;
+    let alternatives: &[_] = match source {
         Format::R8_SRGB => &[Format::R8G8B8A8_SRGB],
         Format::R8_UNORM | Format::R8G8_UNORM => &[Format::R8G8B8A8_UNORM],
         // Half-float filtering and blits are mandatory, but conversion can round texels.
@@ -518,30 +492,29 @@ fn select_gltf_pixel_format(
         Format::R32G32B32A32_SFLOAT => &[Format::R16G16B16A16_SFLOAT],
         _ => &[],
     };
-    for format in std::iter::once(pixels.format).chain(alternatives.iter().copied()) {
-        if supports(format, mip_levels, sampler.uses_linear_filtering())? {
-            return Ok((Some(format), mip_levels));
+    for format in std::iter::once(source).chain(alternatives.iter().copied()) {
+        if supports(format)? {
+            return Ok(Some(format));
         }
     }
-    Ok((None, mip_levels))
+    Ok(None)
 }
 
-#[cfg(feature = "gltf")]
-fn convert_gltf_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResult<TexturePixels> {
+fn convert_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResult<TexturePixels> {
     use vk::Format;
     let source_size = FormatInfo::try_from(pixels.format)?.size;
     let target_size = FormatInfo::try_from(format)?.size;
     let size = (pixels.bytes.len() / source_size)
         .checked_mul(target_size)
         .ok_or(VkError::invalid_argument(
-            "glTF pixel conversion",
+            "texture pixel conversion",
             "pixels / format",
             "converted texture byte count overflows",
         ))?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(size)
-        .map_err(|source| VkError::GltfTextureAllocation { bytes: size, source })?;
+        .map_err(|source| VkError::TextureConversionAllocation { bytes: size, source })?;
     for texel in pixels.bytes.chunks_exact(source_size) {
         // Keep the original component swizzle. In particular, a second luma/alpha
         // component stays in G so the view still selects it as alpha.
@@ -565,7 +538,7 @@ fn convert_gltf_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResu
                     _ => bytes.extend_from_slice(bytemuck::bytes_of(&rgba.map(|channel| to_half_float_bits(normalize(channel))))),
                 }
             }
-            _ => return Err(VkError::internal("convert_gltf_pixels", "unsupported conversion target selected")),
+            _ => return Err(VkError::internal("convert_pixels", "unsupported conversion target selected")),
         }
     }
     Ok(TexturePixels {
@@ -576,7 +549,6 @@ fn convert_gltf_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResu
     })
 }
 
-#[cfg(feature = "gltf")]
 fn to_half_float_bits(value: f32) -> u16 {
     use half::f16;
     // Saturate finite HDR values so the conversion can't introduce infinities.
@@ -603,51 +575,116 @@ fn upload_missing_base_color(engine: &VulkanEngine) -> VulkanResult<Texture> {
 mod tests {
     use super::*;
     use crate::MeshAlphaMode;
-    use crate::model::{PrimitiveUvs, TextureBinding};
+    use crate::model::{PrimitiveUvs, TextureBinding, TextureUploadOptions};
 
-    #[cfg(feature = "gltf")]
+    #[cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
     #[test]
-    fn chooses_a_gltf_format_for_the_sampler_and_mip_chain() -> VulkanResult<()> {
+    #[ignore = "requires a Vulkan device, validation layers and a window system"]
+    #[allow(deprecated)]
+    fn native_textures_share_an_image_with_independent_samplers() -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(target_os = "windows")]
+        use winit::platform::windows::EventLoopBuilderExtWindows as _;
+        #[cfg(target_os = "linux")]
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+        use winit::{event_loop::EventLoop, window::Window};
+
+        let events = EventLoop::builder().with_any_thread(true).build()?;
+        let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+        let engine = VulkanEngine::new(window, "Native shared image", Default::default())?;
+        let sampler = crate::SamplerOptions::default();
+        let model = ModelData {
+            images: vec![TextureImage::Pixels(TexturePixels {
+                size: [2, 2],
+                format: vk::Format::R8G8B8A8_UNORM,
+                bytes: vec![255; 16],
+                options: Default::default(),
+            })],
+            textures: vec![
+                TextureData::new(ImageId(0), sampler),
+                TextureData {
+                    upload: TextureUploadOptions {
+                        format: TextureFormatSelection::Automatic,
+                        mipmaps: TextureMipSelection::BaseOnly,
+                    },
+                    ..TextureData::new(
+                        ImageId(0),
+                        crate::SamplerOptions {
+                            wrap_u: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+                            ..sampler
+                        },
+                    )
+                },
+                TextureData {
+                    upload: TextureUploadOptions {
+                        format: TextureFormatSelection::Automatic,
+                        mipmaps: TextureMipSelection::FromSampler,
+                    },
+                    ..TextureData::new(
+                        ImageId(0),
+                        crate::SamplerOptions {
+                            mipmapping: true,
+                            ..sampler
+                        },
+                    )
+                },
+            ],
+            ..Default::default()
+        };
+        model.validate()?;
+        let resources = upload_materials(&engine, &model)?;
+        let [first, second, mipmapped] = resources.textures.as_slice() else {
+            panic!("expected three texture entries");
+        };
+        assert_eq!(first.image().handle(), second.image().handle());
+        assert_eq!(first.info().image_view, second.info().image_view);
+        assert_ne!(first.info().sampler, second.info().sampler);
+        assert_eq!(first.image().props().mip_levels, 1);
+        assert_eq!(mipmapped.image().props().mip_levels, 2);
+        assert_ne!(first.image().handle(), mipmapped.image().handle());
+        Ok(())
+    }
+
+    #[test]
+    fn selects_pixel_formats_for_the_requested_mip_chain() -> VulkanResult<()> {
         use vk::Format;
         let pixels = TexturePixels {
             size: [4, 2],
             format: Format::R8_SRGB,
             bytes: vec![64; 8],
-            options: crate::TextureOptions {
-                gen_mipmaps: true,
-                ..Default::default()
-            },
+            options: Default::default(),
         };
         let sampler = crate::SamplerOptions {
-            mipmapping: false,
+            mipmapping: true,
             ..Default::default()
         };
-        let supports = |format, levels, linear: bool| {
-            assert!(linear);
-            Ok(format == Format::R8G8B8A8_SRGB || (format == Format::R8_SRGB && levels == 1))
+        for (selection, levels, format) in [
+            (TextureMipSelection::FromImage, 1, Format::R8_SRGB),
+            (TextureMipSelection::FromSampler, 3, Format::R8G8B8A8_SRGB),
+            (TextureMipSelection::BaseOnly, 1, Format::R8_SRGB),
+            (TextureMipSelection::Generate, 3, Format::R8G8B8A8_SRGB),
+        ] {
+            let mip_levels = pixel_mip_levels(&pixels, selection, sampler);
+            assert_eq!(mip_levels, levels);
+            let selected = select_pixel_format(pixels.format, |format| {
+                Ok(format == Format::R8G8B8A8_SRGB || (format == Format::R8_SRGB && mip_levels == 1))
+            })?;
+            assert_eq!(selected, Some(format));
+        }
+        let no_mips = crate::SamplerOptions {
+            mipmapping: false,
+            ..sampler
         };
-        assert_eq!(select_gltf_pixel_format(&pixels, sampler, supports)?, (Some(Format::R8_SRGB), 1));
-        assert_eq!(
-            select_gltf_pixel_format(&pixels, Default::default(), supports)?,
-            (Some(Format::R8G8B8A8_SRGB), 3)
-        );
-        assert_eq!(select_gltf_pixel_format(&pixels, sampler, |_, _, _| Ok(false))?, (None, 1));
+        assert_eq!(pixel_mip_levels(&pixels, TextureMipSelection::FromSampler, no_mips), 1);
+        assert_eq!(pixel_mip_levels(&pixels, TextureMipSelection::Generate, no_mips), 3);
+        assert_eq!(select_pixel_format(pixels.format, |_| Ok(false))?, None);
         Ok(())
     }
 
-    #[cfg(feature = "gltf")]
     #[test]
     fn tries_half_float_after_precision_preserving_formats() -> VulkanResult<()> {
         use vk::Format;
-        let mut pixels = TexturePixels {
-            size: [1, 1],
-            format: Format::R16G16_UNORM,
-            bytes: vec![0; 4],
-            options: Default::default(),
-        };
-        let sampler = crate::SamplerOptions::default();
         let mut tried = Vec::new();
-        let (format, _) = select_gltf_pixel_format(&pixels, sampler, |format, _, _| {
+        let format = select_pixel_format(Format::R16G16_UNORM, |format| {
             tried.push(format);
             Ok(format == Format::R16G16B16A16_SFLOAT)
         })?;
@@ -661,10 +698,8 @@ mod tests {
                 Format::R16G16B16A16_SFLOAT,
             ]
         );
-        pixels.format = Format::R32G32B32A32_SFLOAT;
-        pixels.bytes.resize(16, 0);
         for available in [Format::R32G32B32A32_SFLOAT, Format::R16G16B16A16_SFLOAT] {
-            let (format, _) = select_gltf_pixel_format(&pixels, sampler, |format, _, _| {
+            let format = select_pixel_format(Format::R32G32B32A32_SFLOAT, |format| {
                 Ok(format == available || format == Format::R16G16B16A16_SFLOAT)
             })?;
             assert_eq!(format, Some(available));
@@ -672,7 +707,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "gltf")]
     #[test]
     fn expands_decoded_pixels_preserving_luma_alpha_and_precision() -> VulkanResult<()> {
         use image::{DynamicImage, GrayAlphaImage, ImageBuffer, LumaA};
@@ -691,7 +725,7 @@ mod tests {
                 },
             }
         };
-        let rgba8 = convert_gltf_pixels(&make_pixels(&source_8), Format::R8G8B8A8_UNORM)?;
+        let rgba8 = convert_pixels(&make_pixels(&source_8), Format::R8G8B8A8_UNORM)?;
         assert_eq!(rgba8.bytes, [69, 141, 0, 255]);
         let swizzle = rgba8.options.swizzle.unwrap();
         assert_eq!(
@@ -704,21 +738,20 @@ mod tests {
             ]
         );
         let pixels = make_pixels(&source_16);
-        let rgba16 = convert_gltf_pixels(&pixels, Format::R16G16B16A16_UNORM)?;
+        let rgba16 = convert_pixels(&pixels, Format::R16G16B16A16_UNORM)?;
         assert_eq!(rgba16.bytes, [257u16, 45001, 0, u16::MAX].map(u16::to_ne_bytes).concat());
-        let rgba32 = convert_gltf_pixels(&pixels, Format::R32G32B32A32_SFLOAT)?;
+        let rgba32 = convert_pixels(&pixels, Format::R32G32B32A32_SFLOAT)?;
         let words = rgba32.bytes.as_chunks::<4>().0;
         assert_eq!(f32::from_ne_bytes(words[0]), 257.0 / 65535.0);
         assert_eq!(f32::from_ne_bytes(words[1]), 45001.0 / 65535.0);
         assert_eq!(rgba32.options.swizzle.unwrap().a, vk::ComponentSwizzle::G);
 
-        let rgba_half = convert_gltf_pixels(&pixels, Format::R16G16B16A16_SFLOAT)?;
+        let rgba_half = convert_pixels(&pixels, Format::R16G16B16A16_SFLOAT)?;
         assert_eq!(rgba_half.options.swizzle.unwrap().a, vk::ComponentSwizzle::G);
         assert_eq!(rgba_half.bytes, [0x1c04u16, 0x397e, 0, 0x3c00].map(u16::to_ne_bytes).concat());
         Ok(())
     }
 
-    #[cfg(feature = "gltf")]
     #[test]
     fn half_float_fallback_rounds_and_saturates_finite_hdr_texels() -> VulkanResult<()> {
         use vk::Format;
@@ -728,7 +761,7 @@ mod tests {
             bytes: bytemuck::bytes_of(&[-10.5f32, 100_000.0, -100_000.0, 1.0 + 1.0 / 2048.0]).to_vec(),
             options: Default::default(),
         };
-        let converted = convert_gltf_pixels(&pixels, Format::R16G16B16A16_SFLOAT)?;
+        let converted = convert_pixels(&pixels, Format::R16G16B16A16_SFLOAT)?;
         let rgba: Vec<_> = converted
             .bytes
             .as_chunks::<2>()

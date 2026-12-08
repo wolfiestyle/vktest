@@ -27,8 +27,10 @@ pub enum ModelError {
     TextureReference { material: MaterialId, texture: TextureId },
     #[error("material {material:?} has a non-finite UV transform for texture {texture:?}")]
     TextureTransform { material: MaterialId, texture: TextureId },
-    #[error("texture {texture:?}: {reason}")]
-    Texture { texture: TextureId, reason: &'static str },
+    #[error("texture {texture:?} references a missing or incompatible image {image:?}")]
+    TextureImageReference { texture: TextureId, image: ImageId },
+    #[error("image {image:?}: {reason}")]
+    Image { image: ImageId, reason: &'static str },
 }
 
 impl ModelData {
@@ -85,8 +87,16 @@ impl ModelData {
             }
         }
         for (index, data) in self.textures.iter().enumerate() {
-            data.source.validate().map_err(|reason| ModelError::Texture {
-                texture: TextureId(index),
+            data.source
+                .resolve(&self.images)
+                .map_err(|image| ModelError::TextureImageReference {
+                    texture: TextureId(index),
+                    image,
+                })?;
+        }
+        for (index, image) in self.images.iter().enumerate() {
+            image.validate().map_err(|reason| ModelError::Image {
+                image: ImageId(index),
                 reason,
             })?;
         }
@@ -179,29 +189,14 @@ impl Indices {
     }
 }
 
-impl TextureSource {
+impl TextureImage {
     fn validate(&self) -> Result<(), &'static str> {
         match self {
             Self::Pixels(pixels) => pixels.validate(),
-            #[cfg(feature = "gltf")]
-            Self::Gltf(texture) => {
-                use super::GltfTextureImage;
-                match &texture.source {
-                    Ok(GltfTextureImage::Pixels(pixels)) => pixels.validate(),
-                    Ok(GltfTextureImage::BasisKtx2 { bytes, fallback, .. }) => validate_basis_source(bytes, fallback.as_deref()),
-                    Err(_) => Ok(()),
-                }
-            }
-            Self::BasisKtx2 { bytes, fallback, .. } => validate_basis_source(bytes, fallback.as_ref()),
+            Self::BasisKtx2(bytes) if bytes.is_empty() => Err("Basis KTX2 data is empty"),
+            Self::BasisKtx2(_) => Ok(()),
         }
     }
-}
-
-fn validate_basis_source(bytes: &[u8], fallback: Option<&TexturePixels>) -> Result<(), &'static str> {
-    if bytes.is_empty() {
-        return Err("Basis KTX2 data is empty");
-    }
-    fallback.map_or(Ok(()), TexturePixels::validate)
 }
 
 impl TexturePixels {
@@ -346,6 +341,34 @@ mod tests {
         assert_eq!(mesh.validate_primitive(&draw), Err("bounds do not enclose the indexed vertices"));
         draw.bounds = None;
         assert_eq!(mesh.validate_primitive(&draw), Ok(()));
+    }
+
+    #[test]
+    fn validates_image_ids_and_basis_fallback_types() {
+        let mut model = ModelData {
+            images: vec![TextureImage::BasisKtx2(vec![1])],
+            textures: vec![TextureData::new(ImageId(1), SamplerOptions::default())],
+            ..Default::default()
+        };
+        assert_eq!(
+            model.validate(),
+            Err(ModelError::TextureImageReference {
+                texture: TextureId(0),
+                image: ImageId(1)
+            })
+        );
+        model.textures[0].source = TextureSource::BasisKtx2 {
+            image: ImageId(0),
+            fallback: Some(ImageId(0)),
+            expected_srgb: None,
+        };
+        assert_eq!(
+            model.validate(),
+            Err(ModelError::TextureImageReference {
+                texture: TextureId(0),
+                image: ImageId(0)
+            })
+        );
     }
 
     #[test]
