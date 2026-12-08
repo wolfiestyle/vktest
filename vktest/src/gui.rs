@@ -38,6 +38,7 @@ pub(crate) struct GuiFrame<'a> {
 #[derive(Default)]
 pub(crate) struct GuiOutput {
     pub should_exit: bool,
+    pub open_files: bool,
     pub loading_indicator_visible: bool,
 }
 
@@ -149,6 +150,7 @@ impl Gui {
                 .auto_sized()
                 .vscroll(true)
                 .show(ui.ctx(), |ui| {
+                    output.open_files |= ui.button("Open files…").clicked();
                     show_stats(ui, renderer, *cur_scene, timings);
                     ui.add_space(10.0);
                     egui::ComboBox::from_label("MSAA")
@@ -224,7 +226,7 @@ fn show_asset_prompt(ctx: &egui::Context, path: Option<&Path>) -> bool {
     let loading = path.is_some();
     let message = match path {
         Some(path) => format!("Loading {}…", file_name(path)),
-        None => "Drop a .gltf or .glb file to load a model".to_owned(),
+        None => "Drop a .gltf or .glb file, or choose Open files…".to_owned(),
     };
     egui::Area::new(egui::Id::unique(if loading { "asset_loading" } else { "drop_hint" }))
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])

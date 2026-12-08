@@ -1,11 +1,13 @@
 mod args;
 mod asset_loading;
+mod file_picker;
 mod gui;
 mod logging;
 
 use args::{Arguments, Placement};
 use asset_loading::{AssetLoads, DecodedAsset, load_model};
 use clap::Parser;
+use file_picker::FilePicker;
 use glam::{Affine3A, Vec3};
 use gui::{BackgroundControls, Gui, GuiFrame};
 use image::{DynamicImage, Rgb, Rgb32FImage};
@@ -78,7 +80,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         .transpose()?;
 
     let event_loop = EventLoop::new()?;
-    let mut initialize = Some(|elwt: &ActiveEventLoop| initialize_renderer(elwt, &args, placements, image_policy, primary_model));
+    let file_picker = FilePicker::new(event_loop.create_proxy());
+    let mut initialize =
+        Some(|elwt: &ActiveEventLoop| initialize_renderer(elwt, &args, placements, image_policy, primary_model, file_picker));
     let mut handle_event = None;
     let mut error = None;
 
@@ -111,7 +115,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 fn initialize_renderer<'a>(
     event_loop: &ActiveEventLoop, args: &'a Arguments, placements: Vec<Placement<'_>>, image_policy: GltfImagePolicy,
-    primary_model: Option<(&Path, ModelData)>,
+    primary_model: Option<(&Path, ModelData)>, mut file_picker: FilePicker,
 ) -> Result<impl FnMut(Event<()>, &ActiveEventLoop, &mut Option<Box<dyn Error>>) + use<'a>, Box<dyn Error>> {
     let window = Arc::new(
         event_loop.create_window(
@@ -296,13 +300,18 @@ fn initialize_renderer<'a>(
                 elwt.exit();
                 return;
             }
+            if let Some(paths) = file_picker.poll() {
+                for path in paths {
+                    asset_loads.enqueue(path);
+                }
+            }
             if renderer.is_window_hidden() {
                 return;
             }
 
             if let Some((path, decoded)) = asset_loads.poll(image_policy, !args.no_environment, gui.is_some()) {
                 let result = match decoded {
-                    Ok(DecodedAsset::Model(data)) => match upload_dropped_model(&mut renderer, &data) {
+                    Ok(DecodedAsset::Model(data)) => match upload_loaded_model(&mut renderer, &data) {
                         Ok(loaded) => {
                             if let Err(err) = renderer.unload_models(&scene_models) {
                                 *error = Some(err.into());
@@ -347,9 +356,9 @@ fn initialize_renderer<'a>(
                     Err(err) => Err(err),
                 };
                 match result {
-                    Ok(()) => tracing::info!(path = %path.display(), "Loaded dropped asset"),
+                    Ok(()) => tracing::info!(path = %path.display(), "Loaded asset"),
                     Err(err) => {
-                        tracing::warn!(path = %path.display(), error = %err, "Failed to load dropped asset");
+                        tracing::warn!(path = %path.display(), error = %err, "Failed to load asset");
                         if let Some(gui) = &mut gui {
                             gui.report_load_error(&path, &err);
                         }
@@ -384,6 +393,9 @@ fn initialize_renderer<'a>(
                 },
             );
             should_exit |= output.should_exit;
+            if output.open_files {
+                file_picker.open(&window, !args.no_environment);
+            }
             if output.loading_indicator_visible {
                 asset_loads.indicator_built();
             }
@@ -407,7 +419,7 @@ struct LoadedModel {
     lights: Vec<LightData>,
 }
 
-fn upload_dropped_model(renderer: &mut SceneRenderer, data: &ModelData) -> VulkanResult<LoadedModel> {
+fn upload_loaded_model(renderer: &mut SceneRenderer, data: &ModelData) -> VulkanResult<LoadedModel> {
     let model = renderer.upload_model(data)?;
     let scene = renderer.default_scene(model)?;
     Ok(LoadedModel {

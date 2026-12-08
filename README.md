@@ -15,8 +15,10 @@ the app generates a studio skybox. Use the Background controls or
 
 On macOS, Windows, and Linux/X11, drop a `.gltf` or `.glb` file anywhere in
 the window to replace the model, or drop an `.exr` file to replace the
-skybox. A failed load leaves the current asset in place. Native Wayland
-sessions can load these files with the command-line options.
+skybox. A failed load leaves the current asset in place. Choose **Open files…**
+in the control panel to use your desktop's file picker, including on native
+Wayland. On Linux and BSD, the picker uses the desktop file chooser portal
+and can fall back to Zenity.
 
 ## Repeatable profiling runs
 

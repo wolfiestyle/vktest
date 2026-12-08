@@ -83,7 +83,7 @@ impl AssetLoads {
         };
         let worker_path = path.clone();
         let worker = match thread::Builder::new().name("asset loader".to_owned()).spawn(move || match kind {
-            AssetKind::Model => load_model(&worker_path, "dropped", image_policy).map(DecodedAsset::Model),
+            AssetKind::Model => load_model(&worker_path, "interactive", image_policy).map(DecodedAsset::Model),
             AssetKind::Environment => image::open(&worker_path)
                 .map(DecodedAsset::Environment)
                 .map_err(|source| VkError::EnvironmentImage { path: worker_path, source }),
