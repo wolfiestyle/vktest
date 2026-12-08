@@ -21,9 +21,12 @@ void main() {
     vec3 direction = getCubemapDir(gl_GlobalInvocationID, size);
     float height = direction.y;
     float softness = params.groundColorAndSoftness.w;
-    vec3 sky = mix(params.horizonColor.rgb, params.skyColor.rgb, pow(max(height, 0.0), 0.32));
-    vec3 ground = mix(params.horizonColor.rgb, params.groundColorAndSoftness.rgb, smoothstep(0.0, 0.24, -height));
-    vec3 radiance = mix(ground, sky, smoothstep(-softness, softness, height));
+    // Let the haze fade gradually into the sky and meet the ground in a short blend.
+    const float hazeFalloff = 9.0;
+    const float zenithHaze = exp(-hazeFalloff);
+    float haze = (exp(-hazeFalloff * max(height, 0.0)) - zenithHaze) / (1.0 - zenithHaze);
+    vec3 sky = mix(params.skyColor.rgb, params.horizonColor.rgb, haze);
+    vec3 radiance = mix(params.groundColorAndSoftness.rgb, sky, smoothstep(-softness, 0.0, height));
 
     float sunAlignment = max(dot(direction, params.sunDirection.xyz), 0.0);
     float glow = pow(sunAlignment, 64.0) * smoothstep(0.0, softness, height);

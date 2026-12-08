@@ -33,7 +33,8 @@ pub struct ProceduralSky {
     pub sky_color: Vec3,
     pub horizon_color: Vec3,
     pub ground_color: Vec3,
-    /// Half-width of the horizon blend measured in the direction's vertical component.
+    /// Width of the haze-to-ground blend below the horizon, measured in the
+    /// direction's vertical component.
     pub horizon_softness: f32,
     /// Direction from the scene toward the sun. The baker normalizes it.
     pub sun_direction: Vec3,
@@ -43,10 +44,10 @@ pub struct ProceduralSky {
 impl Default for ProceduralSky {
     fn default() -> Self {
         Self {
-            sky_color: Vec3::new(0.04, 0.19, 0.72),
-            horizon_color: Vec3::new(0.47, 0.59, 0.76),
+            sky_color: Vec3::new(0.085, 0.21, 0.50),
+            horizon_color: Vec3::new(2.0, 2.45, 2.65),
             ground_color: Vec3::new(0.17, 0.15, 0.13),
-            horizon_softness: 0.025,
+            horizon_softness: 0.062,
             sun_direction: Vec3::new(-0.5, 0.7, 0.6),
             sun_radiance: Vec3::new(1.7, 1.45, 1.1),
         }
