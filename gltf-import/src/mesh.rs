@@ -1,4 +1,4 @@
-use crate::draco::DracoPrimitive;
+use crate::draco::{DRACO_EXTENSION, DracoPrimitive};
 use crate::import::BufferData;
 use crate::material::{Material, MaterialId, UvTransform};
 use crate::types::{ImportError, ImportResult};
@@ -6,9 +6,9 @@ use bevy_mikktspace::{GenerateTangentSpaceError, Geometry, TangentSpace, generat
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Vec3, Vec3A};
 use gltf::accessor::{DataType, Dimensions};
-use gltf::mesh::{BoundingBox, Mode, util::ReadIndices};
+use gltf::mesh::{BoundingBox, Mode, Primitive, util::ReadIndices};
 use gltf::{Accessor, Semantic, buffer::View};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -185,8 +185,6 @@ pub struct MeshData {
     pub extra_uvs: Vec<[f32; 2]>,
     pub primitives: Vec<Primitives>,
     pub name: Option<String>,
-    pub(crate) vert_offset: usize,
-    pub(crate) idx_offset: usize,
 }
 
 impl MeshData {
@@ -196,8 +194,23 @@ impl MeshData {
                 .meshes()
                 .map(|mesh| {
                     let mesh_id = mesh.index();
+                    let mut vertex_sources = HashMap::new();
                     mesh.primitives()
-                        .map(|prim| scope.spawn(move || PrimData::read_primitive(document, buffers, materials, mesh_id, prim)))
+                        .map(|prim| {
+                            let layout = PrimitiveUvLayout::new(&prim, materials);
+                            let shared = layout
+                                .as_ref()
+                                .ok()
+                                .and_then(|layout| VertexSource::new(&prim, layout))
+                                .and_then(|source| match vertex_sources.entry(source) {
+                                    Entry::Occupied(entry) => Some(*entry.get()),
+                                    Entry::Vacant(entry) => {
+                                        entry.insert(prim.index());
+                                        None
+                                    }
+                                });
+                            scope.spawn(move || PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared))
+                        })
                         .collect::<Vec<_>>()
                 })
                 .collect();
@@ -239,12 +252,41 @@ impl MeshData {
             primitive,
             reason: reason.into(),
         };
-        let vert_offset = self.vertices.len();
-        let idx_offset = self.indices.len();
-        let (vertex_offset, vertex_count) =
-            mesh_range(vert_offset, prims.positions.len()).ok_or_else(|| invalid("vertex buffer exceeds the 32-bit index range"))?;
         let (index_offset, index_count) =
-            mesh_range(idx_offset, prims.indices.len()).ok_or_else(|| invalid("index buffer exceeds the 32-bit index range"))?;
+            mesh_range(self.indices.len(), prims.indices.len()).ok_or_else(|| invalid("index buffer exceeds the 32-bit index range"))?;
+        let (vertex_offset, vertex_count, extra_uv_offset, extra_uv_count) = match prims.vertices {
+            PrimitiveVertices::New(vertices) => self.append_vertices(vertices, invalid)?,
+            PrimitiveVertices::Shared(source) => {
+                let source = &self.primitives[source];
+                (
+                    source.vertex_offset,
+                    source.vertex_count,
+                    source.extra_uv_offset,
+                    source.extra_uv_count,
+                )
+            }
+        };
+        self.indices.append(prims.indices);
+
+        self.primitives.push(Primitives {
+            index_offset,
+            index_count,
+            vertex_offset,
+            vertex_count,
+            position_bounds: prims.position_bounds,
+            mode: prims.mode,
+            attributes: prims.attributes,
+            material: prims.material,
+            uv_sets: prims.uv_sets,
+            extra_uv_offset,
+            extra_uv_count,
+        });
+        Ok(())
+    }
+
+    fn append_vertices(&mut self, prims: PrimVertices, invalid: impl Fn(&str) -> ImportError) -> ImportResult<(u32, u32, u32, u32)> {
+        let (vertex_offset, vertex_count) = mesh_range(self.vertices.len(), prims.positions.len())
+            .ok_or_else(|| invalid("vertex buffer exceeds the 32-bit index range"))?;
         let extra_uv_count = u32::try_from(prims.extra_uvs.len()).map_err(|_| invalid("extra UV count exceeds the 32-bit index range"))?;
         let extra_uv_offset = if prims.extra_uvs.is_empty() {
             0
@@ -278,24 +320,7 @@ impl MeshData {
                 color,
             });
         self.vertices.extend(verts);
-        self.indices.append(prims.indices);
-        self.vert_offset = vert_offset;
-        self.idx_offset = idx_offset;
-
-        self.primitives.push(Primitives {
-            index_offset,
-            index_count,
-            vertex_offset,
-            vertex_count,
-            position_bounds: prims.position_bounds,
-            mode: prims.mode,
-            attributes: prims.attributes,
-            material: prims.material,
-            uv_sets: prims.uv_sets,
-            extra_uv_offset,
-            extra_uv_count,
-        });
-        Ok(())
+        Ok((vertex_offset, vertex_count, extra_uv_offset, extra_uv_count))
     }
 }
 
@@ -315,6 +340,16 @@ struct PrimData {
     material: Option<MaterialId>,
     uv_sets: TextureUvSets,
     position_bounds: BoundingBox,
+    indices: Indices,
+    vertices: PrimitiveVertices,
+}
+
+enum PrimitiveVertices {
+    New(PrimVertices),
+    Shared(usize),
+}
+
+struct PrimVertices {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     tangents: Vec<[f32; 4]>,
@@ -322,12 +357,153 @@ struct PrimData {
     texcoords1: Vec<[f32; 2]>,
     extra_uvs: Vec<Vec<[f32; 2]>>,
     colors: Vec<[u8; 4]>,
-    indices: Indices,
+}
+
+struct PrimitiveUvLayout {
+    material: Option<MaterialId>,
+    uv_sets: TextureUvSets,
+    inline_uvs: [u32; 2],
+    source_sets: Vec<u32>,
+    tangent_uv_set: u32,
+    tangent_uv_transform: Affine2,
+    has_normal_texture: bool,
+}
+
+impl PrimitiveUvLayout {
+    fn new(prim: &Primitive<'_>, materials: &[Material]) -> Result<Self, String> {
+        let material = prim.material().index().map(MaterialId);
+        let material_data = material.map(|id| &materials[id.0]).unwrap_or(&Material::DEFAULT);
+        let mut uv_sets = TextureUvSets::default();
+        let texture_slots = [
+            ("base color", material_data.color_tex, &mut uv_sets.base_color),
+            (
+                "metallic-roughness",
+                material_data.metallic_roughness_tex,
+                &mut uv_sets.metallic_roughness,
+            ),
+            ("normal", material_data.normal_tex, &mut uv_sets.normal),
+            ("emissive", material_data.emissive_tex, &mut uv_sets.emissive),
+            ("occlusion", material_data.occlusion_tex, &mut uv_sets.occlusion),
+            ("transmission", material_data.transmission_tex, &mut uv_sets.transmission),
+            ("thickness", material_data.thickness_tex, &mut uv_sets.thickness),
+        ];
+        let mut source_sets = Vec::new();
+        for (slot, texture, _) in &texture_slots {
+            if let Some(texture) = texture {
+                let uv_set = texture.uv_set;
+                if prim.get(&Semantic::TexCoords(uv_set)).is_none() {
+                    return Err(format!("{slot} texture requires missing TEXCOORD_{uv_set}"));
+                }
+                source_sets.push(uv_set);
+            }
+        }
+        source_sets.sort_unstable();
+        source_sets.dedup();
+        let remapped = source_sets.last().is_some_and(|&set| set >= Vertex::INLINE_UVS);
+        let inline_uvs = if remapped {
+            [source_sets[0], source_sets.get(1).copied().unwrap_or(1)]
+        } else {
+            [0, 1]
+        };
+        for (_, texture, selector) in texture_slots {
+            if let Some(texture) = texture {
+                *selector = if remapped {
+                    source_sets
+                        .binary_search(&texture.uv_set)
+                        .expect("each referenced UV set has a local slot") as u8
+                } else {
+                    texture.uv_set as u8
+                };
+            }
+        }
+        let tangent_uv_set = material_data.normal_tex.map_or(0, |texture| texture.uv_set);
+        let tangent_uv_transform = material_data
+            .normal_tex
+            .map_or(UvTransform::IDENTITY, |texture| texture.transform)
+            .affine();
+
+        Ok(Self {
+            material,
+            uv_sets,
+            inline_uvs,
+            source_sets,
+            tangent_uv_set,
+            tangent_uv_transform,
+            has_normal_texture: material_data.normal_tex.is_some(),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct VertexSource {
+    position: usize,
+    normal: Option<usize>,
+    color: Option<usize>,
+    inline_uvs: [Option<usize>; 2],
+    extra_uvs: Vec<Option<usize>>,
+    tangents: TangentSource,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum TangentSource {
+    Authored(usize),
+    Zero,
+    Fallback,
+    MikkTSpace {
+        uv: usize,
+        transform: [u32; 6],
+        mode: u32,
+        indices: Option<usize>,
+    },
+}
+
+impl VertexSource {
+    fn new(prim: &Primitive<'_>, layout: &PrimitiveUvLayout) -> Option<Self> {
+        // Draco can use different compressed streams behind the same glTF accessors.
+        if prim.extension_value(DRACO_EXTENSION).is_some() {
+            return None;
+        }
+        let accessor = |semantic| prim.get(&semantic).map(|accessor| accessor.index());
+        let triangles = matches!(prim.mode(), Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan);
+        let normal = accessor(Semantic::Normals);
+        // Flat normals split vertices by triangle corner.
+        if triangles && normal.is_none() {
+            return None;
+        }
+        let tangents = match normal.and_then(|_| accessor(Semantic::Tangents)) {
+            Some(index) => TangentSource::Authored(index),
+            None if !triangles => TangentSource::Zero,
+            None => match accessor(Semantic::TexCoords(layout.tangent_uv_set)) {
+                Some(uv) => TangentSource::MikkTSpace {
+                    uv,
+                    transform: layout.tangent_uv_transform.to_cols_array().map(f32::to_bits),
+                    mode: prim.mode().as_gl_enum(),
+                    indices: prim.indices().map(|accessor| accessor.index()),
+                },
+                None => TangentSource::Fallback,
+            },
+        };
+        let uv = |set| accessor(Semantic::TexCoords(set));
+        Some(Self {
+            position: accessor(Semantic::Positions)?,
+            normal,
+            color: accessor(Semantic::Colors(0)),
+            inline_uvs: layout.inline_uvs.map(uv),
+            extra_uvs: layout
+                .source_sets
+                .iter()
+                .skip(Vertex::INLINE_UVS as usize)
+                .map(|&set| uv(set))
+                .collect(),
+            tangents,
+        })
+    }
 }
 
 impl PrimData {
     fn read_primitive(
-        document: &gltf::Document, buffers: &[BufferData], materials: &[Material], mesh: usize, prim: gltf::mesh::Primitive,
+        document: &gltf::Document, buffers: &[BufferData], mesh: usize, prim: Primitive<'_>, layout: Result<PrimitiveUvLayout, String>,
+        shared: Option<usize>,
     ) -> ImportResult<Self> {
         let invalid = |reason| ImportError::InvalidPrimitive {
             mesh,
@@ -383,56 +559,7 @@ impl PrimData {
         // glTF tangents depend on the authored normals.
         attribs.tangent &= attribs.normal;
         let mode = if draco.is_some() { Mode::Triangles } else { prim.mode() };
-        let material = prim.material().index().map(MaterialId);
-        let material_data = material.map(|id| &materials[id.0]).unwrap_or(&Material::DEFAULT);
-        let mut uv_sets = TextureUvSets::default();
-        let texture_slots = [
-            ("base color", material_data.color_tex, &mut uv_sets.base_color),
-            (
-                "metallic-roughness",
-                material_data.metallic_roughness_tex,
-                &mut uv_sets.metallic_roughness,
-            ),
-            ("normal", material_data.normal_tex, &mut uv_sets.normal),
-            ("emissive", material_data.emissive_tex, &mut uv_sets.emissive),
-            ("occlusion", material_data.occlusion_tex, &mut uv_sets.occlusion),
-            ("transmission", material_data.transmission_tex, &mut uv_sets.transmission),
-            ("thickness", material_data.thickness_tex, &mut uv_sets.thickness),
-        ];
-        let mut source_sets = Vec::new();
-        for (slot, texture, _) in &texture_slots {
-            if let Some(texture) = texture {
-                let uv_set = texture.uv_set;
-                if prim.get(&Semantic::TexCoords(uv_set)).is_none() {
-                    return Err(invalid(format!("{slot} texture requires missing TEXCOORD_{uv_set}")));
-                }
-                source_sets.push(uv_set);
-            }
-        }
-        source_sets.sort_unstable();
-        source_sets.dedup();
-        let remapped = source_sets.last().is_some_and(|&set| set >= Vertex::INLINE_UVS);
-        let inline_uvs = if remapped {
-            [source_sets[0], source_sets.get(1).copied().unwrap_or(1)]
-        } else {
-            [0, 1]
-        };
-        for (_, texture, selector) in texture_slots {
-            if let Some(texture) = texture {
-                *selector = if remapped {
-                    source_sets
-                        .binary_search(&texture.uv_set)
-                        .expect("each referenced UV set has a local slot") as u8
-                } else {
-                    texture.uv_set as u8
-                };
-            }
-        }
-        let tangent_uv_set = material_data.normal_tex.map_or(0, |texture| texture.uv_set);
-        let tangent_uv_transform = material_data
-            .normal_tex
-            .map_or(UvTransform::IDENTITY, |texture| texture.transform)
-            .affine();
+        let layout = layout.map_err(invalid)?;
 
         let reader = prim.reader(|buffer| buffers.get(buffer.index())?.data.get(..buffer.length()));
 
@@ -465,8 +592,29 @@ impl PrimData {
                 "index {index} at element {offset} is outside the {vert_count} vertices"
             )));
         }
-        let indices = indices.expand(mode, index_count);
+        let mut indices = indices.expand(mode, index_count);
         let mode = list_mode;
+        let make_primitive = |indices, vertices| Self {
+            mode,
+            attributes: attribs,
+            material: layout.material,
+            uv_sets: layout.uv_sets,
+            position_bounds: bounds,
+            indices,
+            vertices,
+        };
+        if let Some(source) = shared {
+            return Ok(make_primitive(indices, PrimitiveVertices::Shared(source)));
+        }
+        let PrimitiveUvLayout {
+            uv_sets,
+            inline_uvs,
+            source_sets,
+            tangent_uv_set,
+            tangent_uv_transform,
+            has_normal_texture,
+            ..
+        } = layout;
         let positions = draco
             .as_ref()
             .and_then(|draco| draco.read_attribute(&Semantic::Positions))
@@ -534,12 +682,7 @@ impl PrimData {
             vec![[u8::MAX; 4]; vert_count]
         };
 
-        let mut primdata = Self {
-            mode,
-            attributes: attribs,
-            material,
-            uv_sets,
-            position_bounds: bounds,
+        let mut vertices = PrimVertices {
             positions,
             normals,
             tangents,
@@ -547,36 +690,35 @@ impl PrimData {
             texcoords1,
             extra_uvs,
             colors,
-            indices,
         };
 
-        if primdata.colors.len() != vert_count
-            || (!flat_normals && (primdata.normals.len() != vert_count || primdata.tangents.len() != vert_count))
+        if vertices.colors.len() != vert_count
+            || (!flat_normals && (vertices.normals.len() != vert_count || vertices.tangents.len() != vert_count))
         {
             return Err(invalid("decoded vertex attributes have inconsistent lengths".into()));
         }
 
         let source_indices = if flat_normals {
-            let corner_count = u32::try_from(primdata.indices.len())
-                .map_err(|_| invalid("triangle corner count exceeds the 32-bit index range".into()))?;
+            let corner_count =
+                u32::try_from(indices.len()).map_err(|_| invalid("triangle corner count exceeds the 32-bit index range".into()))?;
             tracing::debug!(triangle_corners = corner_count, "Generating flat normals");
-            Some(primdata.split_triangle_corners(corner_count))
+            Some(vertices.split_triangle_corners(&mut indices, corner_count))
         } else {
             None
         };
 
         if mode == PrimitiveMode::Triangles && !attribs.tangent {
-            let vert_count = primdata.positions.len();
+            let vert_count = vertices.positions.len();
             if prim.get(&Semantic::TexCoords(tangent_uv_set)).is_none() {
                 tracing::debug!(vertices = vert_count, "Generating fallback tangents");
-                primdata.generate_tangents_fallback();
+                vertices.generate_tangents_fallback();
             } else {
                 tracing::debug!(vertices = vert_count, "Generating MikkTSpace tangents");
                 let source_coords;
                 let texcoords = match inline_uvs {
-                    [source, _] if source == tangent_uv_set => &primdata.texcoords0,
-                    [_, source] if source == tangent_uv_set => &primdata.texcoords1,
-                    _ if material_data.normal_tex.is_some() => &primdata.extra_uvs[usize::from(uv_sets.normal) - inline_uvs.len()],
+                    [source, _] if source == tangent_uv_set => &vertices.texcoords0,
+                    [_, source] if source == tangent_uv_set => &vertices.texcoords1,
+                    _ if has_normal_texture => &vertices.extra_uvs[usize::from(uv_sets.normal) - inline_uvs.len()],
                     _ => {
                         // Preserve the authored UV0 tangent fallback when remapping displaced it.
                         let coords = read_texcoords(tangent_uv_set)?;
@@ -588,12 +730,12 @@ impl PrimData {
                     }
                 };
                 let mut geometry = TangentGeometry {
-                    indices: &primdata.indices,
-                    positions: &primdata.positions,
-                    normals: &primdata.normals,
+                    indices: &indices,
+                    positions: &vertices.positions,
+                    normals: &vertices.normals,
                     texcoords,
                     transform: tangent_uv_transform,
-                    tangents: &mut primdata.tangents,
+                    tangents: &mut vertices.tangents,
                     capture: None,
                 };
                 geometry
@@ -601,11 +743,13 @@ impl PrimData {
                     .map_err(|err| invalid(format!("MikkTSpace tangent generation failed: {err}")))?;
             }
         }
-        Ok(primdata)
+        Ok(make_primitive(indices, PrimitiveVertices::New(vertices)))
     }
+}
 
-    fn split_triangle_corners(&mut self, corner_count: u32) -> Indices {
-        let source_indices = std::mem::replace(&mut self.indices, Indices::sequential(corner_count));
+impl PrimVertices {
+    fn split_triangle_corners(&mut self, indices: &mut Indices, corner_count: u32) -> Indices {
+        let source_indices = std::mem::replace(indices, Indices::sequential(corner_count));
         self.positions = copy_corners(&self.positions, &source_indices);
         self.texcoords0 = copy_corners(&self.texcoords0, &source_indices);
         self.texcoords1 = copy_corners(&self.texcoords1, &source_indices);

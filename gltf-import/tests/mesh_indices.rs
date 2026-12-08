@@ -143,10 +143,11 @@ fn expands_mixed_primitive_modes_and_preserves_offsets() {
     ];
     assert_eq!(mesh.primitives.len(), expected.len());
     let mut index_offset = 0;
+    let vertex_offsets = [0, 0, 0, 3, 6];
     for (i, (primitive, (mode, expected_indices))) in mesh.primitives.iter().zip(expected).enumerate() {
         assert_eq!(primitive.mode, mode);
         assert_eq!(primitive.index_offset, index_offset);
-        assert_eq!(primitive.vertex_range(), i * 3..(i + 1) * 3);
+        assert_eq!(primitive.vertex_range(), vertex_offsets[i]..vertex_offsets[i] + 3);
         assert_eq!(&indices[primitive.index_range()], expected_indices);
         index_offset += expected_indices.len() as u32;
     }
@@ -429,7 +430,7 @@ fn widens_indices_when_flat_corners_exceed_the_u16_range() {
 }
 
 #[test]
-fn promotes_mixed_width_primitives_without_changing_offsets_or_order() {
+fn promotes_mixed_width_indices_and_shares_vertices() {
     let narrow = [0u16, 1, 2].map(u16::to_le_bytes).concat();
     let wide = [0u32, 2, 1, 1, 2, 0].map(u32::to_le_bytes).concat();
     for (first, second) in [(3, 4), (4, 3)] {
@@ -453,9 +454,28 @@ fn promotes_mixed_width_primitives_without_changing_offsets_or_order() {
         assert_eq!(mesh.primitives[0].index_range(), 0..first_indices.len());
         assert_eq!(mesh.primitives[1].index_range(), first_indices.len()..9);
         assert_eq!(mesh.primitives[0].vertex_range(), 0..3);
-        assert_eq!(mesh.primitives[1].vertex_range(), 3..6);
+        assert_eq!(mesh.primitives[1].vertex_range(), 0..3);
+        assert_eq!(mesh.vertices.len(), 3);
         assert_eq!(indices, &[first_indices, second_indices].concat());
     }
+}
+
+#[test]
+fn shares_generated_tangents_only_for_matching_triangle_inputs() {
+    let model = triangle_model_with_accessors(
+        &[(&[0, 1, 2], 3, 5121), (&[0, 2, 1], 3, 5121)],
+        r#"{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3},
+           {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":4},
+           {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3}"#,
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+    );
+    let data = GltfData::from_memory(model.as_bytes()).unwrap();
+    let mesh = &data.meshes[0];
+    assert_eq!(mesh.vertices.len(), 6);
+    assert_eq!(mesh.primitives[0].vertex_range(), 0..3);
+    assert_eq!(mesh.primitives[1].vertex_range(), 3..6);
+    assert_eq!(mesh.primitives[2].vertex_range(), 0..3);
+    assert_eq!(mesh.primitives[2].index_range(), 6..9);
 }
 
 #[test]
