@@ -11,8 +11,7 @@ use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::mem::ManuallyDrop;
-use std::mem::{size_of, size_of_val};
+use std::mem::{ManuallyDrop, size_of};
 use std::slice;
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +19,7 @@ mod compute;
 pub(crate) use compute::ComputeRecording;
 
 const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
+const BUFFER_UPLOAD_CHUNK_SIZE: usize = 32 * 1024 * 1024;
 const IMAGE_ATTACHMENT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
         | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw()
@@ -291,20 +291,32 @@ impl VulkanDevice {
         src_buffer.copy_to(dst_buffer, dst_offset)
     }
 
+    /// Uploads data to a GPU buffer using up to 32 MiB of staging space per upload.
     pub fn create_buffer_from_data<T: bytemuck::NoUninit>(
         self: &Arc<Self>, data: &[T], usage: vk::BufferUsageFlags,
     ) -> VulkanResult<VkBuffer> {
-        let size = size_of_val(data) as _;
-        let mut src_buffer = self.allocate_cpu_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        let mut dst_buffer = self.allocate_gpu_buffer(size, vk::BufferUsageFlags::TRANSFER_DST | usage)?;
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        if bytes.is_empty() {
+            return Err(VkError::invalid_argument(
+                "VulkanDevice::create_buffer_from_data",
+                "data",
+                "must contain at least one byte",
+            ));
+        }
+        let mut dst_buffer = self.allocate_gpu_buffer(bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_DST | usage)?;
+        let staging_size = bytes.len().min(BUFFER_UPLOAD_CHUNK_SIZE) as u64;
+        let mut staging = self.allocate_cpu_buffer(staging_size, vk::BufferUsageFlags::TRANSFER_SRC)?;
 
-        src_buffer.map()?.write_slice(data, 0);
-        src_buffer.copy_to(&dst_buffer, 0)?;
+        for (index, chunk) in bytes.chunks(BUFFER_UPLOAD_CHUNK_SIZE).enumerate() {
+            let dst_offset = (index * BUFFER_UPLOAD_CHUNK_SIZE) as u64;
+            staging.map()?.write_bytes(chunk, 0);
+            // The copy waits for completion before the next chunk overwrites staging.
+            staging.copy_prefix_to(&dst_buffer, dst_offset, chunk.len() as u64)?;
+        }
 
         if self.debug_utils().is_some() {
             dst_buffer.set_debug_name(&format!("Buffer {:?}", (dst_buffer.props().location, dst_buffer.props().usage)));
         }
-        drop(src_buffer);
         Ok(dst_buffer)
     }
 
@@ -1133,6 +1145,10 @@ impl MemoryObject<vk::Buffer, BufferParams> {
 
     /// Copies this entire buffer into a distinct buffer on the same device.
     pub fn copy_to(&self, dst_buffer: &Self, dst_offset: vk::DeviceSize) -> VulkanResult<()> {
+        self.copy_prefix_to(dst_buffer, dst_offset, self.size())
+    }
+
+    fn copy_prefix_to(&self, dst_buffer: &Self, dst_offset: vk::DeviceSize, size: vk::DeviceSize) -> VulkanResult<()> {
         if !Arc::ptr_eq(self.device(), dst_buffer.device()) {
             return Err(VkError::invalid_argument(
                 "VkBuffer::copy_to",
@@ -1140,7 +1156,7 @@ impl MemoryObject<vk::Buffer, BufferParams> {
                 "must belong to the same device as the source",
             ));
         }
-        // Distinct VkBuffers own disjoint allocations. A full-source copy into itself always overlaps if it fits.
+        // Distinct VkBuffers own disjoint allocations.
         if self.handle() == dst_buffer.handle() {
             return Err(VkError::invalid_argument(
                 "VkBuffer::copy_to",
@@ -1162,7 +1178,7 @@ impl MemoryObject<vk::Buffer, BufferParams> {
                 "requires TRANSFER_DST usage",
             ));
         }
-        let copy_region = buffer_copy_region(self.size(), dst_buffer.size(), dst_offset)?;
+        let copy_region = buffer_copy_region(self.size(), dst_buffer.size(), dst_offset, size)?;
         let commands = self.device.begin_one_time_commands()?;
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Copy buffer", TRANSFER_LABEL_COLOR);
@@ -1716,15 +1732,15 @@ impl ImageParams {
     }
 }
 
-fn buffer_copy_region(src_size: u64, dst_size: u64, dst_offset: u64) -> VulkanResult<vk::BufferCopy> {
-    if src_size == 0 || dst_offset.checked_add(src_size).is_none_or(|end| end > dst_size) {
+fn buffer_copy_region(src_size: u64, dst_size: u64, dst_offset: u64, size: u64) -> VulkanResult<vk::BufferCopy> {
+    if size == 0 || size > src_size || dst_offset.checked_add(size).is_none_or(|end| end > dst_size) {
         return Err(VkError::invalid_argument(
             "VkBuffer::copy_to",
             "self / dst_buffer / dst_offset",
-            "buffer copy is empty or exceeds the destination",
+            "buffer copy is empty or exceeds the source or destination",
         ));
     }
-    Ok(vk::BufferCopy::default().dst_offset(dst_offset).size(src_size))
+    Ok(vk::BufferCopy::default().dst_offset(dst_offset).size(size))
 }
 
 fn validate_image_create_params(params: ImageParams, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags) -> VulkanResult<()> {
@@ -2081,15 +2097,16 @@ mod tests {
     }
 
     #[test]
-    fn buffer_copy_must_fit_the_remaining_destination_bytes() {
-        let region = buffer_copy_region(4, 16, 12).unwrap();
+    fn buffer_copy_must_fit_the_source_and_remaining_destination_bytes() {
+        let region = buffer_copy_region(8, 16, 12, 4).unwrap();
         assert_eq!((region.src_offset, region.dst_offset, region.size), (0, 12, 4));
-        assert!(buffer_copy_region(4, 16, 13).is_err());
-        assert!(buffer_copy_region(16, 16, 1).is_err());
-        assert!(buffer_copy_region(1, 16, 17).is_err());
-        assert!(buffer_copy_region(0, 16, 0).is_err());
-        assert!(buffer_copy_region(4, u64::MAX, u64::MAX - 4).is_ok());
-        assert!(buffer_copy_region(4, u64::MAX, u64::MAX - 3).is_err());
+        assert!(buffer_copy_region(4, 16, 0, 5).is_err());
+        assert!(buffer_copy_region(4, 16, 13, 4).is_err());
+        assert!(buffer_copy_region(16, 16, 1, 16).is_err());
+        assert!(buffer_copy_region(1, 16, 17, 1).is_err());
+        assert!(buffer_copy_region(1, 16, 0, 0).is_err());
+        assert!(buffer_copy_region(4, u64::MAX, u64::MAX - 4, 4).is_ok());
+        assert!(buffer_copy_region(4, u64::MAX, u64::MAX - 3, 4).is_err());
     }
 
     #[test]
