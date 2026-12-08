@@ -7,6 +7,7 @@ mod mesh;
 mod placement;
 pub(crate) mod upload;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,8 +204,9 @@ struct PresentedSceneFrame {
 /// summaries with presented FPS, the latest CPU and GPU timings, and culling counts.
 pub struct SceneRenderer {
     id: u64,
-    models: Vec<RegisteredModel>,
-    environments: Vec<Environment>,
+    next_asset_index: usize,
+    models: HashMap<usize, RegisteredModel>,
+    environments: HashMap<usize, Environment>,
     brdf_lut: Option<Texture>,
     black_cubemap: Texture,
     neutral_brdf: Texture,
@@ -261,8 +263,9 @@ impl SceneRenderer {
         let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
         Ok(Self {
             id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
-            models: Vec::new(),
-            environments: Vec::new(),
+            next_asset_index: 0,
+            models: HashMap::new(),
+            environments: HashMap::new(),
             brdf_lut: None,
             black_cubemap,
             neutral_brdf,
@@ -292,10 +295,34 @@ impl SceneRenderer {
     fn register_model(&mut self, model: RegisteredModel) -> ModelId {
         let id = ModelId {
             renderer: self.id,
-            index: self.models.len(),
+            index: self.next_asset_index,
         };
-        self.models.push(model);
+        self.next_asset_index += 1;
+        self.models.insert(id.index, model);
         id
+    }
+
+    /// Release model packages and their scenes after GPU work completes.
+    /// Instances placed in other models retain their shared mesh resources.
+    pub fn unload_models(&mut self, models: &[ModelId]) -> VulkanResult<()> {
+        for &model in models {
+            self.model(model)?;
+        }
+        if models.is_empty() {
+            return Ok(());
+        }
+        self.device().device_wait_idle()?;
+        for model in models {
+            self.models.remove(&model.index);
+        }
+        if self
+            .last_scene_frame
+            .as_ref()
+            .is_some_and(|frame| models.contains(&frame.scene.model))
+        {
+            self.last_scene_frame = None;
+        }
+        Ok(())
     }
 
     pub fn scenes(&self, model: ModelId) -> VulkanResult<&[Scene]> {
@@ -409,7 +436,7 @@ impl SceneRenderer {
 
     fn scene_with_placements_mut(&mut self, scene: SceneId) -> VulkanResult<(&mut Scene, &mut Placements)> {
         self.scene(scene)?;
-        let model = &mut self.models[scene.model.index];
+        let model = self.models.get_mut(&scene.model.index).unwrap();
         Ok((&mut model.rendered.scenes[scene.index], &mut model.placements[scene.index]))
     }
 
@@ -422,7 +449,7 @@ impl SceneRenderer {
             ));
         }
         self.models
-            .get(model.index)
+            .get(&model.index)
             .ok_or(VkError::invalid_argument("SceneRenderer::model", "model", "unknown model index"))
     }
 
@@ -442,14 +469,41 @@ impl SceneRenderer {
         }
         let id = EnvironmentId {
             renderer: self.id,
-            index: self.environments.len(),
+            index: self.next_asset_index,
         };
-        self.environments.push(Environment {
-            skybox,
-            irradiance,
-            prefiltered,
-        });
+        self.next_asset_index += 1;
+        self.environments.insert(
+            id.index,
+            Environment {
+                skybox,
+                irradiance,
+                prefiltered,
+            },
+        );
         Ok(id)
+    }
+
+    /// Release an environment's textures after GPU work completes.
+    pub fn unload_environment(&mut self, id: EnvironmentId) -> VulkanResult<()> {
+        Self::environment(self.id, &self.environments, id)?;
+        self.device().device_wait_idle()?;
+        self.environments.remove(&id.index);
+        Ok(())
+    }
+
+    fn environment(renderer: u64, environments: &HashMap<usize, Environment>, id: EnvironmentId) -> VulkanResult<&Environment> {
+        if id.renderer != renderer {
+            return Err(VkError::invalid_argument(
+                "SceneRenderer::environment",
+                "environment",
+                "belongs to another renderer",
+            ));
+        }
+        environments.get(&id.index).ok_or(VkError::invalid_argument(
+            "SceneRenderer::environment",
+            "environment",
+            "unknown environment index",
+        ))
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -559,17 +613,10 @@ impl SceneRenderer {
         &mut self, frame: Frame<'_>, compute_passes: impl IntoIterator<Item = ComputePayload>,
     ) -> VulkanResult<FrameOutcome> {
         self.scene(frame.scene)?;
-        let environment = match frame.environment {
-            Some(id) if id.renderer != self.id => {
-                return Err(VkError::invalid_argument(
-                    "SceneRenderer::render_with_compute",
-                    "frame.environment",
-                    "belongs to another renderer",
-                ));
-            }
-            Some(id) => Some(&self.environments[id.index]),
-            None => None,
-        };
+        let environment = frame
+            .environment
+            .map(|id| Self::environment(self.id, &self.environments, id))
+            .transpose()?;
         let (clear_color, skybox_view) = match frame.background {
             Background::Clear(color) => (Some(color), None),
             Background::Skybox(view) => {
@@ -627,7 +674,8 @@ impl SceneRenderer {
         let (irradiance, prefiltered, brdf) = environment.map_or((&self.black_cubemap, &self.black_cubemap, &self.neutral_brdf), |env| {
             (&env.irradiance, &env.prefiltered, self.brdf_lut.as_ref().unwrap())
         });
-        let meshes = &mut self.models[frame.scene.model.index].rendered.scenes[frame.scene.index].meshes;
+        let model = self.models.get_mut(&frame.scene.model.index).unwrap();
+        let meshes = &mut model.rendered.scenes[frame.scene.index].meshes;
         self.mesh_draws.resize_with(meshes.len(), || None);
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {

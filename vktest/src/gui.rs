@@ -26,6 +26,7 @@ pub(crate) struct GuiFrame<'a> {
     pub lights: &'a mut Vec<LightData>,
     pub background: &'a mut BackgroundControls,
     pub has_environment: bool,
+    pub load_error: Option<&'a str>,
 }
 
 impl Gui {
@@ -49,6 +50,12 @@ impl Gui {
 
     pub(crate) fn toggle(&mut self) {
         self.open = !self.open;
+    }
+
+    pub(crate) fn reset_scene_controls(&mut self, camera: &Camera, num_lights: usize) {
+        self.camera_index = 0;
+        self.clip_planes = ClipPlaneInputs::new(camera.projection);
+        self.num_lights = num_lights;
     }
 
     pub(crate) fn overlay(&mut self) -> &mut dyn Overlay {
@@ -80,6 +87,7 @@ impl Gui {
             lights,
             background,
             has_environment,
+            load_error,
         } = frame;
         let Self {
             overlay,
@@ -100,6 +108,9 @@ impl Gui {
                 .auto_sized()
                 .vscroll(true)
                 .show(ui.ctx(), |ui| {
+                    if let Some(message) = load_error {
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                    }
                     show_stats(ui, renderer, *cur_scene, timings);
                     ui.add_space(10.0);
                     egui::ComboBox::from_label("MSAA")
@@ -162,7 +173,7 @@ impl Gui {
                             });
                         });
                     } else {
-                        ui.label("No model loaded.");
+                        ui.label("Drop a .gltf or .glb file to load a model.");
                     }
                     ui.add_space(10.0);
                     background.show(ui, has_environment);
@@ -190,8 +201,8 @@ impl BackgroundControls {
         }
     }
 
-    pub(crate) fn background(&self) -> Background {
-        if self.solid_background {
+    pub(crate) fn background(&self, has_environment: bool) -> Background {
+        if self.solid_background || !has_environment {
             let [r, g, b] = self.clear_rgb;
             Background::Clear([r, g, b, 1.0])
         } else {
@@ -208,7 +219,7 @@ impl BackgroundControls {
             if has_environment {
                 ui.checkbox(&mut self.solid_background, "Solid background");
             }
-            if self.solid_background {
+            if self.solid_background || !has_environment {
                 ui.horizontal(|ui| {
                     ui.label("Background color");
                     ui.color_edit_button_rgb(&mut self.clear_rgb);

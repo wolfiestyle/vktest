@@ -10,6 +10,11 @@ Run `cargo run -p vktest` to open an empty scene with a solid background.
 Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR
 skybox. Either option can be used on its own.
 
+On macOS, Windows, and Linux/X11, drop a `.gltf` or `.glb` file anywhere in
+the window to replace the model, or drop an `.exr` file to replace the
+skybox. A failed load leaves the current asset in place. Native Wayland
+sessions can load these files with the command-line options.
+
 ## Repeatable profiling runs
 
 Start from a fixed view down the main hall of Sponza. Use the model from a
