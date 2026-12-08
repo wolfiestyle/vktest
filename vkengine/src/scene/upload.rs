@@ -9,7 +9,7 @@ use crate::renderer::{MaterialUvTransforms, MeshGeometry};
 use crate::{FormatInfo, ImageData, MaterialData, MeshRenderData, MeshShading, PackedUvSets, Texture, VkError, VulkanEngine, VulkanResult};
 use ash::vk;
 use glam::Affine2;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -174,6 +174,7 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
     let mut textures = Vec::with_capacity(data.textures.len());
     let mut texture_ids = Vec::with_capacity(data.textures.len());
     let mut missing_textures = HashSet::new();
+    let mut uploaded_images = UploadedImages::default();
     #[cfg(feature = "gltf")]
     let mut reported = HashSet::new();
     for (index, (texture, usage)) in data.textures.iter().zip(usage).enumerate() {
@@ -183,6 +184,7 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
             id,
             texture,
             usage,
+            &mut uploaded_images,
             #[cfg(feature = "gltf")]
             &mut reported,
         )?;
@@ -237,8 +239,40 @@ enum SourceFailure {
     Pixels,
 }
 
-pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2]) -> VulkanResult<Texture> {
-    upload_texture_source(engine, id, data, [linear, srgb], |failure, reason| {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ImageUploadKey {
+    // These pointers identify the shared glTF payloads, which outlive this per-model cache.
+    Basis(*const u8, Option<bool>),
+    #[cfg(feature = "gltf")]
+    Pixels(*const TexturePixels, vk::Format, u32),
+}
+
+#[derive(Default)]
+struct UploadedImages(HashMap<ImageUploadKey, Texture>);
+
+impl UploadedImages {
+    fn get(&self, key: Option<ImageUploadKey>, sampler: crate::SamplerOptions) -> VulkanResult<Option<Texture>> {
+        key.and_then(|key| self.0.get(&key))
+            .map(|texture| Ok(texture.with_sampler(texture.device().get_sampler(sampler)?)))
+            .transpose()
+    }
+
+    fn remember(&mut self, key: Option<ImageUploadKey>, texture: &Texture) {
+        if let Some(key) = key {
+            self.0.insert(key, texture.with_sampler(texture.info().sampler));
+        }
+    }
+}
+
+#[cfg(feature = "gltf")]
+pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData) -> VulkanResult<Texture> {
+    upload_texture_strict(engine, id, data, [false, false], &mut UploadedImages::default())
+}
+
+fn upload_texture_strict(
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], uploaded: &mut UploadedImages,
+) -> VulkanResult<Texture> {
+    upload_texture_source(engine, id, data, usage, uploaded, |failure, reason| {
         let error = VkError::ModelTexture { texture: id, reason };
         match failure {
             SourceFailure::Basis { has_fallback: true } => {
@@ -252,7 +286,8 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
 }
 
 fn upload_material_texture(
-    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], #[cfg(feature = "gltf")] reported: &mut HashSet<usize>,
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], uploaded: &mut UploadedImages,
+    #[cfg(feature = "gltf")] reported: &mut HashSet<usize>,
 ) -> VulkanResult<Option<Texture>> {
     #[cfg(feature = "gltf")]
     if let TextureSource::Gltf(imported) = &data.source
@@ -268,7 +303,7 @@ fn upload_material_texture(
             return Ok(None);
         }
         // Report the failed image once and continue with its fallback, or without the texture.
-        return upload_texture_source(engine, id, data, usage, |failure, reason| {
+        return upload_texture_source(engine, id, data, usage, uploaded, |failure, reason| {
             let image = match failure {
                 SourceFailure::Basis { .. } => imported
                     .basis_image
@@ -281,66 +316,87 @@ fn upload_material_texture(
             Ok(())
         });
     }
-    upload_texture(engine, id, data, usage).map(Some)
+    upload_texture_strict(engine, id, data, usage, uploaded).map(Some)
+}
+
+struct BasisSource<'a> {
+    bytes: &'a [u8],
+    expected_srgb: Option<bool>,
 }
 
 fn upload_texture_source(
-    engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2],
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, [linear, srgb]: [bool; 2], uploaded: &mut UploadedImages,
     mut on_failure: impl FnMut(SourceFailure, String) -> VulkanResult<()>,
 ) -> VulkanResult<Option<Texture>> {
     let device = engine.device();
-    #[cfg(feature = "gltf")]
-    let (source, imported) = match &data.source {
-        TextureSource::Gltf(imported) => (
-            imported.source.as_deref().map_err(|error| VkError::GltfImage {
+    let (pixels, basis, imported) = match &data.source {
+        TextureSource::Pixels(pixels) => (Some(pixels), None, false),
+        #[cfg(feature = "gltf")]
+        TextureSource::Gltf(imported) => {
+            use crate::model::GltfTextureImage;
+            match imported.source.as_ref().map_err(|error| VkError::GltfImage {
                 image: error.image,
                 reason: error.reason.clone(),
-            })?,
-            true,
-        ),
-        source => (source, false),
-    };
-    #[cfg(not(feature = "gltf"))]
-    let (source, imported) = (&data.source, false);
-    let (pixels, basis_fallback) = match source {
-        TextureSource::Pixels(pixels) => (pixels, false),
-        #[cfg(feature = "gltf")]
-        TextureSource::Gltf(_) => {
-            return Err(VkError::internal(
-                "upload_texture_source",
-                "expected a resolved glTF texture source",
-            ));
+            })? {
+                GltfTextureImage::Pixels(pixels) => (Some(pixels.as_ref()), None, true),
+                GltfTextureImage::BasisKtx2 {
+                    bytes,
+                    fallback,
+                    expected_srgb,
+                } => (
+                    fallback.as_deref(),
+                    Some(BasisSource {
+                        bytes,
+                        expected_srgb: *expected_srgb,
+                    }),
+                    true,
+                ),
+            }
         }
         TextureSource::BasisKtx2 {
             bytes,
             fallback,
             expected_srgb,
-        } => {
-            if linear && srgb {
-                return Err(VkError::ModelTexture {
-                    texture: id,
-                    reason: "use separate textures for linear and sRGB bindings".into(),
-                });
+        } => (
+            fallback.as_ref(),
+            Some(BasisSource {
+                bytes,
+                expected_srgb: *expected_srgb,
+            }),
+            false,
+        ),
+    };
+    if let Some(BasisSource { bytes, expected_srgb }) = basis {
+        if linear && srgb {
+            return Err(VkError::ModelTexture {
+                texture: id,
+                reason: "use separate textures for linear and sRGB bindings".into(),
+            });
+        }
+        let expected_srgb = (linear || srgb).then_some(srgb).or(expected_srgb);
+        let key = imported.then(|| ImageUploadKey::Basis(bytes.as_ptr(), expected_srgb));
+        if let Some(texture) = uploaded.get(key, data.sampler)? {
+            return Ok(Some(texture));
+        }
+        match BasisUpload::prepare(device, bytes, expected_srgb) {
+            Ok(upload) => {
+                let texture = upload.upload(device, data.sampler)?;
+                trace_texture_selection(id, upload.source_format, "basis_transcode", false, &texture);
+                uploaded.remember(key, &texture);
+                return Ok(Some(texture));
             }
-            match BasisUpload::prepare(device, bytes, (linear || srgb).then_some(srgb).or(*expected_srgb)) {
-                Ok(upload) => {
-                    let texture = upload.upload(device, data.sampler)?;
-                    trace_texture_selection(id, upload.source_format, "basis_transcode", false, &texture);
-                    return Ok(Some(texture));
-                }
-                Err(reason) => {
-                    on_failure(
-                        SourceFailure::Basis {
-                            has_fallback: fallback.is_some(),
-                        },
-                        reason,
-                    )?;
-                    let Some(pixels) = fallback else { return Ok(None) };
-                    (pixels, true)
-                }
+            Err(reason) => {
+                on_failure(
+                    SourceFailure::Basis {
+                        has_fallback: pixels.is_some(),
+                    },
+                    reason,
+                )?;
             }
         }
-    };
+    }
+    let Some(pixels) = pixels else { return Ok(None) };
+    let basis_fallback = basis.is_some();
     // Material textures are bound to float samplers. Recheck here because not every
     // caller validates the whole model first.
     pixels.validate().map_err(|reason| VkError::ModelTexture {
@@ -351,7 +407,7 @@ fn upload_texture_source(
     #[cfg(feature = "gltf")]
     let converted;
     #[cfg(feature = "gltf")]
-    let (pixels, options) = if imported {
+    let (pixels, options, key) = if imported {
         let (format, mip_levels) = select_gltf_pixel_format(pixels, data.sampler, |format, levels, linear| {
             device.supports_texture_upload(pixels.size.into(), format, levels, linear)
         })?;
@@ -365,6 +421,10 @@ fn upload_texture_source(
             )?;
             return Ok(None);
         };
+        let key = Some(ImageUploadKey::Pixels(std::ptr::from_ref(pixels), format, mip_levels));
+        if let Some(texture) = uploaded.get(key, data.sampler)? {
+            return Ok(Some(texture));
+        }
         let pixels = if format == pixels.format {
             pixels
         } else {
@@ -375,12 +435,12 @@ fn upload_texture_source(
             gen_mipmaps: mip_levels > 1,
             ..pixels.options
         };
-        (pixels, options)
+        (pixels, options, key)
     } else {
-        (pixels, pixels.options)
+        (pixels, pixels.options, None)
     };
     #[cfg(not(feature = "gltf"))]
-    let options = pixels.options;
+    let (options, key) = (pixels.options, None);
     let TexturePixels { size, format, bytes, .. } = pixels;
     if data.sampler.uses_linear_filtering() && !device.supports_linear_sampling(*format) {
         let reason = format!("{format:?} does not support linear filtering on this device; use a nearest-filtering sampler");
@@ -417,6 +477,7 @@ fn upload_texture_source(
         "native_pixels"
     };
     trace_texture_selection(id, source_format, upload_path, basis_fallback, &texture);
+    uploaded.remember(key, &texture);
     Ok(Some(texture))
 }
 

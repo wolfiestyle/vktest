@@ -27,6 +27,33 @@ fn check_decoded_texture_mip_levels(window: Arc<Window>) -> Result<(), Box<dyn s
         let texture = engine.create_gltf_texture(&gltf.textures[0], &gltf)?;
         assert_eq!(texture.image().props().mip_levels, expected_levels);
     }
+
+    let mut gltf = GltfData::from_memory(
+        br#"{
+            "asset":{"version":"2.0"},
+            "images":[{"uri":"data:application/octet-stream;base64,AA=="}],
+            "samplers":[{"minFilter":9729},{"minFilter":9729,"wrapS":33071},{"minFilter":9987}],
+            "textures":[{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":0,"sampler":2},{"source":0,"sampler":0}],
+            "materials":[{
+                "pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":3}},
+                "emissiveTexture":{"index":1}
+            },{
+                "pbrMetallicRoughness":{"baseColorTexture":{"index":2}}
+            }]
+        }"#,
+    )?;
+    gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+    let resources = engine.create_resources_for_model(&gltf)?;
+    let [base_color, emissive, mipmapped, linear] = resources.textures.as_slice() else {
+        panic!("expected four texture entries")
+    };
+    assert_eq!(base_color.image().handle(), emissive.image().handle());
+    assert_eq!(base_color.info().image_view, emissive.info().image_view);
+    assert_ne!(base_color.info().sampler, emissive.info().sampler);
+    assert_ne!(base_color.image().handle(), mipmapped.image().handle());
+    assert_eq!(mipmapped.image().props().mip_levels, 3);
+    assert_ne!(base_color.image().handle(), linear.image().handle());
+    assert_ne!(base_color.image().props().format, linear.image().props().format);
     Ok(())
 }
 

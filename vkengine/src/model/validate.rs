@@ -184,15 +184,24 @@ impl TextureSource {
         match self {
             Self::Pixels(pixels) => pixels.validate(),
             #[cfg(feature = "gltf")]
-            Self::Gltf(texture) => texture.source.as_ref().map_or(Ok(()), |source| source.validate()),
-            Self::BasisKtx2 { bytes, fallback, .. } => {
-                if bytes.is_empty() {
-                    return Err("Basis KTX2 data is empty");
+            Self::Gltf(texture) => {
+                use super::GltfTextureImage;
+                match &texture.source {
+                    Ok(GltfTextureImage::Pixels(pixels)) => pixels.validate(),
+                    Ok(GltfTextureImage::BasisKtx2 { bytes, fallback, .. }) => validate_basis_source(bytes, fallback.as_deref()),
+                    Err(_) => Ok(()),
                 }
-                fallback.as_ref().map_or(Ok(()), TexturePixels::validate)
             }
+            Self::BasisKtx2 { bytes, fallback, .. } => validate_basis_source(bytes, fallback.as_ref()),
         }
     }
+}
+
+fn validate_basis_source(bytes: &[u8], fallback: Option<&TexturePixels>) -> Result<(), &'static str> {
+    if bytes.is_empty() {
+        return Err("Basis KTX2 data is empty");
+    }
+    fallback.map_or(Ok(()), TexturePixels::validate)
 }
 
 impl TexturePixels {

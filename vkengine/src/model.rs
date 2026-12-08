@@ -272,12 +272,23 @@ pub enum TextureSource {
 #[cfg(feature = "gltf")]
 #[derive(Debug)]
 pub struct GltfTextureSource {
-    pub(crate) source: Result<Box<TextureSource>, GltfImageFailure>,
+    pub(crate) source: Result<GltfTextureImage, GltfImageFailure>,
     pub(crate) allow_missing: bool,
     pub(crate) basis_image: Option<usize>,
     /// The image decoded into pixels, directly or as a Basis fallback.
     pub(crate) pixel_image: Option<usize>,
     pub(crate) warnings: Vec<GltfImageFailure>,
+}
+
+#[cfg(feature = "gltf")]
+#[derive(Debug)]
+pub(crate) enum GltfTextureImage {
+    Pixels(std::sync::Arc<TexturePixels>),
+    BasisKtx2 {
+        bytes: std::sync::Arc<[u8]>,
+        fallback: Option<std::sync::Arc<TexturePixels>>,
+        expected_srgb: Option<bool>,
+    },
 }
 
 #[cfg(feature = "gltf")]

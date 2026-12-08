@@ -35,6 +35,14 @@ impl Texture {
         self.info
     }
 
+    pub(crate) fn with_sampler(&self, sampler: vk::Sampler) -> Self {
+        Self {
+            storage: Arc::clone(&self.storage),
+            info: self.info.sampler(sampler),
+            uploaded_mip_chain: self.uploaded_mip_chain,
+        }
+    }
+
     pub(crate) fn validate_linear_sampled(
         &self, device: &Arc<VulkanDevice>, view_type: vk::ImageViewType, operation: &'static str, argument: &'static str,
     ) -> VulkanResult<()> {
@@ -237,6 +245,7 @@ impl Texture {
         )
     }
 
+    /// Updates the image pixels for every texture that shares this image.
     pub fn update(&mut self, pos: UVec2, size: UVec2, data: &[u8]) -> VulkanResult<()> {
         if self.uploaded_mip_chain {
             return VkError::invalid_argument(
@@ -261,6 +270,7 @@ impl Texture {
     /// # Safety
     /// The command buffer and its pool must be exclusively accessed and the buffer must be recording
     /// on this texture's device. The tracked layout and requested transition must be valid.
+    /// No other texture may share this image when recording a transition.
     /// This records the new tracked layout immediately. The caller must submit the transition
     /// in order on the graphics queue before any later use of this texture.
     pub unsafe fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, new_layout: vk::ImageLayout) {
