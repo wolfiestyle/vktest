@@ -467,6 +467,27 @@ impl SceneRenderer {
         let panorama = Texture::from_dynamicimage(self.engine.device(), image, false, false, None)?;
         let baker = Baker::new(&self.engine)?;
         let skybox = baker.equirect_to_cubemap(&panorama, true, options.max_size)?;
+        self.bake_environment(&baker, skybox)
+    }
+
+    /// Use an uploaded cubemap as the skybox and bake its lighting maps.
+    ///
+    /// The cubemap must belong to this renderer's device and be in a shader-readable
+    /// layout with a filterable color format. The renderer takes ownership of the texture
+    /// and uses its existing dimensions and mip levels. Supply a mip chain for best
+    /// specular prefiltering results.
+    pub fn create_environment_from_cubemap(&mut self, cubemap: Texture) -> VulkanResult<EnvironmentId> {
+        cubemap.validate_linear_sampled(
+            self.device(),
+            vk::ImageViewType::CUBE,
+            "SceneRenderer::create_environment_from_cubemap",
+            "cubemap",
+        )?;
+        let baker = Baker::new(&self.engine)?;
+        self.bake_environment(&baker, cubemap)
+    }
+
+    fn bake_environment(&mut self, baker: &Baker, skybox: Texture) -> VulkanResult<EnvironmentId> {
         let irradiance = baker.generate_irradiance_map(&skybox)?;
         let prefiltered = baker.generate_prefilter_map(&skybox)?;
         if self.brdf_lut.is_none() {

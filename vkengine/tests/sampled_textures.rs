@@ -86,3 +86,48 @@ fn rejects_incompatible_baker_and_skybox_textures() -> Result<(), Box<dyn std::e
     ));
     Ok(())
 }
+
+#[cfg(feature = "scene")]
+#[test]
+#[ignore = "requires a Vulkan device, validation layers and a window system"]
+#[allow(deprecated)]
+fn bakes_an_environment_from_an_uploaded_cubemap() -> Result<(), Box<dyn std::error::Error>> {
+    use vkengine::TextureOptions;
+    use vkengine::scene::SceneRenderer;
+
+    let events = EventLoop::builder().with_any_thread(true).build()?;
+    let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    let mut renderer = SceneRenderer::new(window, "Cubemap environment", Default::default())?;
+    let pixels = &[128; 16];
+    let image = Texture::new(
+        renderer.device(),
+        UVec2::splat(2),
+        vk::Format::R8G8B8A8_UNORM,
+        ImageData::Single(pixels),
+        None,
+        Default::default(),
+    )?;
+    assert!(matches!(
+        renderer.create_environment_from_cubemap(image),
+        Err(VkError::InvalidArgument {
+            operation: "SceneRenderer::create_environment_from_cubemap",
+            argument: "cubemap",
+            ..
+        })
+    ));
+
+    let cubemap = Texture::new(
+        renderer.device(),
+        UVec2::splat(2),
+        vk::Format::R8G8B8A8_UNORM,
+        ImageData::Cube(CubeData::from_array([pixels; 6])),
+        None,
+        TextureOptions {
+            gen_mipmaps: true,
+            ..Default::default()
+        },
+    )?;
+    let environment = renderer.create_environment_from_cubemap(cubemap)?;
+    renderer.unload_environment(environment)?;
+    Ok(())
+}
