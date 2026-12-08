@@ -1,4 +1,6 @@
 #version 450
+#include "fullscreen_triangle.inc.glsl"
+
 layout(push_constant) uniform PushConstants {
     mat4 viewproj_inv;
     vec4 params; // .x = lod, .z = far_depth
@@ -7,9 +9,7 @@ layout(push_constant) uniform PushConstants {
 layout(location = 0) out vec3 eyeDirection;
 
 void main() {
-    int x = (gl_VertexIndex & 1) * 4 - 1;
-    int y = (gl_VertexIndex >> 1 & 1) * 4 - 1;
-    vec4 pos = vec4(x, y, params.z, 1.0);
+    vec4 pos = fullscreenTrianglePosition(gl_VertexIndex, params.z);
     eyeDirection = (viewproj_inv * pos).xyz;
     gl_Position = pos;
 }
