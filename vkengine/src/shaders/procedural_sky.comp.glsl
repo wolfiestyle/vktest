@@ -21,8 +21,8 @@ void main() {
     vec3 direction = getCubemapDir(gl_GlobalInvocationID, size);
     float height = direction.y;
     float softness = params.groundColorAndSoftness.w;
-    vec3 sky = mix(params.horizonColor.rgb, params.skyColor.rgb, sqrt(max(height, 0.0)));
-    vec3 ground = mix(params.horizonColor.rgb, params.groundColorAndSoftness.rgb, pow(max(-height, 0.0), 0.3));
+    vec3 sky = mix(params.horizonColor.rgb, params.skyColor.rgb, pow(max(height, 0.0), 0.32));
+    vec3 ground = mix(params.horizonColor.rgb, params.groundColorAndSoftness.rgb, smoothstep(0.0, 0.24, -height));
     vec3 radiance = mix(ground, sky, smoothstep(-softness, softness, height));
 
     float sunAlignment = max(dot(direction, params.sunDirection.xyz), 0.0);

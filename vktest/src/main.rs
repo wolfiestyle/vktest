@@ -169,7 +169,7 @@ fn initialize_renderer<'a>(
 
     let scene = renderer.scene(cur_scene)?;
     let camera_index = args.camera.map_or(0, |number| (number - 1) as usize);
-    let initial_camera = if args.camera.is_some() {
+    let mut initial_camera = if args.camera.is_some() {
         scene.cameras.get(camera_index).copied().ok_or(VkError::invalid_argument(
             "camera selection",
             "--camera",
@@ -178,10 +178,12 @@ fn initialize_renderer<'a>(
     } else {
         renderer.initial_camera(cur_scene)?
     };
+    if model.is_none() && scene.meshes.is_empty() {
+        initial_camera.set_rotation(0.0, 0.0, 0.0);
+    }
     let mut camera = args.configure_camera(initial_camera)?;
     let mut controller = CameraController::new(&camera);
     let mut lights = scene.lights.clone();
-    let has_geometry = !scene.meshes.is_empty();
 
     let mut environment_options = EnvironmentOptions::default();
     if let Some(size) = args.skybox_size {
@@ -192,7 +194,7 @@ fn initialize_renderer<'a>(
         .as_deref()
         .map(|path| renderer.load_environment(path, environment_options))
         .transpose()?;
-    if has_geometry && environment.is_none() && !args.no_environment {
+    if environment.is_none() && !args.no_environment {
         environment = create_default_environment(&mut renderer, environment_options);
     }
     let mut gui = (!args.no_gui)

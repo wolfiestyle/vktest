@@ -1,5 +1,6 @@
 #version 450
-#include "tonemap.inc.glsl"
+#include "presentation.inc.glsl"
+layout(constant_id = 0) const bool targetIsSrgb = true;
 layout(constant_id = 2) const bool linearHdr = false;
 layout(push_constant) uniform PushConstants {
     mat4 viewproj_inv;
@@ -14,6 +15,6 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     vec3 radiance = textureLod(skybox, eyeDirection, params.x).rgb;
-    vec3 color = linearHdr ? radiance : tonemapReinhard(radiance);
+    vec3 color = linearHdr ? radiance : presentHdr(radiance, targetIsSrgb);
     outColor = vec4(color, 1.0);
 }

@@ -6,11 +6,10 @@ This might become a full blown 3D engine someday, maybe.
 
 Requires Vulkan 1.3 and a device with `VK_KHR_push_descriptor`.
 
-Run `cargo run -p vktest` to open an empty scene with a solid background.
+Run `cargo run -p vktest` to open an empty scene with a generated daylight sky.
 Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR
-skybox. Either option can be used on its own. When you load a model first,
-the app generates a clear sky with a ground horizon. Use the Background controls or
-`--solid-background` to keep its lighting with a solid background. Use
+skybox. Either option can be used on its own. Use the Background controls or
+`--solid-background` to keep the environment lighting with a solid background. Use
 `--no-environment` to use only the scene's own lights.
 
 On macOS, Windows, and Linux/X11, drop a `.gltf` or `.glb` file anywhere in

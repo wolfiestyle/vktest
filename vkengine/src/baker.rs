@@ -43,10 +43,10 @@ pub struct ProceduralSky {
 impl Default for ProceduralSky {
     fn default() -> Self {
         Self {
-            sky_color: Vec3::new(0.11, 0.32, 0.78),
-            horizon_color: Vec3::new(0.65, 0.75, 0.85),
-            ground_color: Vec3::new(0.22, 0.20, 0.17),
-            horizon_softness: 0.035,
+            sky_color: Vec3::new(0.04, 0.19, 0.72),
+            horizon_color: Vec3::new(0.47, 0.59, 0.76),
+            ground_color: Vec3::new(0.17, 0.15, 0.13),
+            horizon_softness: 0.025,
             sun_direction: Vec3::new(-0.5, 0.7, 0.6),
             sun_radiance: Vec3::new(1.7, 1.45, 1.1),
         }

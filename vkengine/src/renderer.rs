@@ -1254,16 +1254,27 @@ impl SkyboxRenderer {
         engine: &VulkanEngine, target: GraphicsPipelineTarget, shader: &Shader, desc_layout: &vk::DescriptorSetLayout,
         push_constants: &vk::PushConstantRange,
     ) -> VulkanResult<Pipeline> {
-        let entries = [vk::SpecializationMapEntry {
-            constant_id: 2,
-            offset: 0,
-            size: size_of::<vk::Bool32>(),
-        }];
-        let linear_hdr = vk::Bool32::from(target.color_format() == crate::engine::HDR_SCENE_FORMAT);
+        let word_size = size_of::<vk::Bool32>();
+        let entries = [
+            vk::SpecializationMapEntry {
+                constant_id: 0, // targetIsSrgb
+                offset: 0,
+                size: word_size,
+            },
+            vk::SpecializationMapEntry {
+                constant_id: 2, // linearHdr
+                offset: word_size as u32,
+                size: word_size,
+            },
+        ];
+        let values = [
+            vk::Bool32::from(FormatInfo::is_srgb(target.color_format())),
+            vk::Bool32::from(target.color_format() == crate::engine::HDR_SCENE_FORMAT),
+        ];
         let builder = Pipeline::builder_graphics(shader)
             .descriptor_layout(desc_layout)
             .push_constants(slice::from_ref(push_constants))
-            .spec_constants(&entries, bytemuck::bytes_of(&linear_hdr))
+            .spec_constants(&entries, bytemuck::cast_slice(&values))
             .mode(PipelineMode::Background);
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         unsafe { builder.build_for_target(engine, target) }
