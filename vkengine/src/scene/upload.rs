@@ -33,11 +33,28 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
     data.validate()?;
     let resources = Arc::new(upload_materials(engine, data)?);
     let default = MaterialDesc::default();
-    let meshes = data
-        .meshes
-        .iter()
-        .map(|mesh| upload_mesh(engine, data, mesh, &default, &resources))
-        .collect::<VulkanResult<Vec<_>>>()?;
+    let meshes = if data.meshes.is_empty() {
+        Vec::new()
+    } else {
+        let device = engine.device();
+        let packed = PackedGeometry::new(&data.meshes, device.dev_info().max_storage_buffer_range as usize)?;
+        let geometry = match &packed.indices {
+            Indices::U16(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
+            Indices::U32(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
+        };
+        data.meshes
+            .iter()
+            .zip(packed.offsets)
+            .map(|(mesh, offsets)| {
+                // Use a distinct geometry object per mesh for draw-source validation.
+                let mut geometry = (*geometry).clone();
+                if !packed.shared_extra_uvs {
+                    geometry = geometry.with_local_extra_uvs(&mesh.extra_uvs)?;
+                }
+                upload_mesh(data, mesh, &default, &resources, Arc::new(geometry), offsets)
+            })
+            .collect::<VulkanResult<Vec<_>>>()?
+    };
 
     let scenes = data
         .scenes
@@ -85,8 +102,136 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
     ))
 }
 
+struct PackedGeometry {
+    vertices: Vec<Vertex>,
+    indices: Indices,
+    extra_uvs: Vec<[f32; 2]>,
+    vertex_pbr: Vec<[u8; 2]>,
+    offsets: Vec<MeshOffsets>,
+    shared_extra_uvs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MeshOffsets {
+    vertex: usize,
+    index: usize,
+    extra_uv: usize,
+}
+
+impl PackedGeometry {
+    fn new(meshes: &[MeshData], max_extra_uv_bytes: usize) -> VulkanResult<Self> {
+        let vertex_count = meshes.iter().map(|mesh| mesh.vertices.len()).sum::<usize>();
+        let extra_uv_count = meshes.iter().map(|mesh| mesh.extra_uvs.len()).sum::<usize>();
+        let shared_extra_uvs = extra_uv_count <= max_extra_uv_bytes / size_of::<[f32; 2]>();
+        let has_vertex_pbr = meshes.iter().any(|mesh| !mesh.vertex_pbr.is_empty());
+        if meshes
+            .iter()
+            .any(|mesh| !mesh.vertex_pbr.is_empty() && mesh.vertex_pbr.len() != mesh.vertices.len())
+        {
+            return Err(VkError::invalid_argument(
+                "upload_model",
+                "vertex_pbr",
+                "must contain one pair per mesh vertex",
+            ));
+        }
+        let index_count = meshes
+            .iter()
+            .map(|mesh| match &mesh.indices {
+                Indices::U16(indices) => indices.len(),
+                Indices::U32(indices) => indices.len(),
+            })
+            .sum::<usize>();
+        if u32::try_from(index_count).is_err() || u32::try_from(vertex_count).is_err() {
+            return Err(VkError::invalid_argument(
+                "upload_model",
+                "geometry",
+                "packed geometry exceeds Vulkan's addressable offsets",
+            ));
+        }
+        let indices = if meshes.iter().any(|mesh| matches!(mesh.indices, Indices::U32(_))) {
+            Indices::U32(Vec::with_capacity(index_count.max(1)))
+        } else {
+            Indices::U16(Vec::with_capacity(index_count.max(1)))
+        };
+        let mut packed = Self {
+            vertices: Vec::with_capacity(vertex_count.max(1)),
+            indices,
+            extra_uvs: Vec::with_capacity(if shared_extra_uvs { extra_uv_count } else { 0 }),
+            vertex_pbr: Vec::with_capacity(if has_vertex_pbr { vertex_count.max(1) } else { 0 }),
+            offsets: Vec::with_capacity(meshes.len()),
+            shared_extra_uvs,
+        };
+
+        let mut index_offset = 0;
+        for mesh in meshes {
+            packed.offsets.push(MeshOffsets {
+                vertex: packed.vertices.len(),
+                index: index_offset,
+                extra_uv: packed.extra_uvs.len(),
+            });
+            packed.vertices.extend_from_slice(&mesh.vertices);
+            if shared_extra_uvs {
+                packed.extra_uvs.extend_from_slice(&mesh.extra_uvs);
+            }
+            if !mesh.vertex_pbr.is_empty() {
+                packed.vertex_pbr.extend_from_slice(&mesh.vertex_pbr);
+            } else if has_vertex_pbr {
+                packed.vertex_pbr.resize(packed.vertices.len(), [0; 2]);
+            }
+            index_offset += match (&mut packed.indices, &mesh.indices) {
+                (Indices::U16(dst), Indices::U16(src)) => {
+                    dst.extend_from_slice(src);
+                    src.len()
+                }
+                (Indices::U32(dst), Indices::U16(src)) => {
+                    dst.extend(src.iter().copied().map(u32::from));
+                    src.len()
+                }
+                (Indices::U32(dst), Indices::U32(src)) => {
+                    dst.extend_from_slice(src);
+                    src.len()
+                }
+                (Indices::U16(_), Indices::U32(_)) => unreachable!("index width was selected for the entire model"),
+            };
+        }
+
+        // Empty meshes can still be instantiated. Use one placeholder per empty model stream.
+        if vertex_count == 0 {
+            packed.vertices.push(Vertex::default());
+        }
+        if index_count == 0 {
+            match &mut packed.indices {
+                Indices::U16(indices) => indices.push(0),
+                Indices::U32(indices) => indices.push(0),
+            }
+        }
+        Ok(packed)
+    }
+}
+
+impl MeshOffsets {
+    fn rebase(self, draw: &mut MeshRenderData) -> VulkanResult<()> {
+        let error = || VkError::invalid_argument("upload_model", "geometry", "packed draw range exceeds Vulkan's addressable offsets");
+        let add_offset = |base: usize, offset: u32| {
+            base.checked_add(offset as usize)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(error)
+        };
+        draw.index_offset = add_offset(self.index, draw.index_offset)?;
+        draw.index_offset.checked_add(draw.index_count).ok_or_else(error)?;
+        draw.vertex_offset = add_offset(self.vertex, draw.vertex_offset)?;
+        i32::try_from(draw.vertex_offset).map_err(|_| error())?;
+        if draw.material_data.extra_uv_count != 0 {
+            draw.material_data.extra_uv_offset = add_offset(self.extra_uv, draw.material_data.extra_uv_offset)?;
+            draw.material_data.extra_uv_base_vertex = draw.vertex_offset;
+        }
+        Ok(())
+    }
+}
+
 fn upload_mesh(
-    engine: &VulkanEngine, data: &ModelData, mesh: &MeshData, default: &MaterialDesc, resources: &Arc<ModelResources>,
+    data: &ModelData, mesh: &MeshData, default: &MaterialDesc, resources: &Arc<ModelResources>, geometry: Arc<MeshGeometry<Vertex>>,
+    offsets: MeshOffsets,
 ) -> VulkanResult<Arc<UploadedMesh>> {
     let primitives = mesh
         .primitives
@@ -95,6 +240,7 @@ fn upload_mesh(
             let material = primitive.material.map_or(default, |id| &data.materials[id.0]);
             let descriptor = resources.material_desc[primitive.material.map_or(0, |id| id.0 + 1)];
             let mut draw = resolve_draw(primitive, material, descriptor)?;
+            offsets.rebase(&mut draw)?;
             if material
                 .normal_texture
                 .is_some_and(|binding| resources.texture_is_missing(binding.texture))
@@ -105,33 +251,8 @@ fn upload_mesh(
         })
         .collect::<VulkanResult<Vec<_>>>()?;
 
-    // Empty meshes are valid; Vulkan vertex and index bindings need nonempty buffers.
-    let placeholder = [Vertex::default()];
-    let vertices = if mesh.vertices.is_empty() {
-        &placeholder
-    } else {
-        mesh.vertices.as_slice()
-    };
-    let device = engine.device();
-    let geometry = match &mesh.indices {
-        Indices::U16(indices) => MeshGeometry::upload(
-            device,
-            vertices,
-            if indices.is_empty() { &[0] } else { indices },
-            &mesh.extra_uvs,
-            &mesh.vertex_pbr,
-        )?,
-        Indices::U32(indices) => MeshGeometry::upload(
-            device,
-            vertices,
-            if indices.is_empty() { &[0] } else { indices },
-            &mesh.extra_uvs,
-            &mesh.vertex_pbr,
-        )?,
-    };
-    // SAFETY: upload_model validated each primitive's ranges, signed base vertex, local
-    // indices and UV accesses. The buffers contain that geometry, and each descriptor
-    // was selected from the material resources retained by this mesh.
+    // SAFETY: Model validation checked the local ranges and indices. Packing copies those
+    // ranges in order, and rebasing checks the draw offsets. The mesh retains the descriptors.
     Ok(Arc::new(unsafe {
         UploadedMesh::new(mesh.name.clone(), geometry, primitives, Arc::clone(resources))
     }))
@@ -589,6 +710,77 @@ mod tests {
     use super::*;
     use crate::MeshAlphaMode;
     use crate::model::{PrimitiveUvs, TextureBinding, TextureUploadOptions};
+
+    #[test]
+    fn packs_mesh_geometry_and_rebases_draws() -> VulkanResult<()> {
+        let first = MeshData {
+            vertices: vec![Vertex::default(); 3],
+            indices: Indices::U16(vec![0, 2, 1]),
+            extra_uvs: vec![[0.5, 1.0]; 3],
+            ..Default::default()
+        };
+        let primitive = MeshPrimitive {
+            indices: 1..4,
+            vertices: 1..4,
+            uvs: PrimitiveUvs {
+                base_color: 2,
+                extra_offset: 1,
+                extra_count: 1,
+                ..Default::default()
+            },
+            has_vertex_pbr: true,
+            ..Default::default()
+        };
+        let second = MeshData {
+            vertices: vec![
+                Vertex {
+                    position: [1.0, 2.0, 3.0],
+                    ..Vertex::default()
+                };
+                4
+            ],
+            indices: Indices::U32(vec![0, 0, 1, 2]),
+            extra_uvs: vec![[1.0, 0.5]; 4],
+            vertex_pbr: vec![[64, 128]; 4],
+            primitives: vec![primitive.clone()],
+            ..Default::default()
+        };
+        let model = ModelData {
+            meshes: vec![first, MeshData::default(), second],
+            ..Default::default()
+        };
+        model.validate()?;
+        let mut draw = resolve_draw(&primitive, &MaterialDesc::default(), vk::DescriptorSet::null())?;
+        let packed = PackedGeometry::new(&model.meshes, 56)?;
+        assert!(packed.shared_extra_uvs);
+        assert!(matches!(packed.indices, Indices::U32(ref indices) if indices == &[0, 2, 1, 0, 0, 1, 2]));
+        assert_eq!(packed.vertices[..3], model.meshes[0].vertices);
+        assert_eq!(packed.vertices[3..], model.meshes[2].vertices);
+        assert_eq!(packed.vertex_pbr[..3], [[0; 2]; 3]);
+        assert_eq!(packed.vertex_pbr[3..], model.meshes[2].vertex_pbr);
+        assert_eq!(packed.extra_uvs[..3], model.meshes[0].extra_uvs);
+        assert_eq!(packed.extra_uvs[3..], model.meshes[2].extra_uvs);
+        packed.offsets[2].rebase(&mut draw)?;
+        assert_eq!((draw.index_offset, draw.index_count, draw.vertex_offset), (4, 3, 4));
+        assert_eq!(draw.material_data.extra_uv_base_vertex, 4);
+        assert_eq!(draw.material_data.extra_uv_offset, 4);
+
+        let local = PackedGeometry::new(&model.meshes, 32)?;
+        assert!(!local.shared_extra_uvs);
+        assert!(local.extra_uvs.is_empty());
+        let mut draw = resolve_draw(&primitive, &MaterialDesc::default(), vk::DescriptorSet::null())?;
+        local.offsets[2].rebase(&mut draw)?;
+        assert_eq!(draw.material_data.extra_uv_base_vertex, 4);
+        assert_eq!(draw.material_data.extra_uv_offset, 1);
+
+        let narrow = PackedGeometry::new(&model.meshes[..2], 56)?;
+        assert!(matches!(narrow.indices, Indices::U16(ref indices) if indices == &[0, 2, 1]));
+        assert!(narrow.vertex_pbr.is_empty());
+        let empty = PackedGeometry::new(&model.meshes[1..2], 56)?;
+        assert_eq!(empty.vertices, [Vertex::default()]);
+        assert!(matches!(empty.indices, Indices::U16(ref indices) if indices == &[0]));
+        Ok(())
+    }
 
     #[cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
     #[test]

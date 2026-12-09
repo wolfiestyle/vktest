@@ -323,6 +323,7 @@ fn vertex_pbr_layout(device: &VulkanDevice) -> VulkanResult<(vk::Format, u32)> {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "scene", derive(Clone))]
 pub(crate) struct MeshGeometry<V> {
     vertex_buffer: Arc<VkBuffer>,
     index_buffer: Arc<VkBuffer>,
@@ -339,14 +340,7 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
     where
         I: IndexInput + bytemuck::NoUninit,
     {
-        if size_of_val(extra_uvs) > device.dev_info().max_storage_buffer_range as usize {
-            return Err(VkError::invalid_argument(
-                "MeshGeometry::upload",
-                "extra_uvs",
-                "exceeds maxStorageBufferRange",
-            ));
-        }
-
+        let extra_uv_buffer = Self::upload_extra_uvs(device, extra_uvs)?;
         let vertex_pbr_buffer = if vertex_pbr.is_empty() {
             None
         } else {
@@ -375,13 +369,6 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
         };
         let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
-        let extra_uv_buffer = if extra_uvs.is_empty() {
-            None
-        } else {
-            Some(Arc::new(
-                device.create_buffer_from_data(extra_uvs, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            ))
-        };
 
         Ok(Arc::new(Self {
             vertex_buffer: Arc::new(vertex_buffer),
@@ -391,6 +378,28 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
             index_type: I::VK_INDEX_TYPE,
             _vertex_type: PhantomData,
         }))
+    }
+
+    #[cfg(feature = "scene")]
+    pub(crate) fn with_local_extra_uvs(mut self, extra_uvs: &[[f32; 2]]) -> VulkanResult<Self> {
+        self.extra_uv_buffer = Self::upload_extra_uvs(self.vertex_buffer.device(), extra_uvs)?;
+        Ok(self)
+    }
+
+    fn upload_extra_uvs(device: &Arc<VulkanDevice>, extra_uvs: &[[f32; 2]]) -> VulkanResult<Option<Arc<VkBuffer>>> {
+        if size_of_val(extra_uvs) > device.dev_info().max_storage_buffer_range as usize {
+            return Err(VkError::invalid_argument(
+                "MeshGeometry::upload",
+                "extra_uvs",
+                "exceeds maxStorageBufferRange",
+            ));
+        }
+        if extra_uvs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(
+            device.create_buffer_from_data(extra_uvs, vk::BufferUsageFlags::STORAGE_BUFFER)?,
+        )))
     }
 }
 
