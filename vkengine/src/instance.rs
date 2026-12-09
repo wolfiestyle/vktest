@@ -161,12 +161,23 @@ impl VulkanInstance {
             .filter(|result| !matches!(result, Err(VkError::UnsuitableDevice)))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let selected = if selection.is_empty() {
-            dev_infos.into_iter().max_by(|a, b| a.dev_type.cmp(&b.dev_type))
-        } else {
-            dev_infos.into_iter().find(|dev| selection.matches(dev))
+        let choose = |devices: Vec<DeviceInfo>| {
+            if selection.is_empty() {
+                devices.into_iter().max_by(|a, b| a.dev_type.cmp(&b.dev_type))
+            } else {
+                devices.into_iter().find(|dev| selection.matches(dev))
+            }
         };
-        selected.ok_or(VkError::NoSuitableDevice)
+        #[cfg(feature = "scene")]
+        let (dev_infos, missing_bindless): (Vec<_>, Vec<_>) = dev_infos.into_iter().partition(|dev| dev.bindless_materials.is_ok());
+        if let Some(device) = choose(dev_infos) {
+            return Ok(device);
+        }
+        #[cfg(feature = "scene")]
+        if let Some(device) = choose(missing_bindless) {
+            device.bindless_capacity()?;
+        }
+        Err(VkError::NoSuitableDevice)
     }
 
     fn query_device_feature_support(&self, phys_dev: vk::PhysicalDevice, surface: vk::SurfaceKHR) -> VulkanResult<DeviceInfo> {
@@ -184,8 +195,16 @@ impl VulkanInstance {
             return Err(VkError::UnsuitableDevice);
         }
         let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+        #[cfg(feature = "scene")]
+        let mut descriptor_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+        #[cfg(feature = "scene")]
+        let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
         unsafe {
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+            #[cfg(feature = "scene")]
+            {
+                props2 = props2.push_next(&mut descriptor_props).push_next(&mut maintenance3);
+            }
             self.instance.get_physical_device_properties2(phys_dev, &mut props2);
         }
         let driver = [
@@ -205,6 +224,8 @@ impl VulkanInstance {
             .push_next(&mut features13)
             .push_next(&mut portability);
         unsafe { self.instance.get_physical_device_features2(phys_dev, &mut features) };
+        #[cfg(feature = "scene")]
+        let dynamic_sampled_image_indexing = features.features.shader_sampled_image_array_dynamic_indexing != vk::FALSE;
         let texture_compression_bc = features.features.texture_compression_bc != vk::FALSE;
         let texture_compression_astc_ldr = features.features.texture_compression_astc_ldr != vk::FALSE;
         let texture_compression_etc2 = features.features.texture_compression_etc2 != vk::FALSE;
@@ -316,6 +337,13 @@ impl VulkanInstance {
             texture_compression_bc,
             texture_compression_astc_ldr,
             texture_compression_etc2,
+            #[cfg(feature = "scene")]
+            bindless_materials: crate::scene::bindless::TableCapacity::for_device(
+                dynamic_sampled_image_indexing,
+                &features12,
+                &descriptor_props,
+                maintenance3.max_per_set_descriptors,
+            ),
         })
     }
 
@@ -367,8 +395,21 @@ impl VulkanInstance {
             .texture_compression_astc_ldr(dev_info.texture_compression_astc_ldr)
             .texture_compression_etc2(dev_info.texture_compression_etc2)
             .shader_storage_image_write_without_format(true);
+        #[cfg(feature = "scene")]
+        let features = {
+            dev_info.bindless_capacity()?;
+            features.shader_sampled_image_array_dynamic_indexing(true)
+        };
 
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        #[cfg(feature = "scene")]
+        {
+            features12 = features12
+                .runtime_descriptor_array(true)
+                .descriptor_binding_sampled_image_update_after_bind(true)
+                .descriptor_binding_partially_bound(true)
+                .descriptor_binding_update_unused_while_pending(true);
+        }
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
 
         let extensions: Vec<_> = DEVICE_EXTENSIONS
@@ -453,9 +494,19 @@ pub struct DeviceInfo {
     pub texture_compression_bc: bool,
     pub texture_compression_astc_ldr: bool,
     pub texture_compression_etc2: bool,
+    #[cfg(feature = "scene")]
+    bindless_materials: Result<crate::scene::bindless::TableCapacity, &'static str>,
 }
 
 impl DeviceInfo {
+    #[cfg(feature = "scene")]
+    pub(crate) fn bindless_capacity(&self) -> VulkanResult<crate::scene::bindless::TableCapacity> {
+        self.bindless_materials.map_err(|reason| VkError::BindlessMaterialsUnsupported {
+            device: self.name.clone(),
+            reason,
+        })
+    }
+
     pub fn get_max_samples(&self) -> vk::SampleCountFlags {
         let msb = self.msaa_support.as_raw().ilog2();
         vk::SampleCountFlags::from_raw(1 << msb)

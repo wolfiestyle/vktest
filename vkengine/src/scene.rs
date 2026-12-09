@@ -1,6 +1,7 @@
 //! Scene rendering for uploaded models. The caller owns the window and event loop.
 
 pub(crate) mod basis_texture;
+pub(crate) mod bindless;
 mod environment;
 mod frustum;
 pub(crate) mod material;
@@ -29,7 +30,6 @@ use crate::baker::PanoramaProjection;
 pub use crate::{ComputeContext, OverlayContext};
 pub use environment::EnvironmentData;
 use environment::UploadedEnvironment;
-pub use material::ModelResources;
 pub(crate) use mesh::UploadedMesh;
 pub use mesh::{BlendRenderer, Scene, SceneMesh, SceneModel};
 use placement::{Placements, world_transforms};

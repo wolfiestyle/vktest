@@ -49,6 +49,21 @@ pub enum VkError {
     #[error("No suitable Vulkan device matches the selection")]
     NoSuitableDevice,
 
+    #[cfg(feature = "scene")]
+    #[error("Vulkan device {device} cannot use the required bindless materials: {reason}")]
+    BindlessMaterialsUnsupported { device: String, reason: &'static str },
+
+    #[cfg(feature = "scene")]
+    #[error(
+        "Bindless texture table exhausted: model needs {requested_images} image slots and {requested_samplers} new sampler slots, but only {free_images} image and {free_samplers} sampler slots are free"
+    )]
+    BindlessTextureTableFull {
+        requested_images: usize,
+        requested_samplers: usize,
+        free_images: usize,
+        free_samplers: usize,
+    },
+
     #[error("Incomplete surface capabilities (formats available: {has_formats}, present modes available: {has_present_modes})")]
     IncompleteSurfaceCapabilities { has_formats: bool, has_present_modes: bool },
 

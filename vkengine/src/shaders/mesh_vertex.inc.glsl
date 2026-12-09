@@ -24,20 +24,7 @@ layout(binding = 0) uniform ObjectUniforms {
 
 #include "mesh_material.inc.glsl"
 
-struct UvTransform {
-    vec4 u;
-    vec4 v;
-};
-
-layout(set = 1, binding = 5, std140) uniform MaterialUvTransforms {
-    UvTransform base_color;
-    UvTransform metallic_roughness;
-    UvTransform normal;
-    UvTransform emissive;
-    UvTransform occlusion;
-    UvTransform transmission;
-    UvTransform thickness;
-} uv_transforms;
+#define uv_transforms bindless_materials[material.material_index].transforms
 
 layout(set = 0, binding = 5, std430) readonly buffer ExtraUvBuffer {
     vec2 extra_uvs[];

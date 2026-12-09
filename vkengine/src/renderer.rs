@@ -1,17 +1,27 @@
 use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::{VkBuffer, VulkanDevice};
+#[cfg(feature = "scene")]
+use crate::device::VkBuffer;
+use crate::device::VulkanDevice;
+#[cfg(feature = "scene")]
 use crate::engine::offscreen::OpaqueSnapshot;
-use crate::engine::{CmdBufferRing, DrawPayload, RecordingDrawCommands, UploadBuffer, VulkanEngine};
+use crate::engine::{CmdBufferRing, DrawPayload, VulkanEngine};
+#[cfg(feature = "scene")]
+use crate::engine::{RecordingDrawCommands, UploadBuffer};
 use crate::format::FormatInfo;
 use crate::pipeline::{GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
 use crate::texture::Texture;
 use crate::types::{VkError, VulkanResult};
+#[cfg(feature = "scene")]
 use crate::vertex::{IndexInput, VertexInput};
 use ash::vk;
 use bytemuck_derive::{Pod, Zeroable};
-use glam::{Affine3A, Mat3, Mat4, Vec3, Vec4};
+#[cfg(feature = "scene")]
+use glam::{Affine3A, Mat3};
+use glam::{Mat4, Vec3, Vec4};
 use inline_spirv::include_spirv;
+#[cfg(feature = "scene")]
 use std::collections::{HashMap, hash_map::Entry};
+#[cfg(feature = "scene")]
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::slice;
@@ -24,6 +34,7 @@ pub enum MeshShading {
     Unlit,
 }
 
+#[cfg(feature = "scene")]
 impl MeshShading {
     fn create_shader(self, device: &Arc<VulkanDevice>, scene_transmission: bool, vertex_pbr: bool) -> VulkanResult<Shader> {
         macro_rules! pbr {
@@ -64,6 +75,7 @@ pub enum MeshAlphaMode {
     Blend = 2,
 }
 
+#[cfg(feature = "scene")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct MeshPipelineVariant {
     pub topology: vk::PrimitiveTopology,
@@ -72,8 +84,10 @@ pub(crate) struct MeshPipelineVariant {
     pub blend_enabled: bool,
     pub vertex_pbr: bool,
 }
+#[cfg(feature = "scene")]
 type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
 
+#[cfg(feature = "scene")]
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MeshVertexAttribute {
     location: u32,
@@ -82,6 +96,7 @@ struct MeshVertexAttribute {
     offset: u32,
 }
 
+#[cfg(feature = "scene")]
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MeshPipelineKey {
     target: GraphicsPipelineTarget,
@@ -91,6 +106,7 @@ struct MeshPipelineKey {
     attributes: Vec<MeshVertexAttribute>,
 }
 
+#[cfg(feature = "scene")]
 #[derive(Debug, Default)]
 pub(crate) struct MeshPipelineCache {
     // Keep pipelines alive for recorded draws, including across render target changes.
@@ -99,6 +115,7 @@ pub(crate) struct MeshPipelineCache {
     push_desc_layout: Option<VkOwned<vk::DescriptorSetLayout>>,
 }
 
+#[cfg(feature = "scene")]
 impl MeshPipelineCache {
     pub(crate) fn len(&self) -> usize {
         self.pipelines.len()
@@ -106,7 +123,7 @@ impl MeshPipelineCache {
 
     fn get_pipelines<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variants: impl IntoIterator<Item = MeshPipelineVariant>,
-    ) -> VulkanResult<MeshPipelines> {
+        ) -> VulkanResult<MeshPipelines> {
         let mut pipelines = HashMap::new();
         for variant in variants {
             if let Entry::Vacant(entry) = pipelines.entry(variant) {
@@ -125,7 +142,7 @@ impl MeshPipelineCache {
 
     fn get_pipeline<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant, scene_transmission: bool,
-    ) -> VulkanResult<Arc<Pipeline>> {
+        ) -> VulkanResult<Arc<Pipeline>> {
         let MeshPipelineVariant {
             topology,
             shading,
@@ -205,7 +222,7 @@ impl MeshPipelineCache {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device, scene_transmission, vertex_pbr)?),
                 };
-                let layouts = [push_desc_layout, engine.pbr_desc_layout(), *engine.transmission_desc_layout];
+                let layouts = [push_desc_layout, engine.bindless_materials.layout(), *engine.transmission_desc_layout];
                 let layout_count = if scene_transmission { 3 } else { 2 };
                 let push_constants = [vk::PushConstantRange {
                     stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
@@ -295,6 +312,11 @@ impl MeshPipelineCache {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
@@ -306,8 +328,10 @@ impl MeshPipelineCache {
     }
 }
 
+#[cfg(feature = "scene")]
 const VERTEX_PBR_BINDING: u32 = 1;
 
+#[cfg(feature = "scene")]
 fn vertex_pbr_layout(device: &VulkanDevice) -> VulkanResult<(vk::Format, u32)> {
     let alignment = device.dev_info().vertex_input_stride_alignment;
     for (format, size) in [(vk::Format::R8G8_UNORM, 2u32), (vk::Format::R8G8B8A8_UNORM, 4)] {
@@ -322,8 +346,8 @@ fn vertex_pbr_layout(device: &VulkanDevice) -> VulkanResult<(vk::Format, u32)> {
     ))
 }
 
-#[derive(Debug)]
-#[cfg_attr(feature = "scene", derive(Clone))]
+#[cfg(feature = "scene")]
+#[derive(Debug, Clone)]
 pub(crate) struct MeshGeometry<V> {
     vertex_buffer: Arc<VkBuffer>,
     index_buffer: Arc<VkBuffer>,
@@ -333,6 +357,7 @@ pub(crate) struct MeshGeometry<V> {
     _vertex_type: PhantomData<fn() -> V>,
 }
 
+#[cfg(feature = "scene")]
 impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
     pub(crate) fn upload<I>(
         device: &Arc<VulkanDevice>, vertices: &[V], indices: &[I], extra_uvs: &[[f32; 2]], vertex_pbr: &[[u8; 2]],
@@ -403,6 +428,7 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
     }
 }
 
+#[cfg(feature = "scene")]
 #[derive(Debug)]
 pub struct MeshRenderer<V> {
     device: Arc<VulkanDevice>,
@@ -414,6 +440,7 @@ pub struct MeshRenderer<V> {
     pub model: Affine3A,
 }
 
+#[cfg(feature = "scene")]
 struct MeshDrawResources<'a, V> {
     device: &'a Arc<VulkanDevice>,
     pipelines: &'a MeshPipelines,
@@ -422,96 +449,18 @@ struct MeshDrawResources<'a, V> {
     model: Affine3A,
     target: GraphicsPipelineTarget,
     snapshot: Option<&'a OpaqueSnapshot>,
+    bindless: BindlessDraw<'a>,
 }
 
+#[cfg(feature = "scene")]
+#[derive(Clone, Copy)]
+pub(crate) struct BindlessDraw<'a> {
+    pub(crate) set: vk::DescriptorSet,
+    pub(crate) records: &'a VkBuffer,
+}
+
+#[cfg(feature = "scene")]
 impl<V: VertexInput> MeshRenderer<V> {
-    /// # Safety
-    /// The vertex layout returned by `V` must be valid on this device and compatible with
-    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
-    pub unsafe fn new<I>(engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A) -> VulkanResult<Self>
-    where
-        V: bytemuck::NoUninit,
-        I: IndexInput + bytemuck::NoUninit,
-    {
-        // SAFETY: The caller guarantees the mesh layout and the requested pipeline variants.
-        unsafe { Self::new_with_topologies(engine, vertices, indices, transform, [vk::PrimitiveTopology::TRIANGLE_LIST]) }
-    }
-
-    /// Create pipelines for the topologies that will be used by this mesh's draws.
-    /// # Safety
-    /// The vertex layout returned by `V` must be valid on this device and compatible with
-    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
-    pub unsafe fn new_with_topologies<I>(
-        engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
-        topologies: impl IntoIterator<Item = vk::PrimitiveTopology>,
-    ) -> VulkanResult<Self>
-    where
-        V: bytemuck::NoUninit,
-        I: IndexInput + bytemuck::NoUninit,
-    {
-        // SAFETY: The caller guarantees the mesh layout and the requested pipeline variants.
-        unsafe {
-            Self::new_with_pipelines(
-                engine,
-                vertices,
-                indices,
-                transform,
-                topologies.into_iter().map(|topology| (topology, MeshShading::Pbr)),
-            )
-        }
-    }
-
-    /// Create opaque pipelines for the topology and shading pairs used by this mesh's draws.
-    /// # Safety
-    /// The vertex layout returned by `V` must be valid on this device and compatible with
-    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
-    pub unsafe fn new_with_pipelines<I>(
-        engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
-        pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading)>,
-    ) -> VulkanResult<Self>
-    where
-        V: bytemuck::NoUninit,
-        I: IndexInput + bytemuck::NoUninit,
-    {
-        // SAFETY: The caller guarantees the mesh layout and the requested pipeline variants.
-        unsafe {
-            Self::new_with_pipeline_variants(
-                engine,
-                vertices,
-                indices,
-                transform,
-                pipeline_keys
-                    .into_iter()
-                    .map(|(topology, shading)| (topology, shading, MeshAlphaMode::Opaque)),
-            )
-        }
-    }
-
-    /// Create pipelines for the topology, shading, and alpha modes used by this mesh's draws.
-    /// # Safety
-    /// The vertex layout returned by `V` must be valid on this device and compatible with
-    /// the requested mesh shaders, including on rebuild. `I` must match its declared Vulkan index type.
-    pub unsafe fn new_with_pipeline_variants<I>(
-        engine: &VulkanEngine, vertices: &[V], indices: &[I], transform: Affine3A,
-        pipeline_keys: impl IntoIterator<Item = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode)>,
-    ) -> VulkanResult<Self>
-    where
-        V: bytemuck::NoUninit,
-        I: IndexInput + bytemuck::NoUninit,
-    {
-        let geometry = MeshGeometry::upload(&engine.device, vertices, indices, &[], &[])?;
-        let variants = pipeline_keys
-            .into_iter()
-            .map(|(topology, shading, alpha_mode)| MeshPipelineVariant {
-                topology,
-                shading,
-                alpha_mode,
-                blend_enabled: alpha_mode == MeshAlphaMode::Blend,
-                vertex_pbr: false,
-            });
-        Self::from_geometry(engine, geometry, transform, variants)
-    }
-
     pub(crate) fn from_geometry(
         engine: &VulkanEngine, geometry: Arc<MeshGeometry<V>>, transform: Affine3A,
         pipeline_keys: impl IntoIterator<Item = MeshPipelineVariant>,
@@ -526,11 +475,12 @@ impl<V: VertexInput> MeshRenderer<V> {
         }
         let device = engine.device.clone();
         let pipeline_target = GraphicsPipelineTarget::from_engine(engine);
-        let pipelines = engine
-            .mesh_pipelines
-            .lock()
-            .unwrap()
-            .get_pipelines::<V>(engine, pipeline_target, pipeline_keys)?;
+        let pipelines =
+            engine
+                .mesh_pipelines
+                .lock()
+                .unwrap()
+                .get_pipelines::<V>(engine, pipeline_target, pipeline_keys)?;
 
         let cmd_buffers = CmdBufferRing::new(&device)?;
 
@@ -557,35 +507,12 @@ impl<V: VertexInput> MeshRenderer<V> {
         Arc::ptr_eq(&self.geometry, geometry)
     }
 
-    /// Record draws that use externally supplied material descriptor sets.
-    ///
     /// # Safety
-    /// Each draw's `index_offset` and `index_count` must select a range in this renderer's
-    /// uploaded index buffer. Its `vertex_offset` must fit in a nonnegative `i32`, and adding
-    /// that offset to each selected index must address a vertex in the uploaded vertex buffer.
-    /// Any extra UV accesses described by the draw must also be within the uploaded UV buffer.
-    /// Every material descriptor set must be valid for its draw on this engine. The supplied
-    /// owner must keep the sets, their pools and bound resources valid through GPU completion.
-    pub unsafe fn render(
-        &mut self, engine: &VulkanEngine, submeshes: &[MeshRenderData], irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
-        material_owner: Arc<dyn Send + Sync>,
-    ) -> VulkanResult<DrawPayload>
-    where
-        V: 'static,
-    {
-        // SAFETY: The caller guarantees the draw ranges and material descriptors.
-        let target = GraphicsPipelineTarget::from_engine(engine);
-        let mut payload = unsafe { self.render_draws(engine, target, submeshes.iter(), irrmap, prefmap, brdf_lut) }?;
-        payload.keep_alive(material_owner);
-        Ok(payload)
-    }
-
-    /// # Safety
-    /// Draw ranges and material descriptors must satisfy [Self::render]'s safety contract.
+    /// Draw ranges and material indices must address the supplied geometry and material buffers.
     /// The caller must retain the material resources in the returned payload.
     pub(crate) unsafe fn render_draws<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone,
-        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+        lighting: [&Texture; 3], bindless: BindlessDraw<'_>,
     ) -> VulkanResult<DrawPayload>
     where
         V: 'static,
@@ -628,9 +555,10 @@ impl<V: VertexInput> MeshRenderer<V> {
                 model: self.model,
                 target,
                 snapshot: None,
+                bindless,
             };
             // SAFETY: The caller validates the draws and the renderer prepared the uniforms and pipelines above.
-            unsafe { resources.record(engine, &mut recording, submeshes, irrmap, prefmap, brdf_lut) }?;
+            unsafe { resources.record(engine, &mut recording, submeshes, lighting, &mut None) }?;
         }
         recording.finish()
     }
@@ -651,13 +579,14 @@ impl<V: VertexInput> MeshRenderer<V> {
     }
 
     /// # Safety
-    /// Draw ranges and material descriptors must satisfy [Self::render]'s safety contract.
+    /// Draw ranges and material indices must address the supplied geometry and material buffers.
     /// This renderer's object uniforms and pipelines must be prepared for the current frame.
     /// The guard must be recording on this engine and retain the material resources before submission.
     #[cfg(feature = "scene")]
     pub(crate) unsafe fn record_draws<'a>(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
-        lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>,
+        lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>, bindless: BindlessDraw<'_>,
+        bound_table: &mut Option<vk::DescriptorSet>,
     ) -> VulkanResult<()>
     where
         V: 'static,
@@ -670,24 +599,21 @@ impl<V: VertexInput> MeshRenderer<V> {
             model: self.model,
             target: self.pipeline_target,
             snapshot,
+            bindless,
         };
-        let [irrmap, prefmap, brdf_lut] = lighting;
         // SAFETY: The caller validates the draws, prepared resources, and recording context.
-        unsafe { resources.record(engine, recording, submeshes, irrmap, prefmap, brdf_lut) }
+        unsafe { resources.record(engine, recording, submeshes, lighting, bound_table) }
     }
 }
 
+#[cfg(feature = "scene")]
 impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     fn bind_draw_pipeline(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, key: MeshPipelineVariant,
         snapshot: Option<&OpaqueSnapshot>,
     ) -> VulkanResult<()> {
         if let Some(snapshot) = snapshot {
-            let pipeline = engine
-                .mesh_pipelines
-                .lock()
-                .unwrap()
-                .get_pipeline::<V>(engine, self.target, key, true)?;
+            let pipeline = engine.mesh_pipelines.lock().unwrap().get_pipeline::<V>(engine, self.target, key, true)?;
             recording.bind_pipeline(&pipeline)?;
             // SAFETY: The frame retains this snapshot and its descriptor pool. Both
             // pipeline layouts share the same object/material sets and push constants.
@@ -698,12 +624,13 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     }
 
     /// # Safety
-    /// The draws must satisfy the mesh renderer's safety contract. The resources must be
-    /// prepared for this frame and the guard must be recording on the supplied engine.
+    /// The draws must reference valid geometry and bindless material records. The resources
+    /// must be prepared for this frame and the guard must be recording on the supplied engine.
     unsafe fn record<'a>(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
-        irrmap: &Texture, prefmap: &Texture, brdf_lut: &Texture,
+        lighting: [&Texture; 3], bound_table: &mut Option<vk::DescriptorSet>,
     ) -> VulkanResult<()> {
+        let [irrmap, prefmap, brdf_lut] = lighting;
         let mut submeshes = submeshes.into_iter().peekable();
         let Some(first) = submeshes.peek() else {
             return Ok(());
@@ -757,6 +684,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                 .extra_uv_buffer
                 .as_deref()
                 .map_or(light_buffer_info, VkBuffer::descriptor);
+            let material_buffer_info = self.bindless.records.descriptor();
             recording.push_descriptor_set(
                 0,
                 &[
@@ -784,8 +712,16 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                         .dst_binding(5)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(slice::from_ref(&extra_uv_buffer_info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(6)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(slice::from_ref(&material_buffer_info)),
                 ],
             )?;
+            if *bound_table != Some(self.bindless.set) {
+                recording.bind_descriptor_sets(1, slice::from_ref(&self.bindless.set), &[])?;
+                *bound_table = Some(self.bindless.set);
+            }
             let mut current_cull_mode = None;
             for submesh in submeshes {
                 let snapshot = snapshot_for_draw(submesh);
@@ -799,7 +735,6 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                     self.device.cmd_set_cull_mode(cmd_buffer, cull_mode);
                     current_cull_mode = Some(cull_mode);
                 }
-                recording.bind_descriptor_sets(1, slice::from_ref(&submesh.descriptor), &[])?;
                 if let Some(snapshot) = snapshot {
                     let material = MaterialData {
                         transmission_lod_bias: snapshot.lod_bias(),
@@ -824,6 +759,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     }
 }
 
+#[cfg(feature = "scene")]
 impl<V: VertexInput> MeshRenderer<V> {
     fn calc_uniforms(&self, engine: &VulkanEngine) -> ObjectUniforms {
         let linear_model = Mat3::from(self.model.matrix3);
@@ -864,19 +800,20 @@ impl<V: VertexInput> MeshRenderer<V> {
             ));
         }
         if self.pipeline_target != target {
-            self.pipelines = engine
-                .mesh_pipelines
-                .lock()
-                .unwrap()
-                .get_pipelines::<V>(engine, target, self.pipelines.keys().copied())?;
+            self.pipelines = engine.mesh_pipelines.lock().unwrap().get_pipelines::<V>(
+                engine,
+                target,
+                self.pipelines.keys().copied(),
+                )?;
             self.pipeline_target = target;
         }
         Ok(())
     }
 }
 
+#[cfg(feature = "scene")]
 #[derive(Debug, Clone, Copy)]
-pub struct MeshRenderData {
+pub(crate) struct MeshRenderData {
     pub index_offset: u32,
     pub index_count: u32,
     pub vertex_offset: u32,
@@ -884,10 +821,10 @@ pub struct MeshRenderData {
     pub shading: MeshShading,
     pub alpha_mode: MeshAlphaMode,
     pub has_vertex_pbr: bool,
-    pub descriptor: vk::DescriptorSet,
     pub material_data: MaterialData,
 }
 
+#[cfg(feature = "scene")]
 impl MeshRenderData {
     pub(crate) fn uses_scene_transmission(&self) -> bool {
         self.shading == MeshShading::Pbr && self.material_data.transmission_factor > 0.0
@@ -1016,6 +953,7 @@ impl Default for LightData {
     }
 }
 
+#[cfg(feature = "scene")]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 struct ObjectUniforms {

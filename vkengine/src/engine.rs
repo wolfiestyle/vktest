@@ -3,7 +3,9 @@ use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, ImageData, MappedMemory, TimelineSemaphore, VkBuffer, VulkanDevice};
 use crate::instance::{DeviceSelection, VULKAN_VERSION, VkVersion};
 use crate::pipeline::{GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline};
-use crate::renderer::{LightData, MeshPipelineCache};
+use crate::renderer::LightData;
+#[cfg(feature = "scene")]
+use crate::renderer::MeshPipelineCache;
 use crate::swapchain::Swapchain;
 use crate::texture::Texture;
 use crate::types::{ErrorDescription, VkError, VulkanResult};
@@ -12,7 +14,9 @@ use ash::vk;
 use glam::{Mat4, UVec2};
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "scene")]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod compute;
@@ -75,10 +79,11 @@ pub struct VulkanEngine {
     frame_state: Vec<FrameState>,
     current_frame: u64,
     default_texture: Texture,
-    default_normalmap: Texture,
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
+    #[cfg(feature = "scene")]
     pub(crate) mesh_pipelines: Mutex<MeshPipelineCache>,
-    pbr_desc_layout: VkOwned<vk::DescriptorSetLayout>,
+    #[cfg(feature = "scene")]
+    pub(crate) bindless_materials: Arc<crate::scene::bindless::TextureTable>,
     pub(crate) transmission_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     prev_frame_time: Instant,
     last_frame_time: Instant,
@@ -154,6 +159,7 @@ impl VulkanEngine {
             Some(vk::Filter::NEAREST.into()),
             Default::default(),
         )?;
+        #[cfg(feature = "scene")]
         let default_normalmap = Texture::new(
             &device,
             UVec2::ONE,
@@ -167,7 +173,8 @@ impl VulkanEngine {
         let info = vk::PipelineCacheCreateInfo::default();
         // SAFETY: An empty cache has no initial-data pointer or external handles.
         let pipeline_cache = unsafe { info.create_owned(&device) }?;
-        let image_desc_layout = Self::pbr_descriptor_layout(&device)?;
+        #[cfg(feature = "scene")]
+        let bindless_materials = crate::scene::bindless::TextureTable::new(&device, [&default_texture, &default_normalmap])?;
         let transmission_desc_layout = OpaqueSnapshot::create_layout(&device)?;
 
         let camera = Camera::default();
@@ -192,10 +199,11 @@ impl VulkanEngine {
             frame_state,
             current_frame: 0,
             default_texture,
-            default_normalmap,
             pipeline_cache,
+            #[cfg(feature = "scene")]
             mesh_pipelines: Default::default(),
-            pbr_desc_layout: image_desc_layout,
+            #[cfg(feature = "scene")]
+            bindless_materials,
             transmission_desc_layout,
             prev_frame_time: now,
             last_frame_time: now,
@@ -209,67 +217,6 @@ impl VulkanEngine {
             uploaded_light_count: 0,
             light_buffer,
         })
-    }
-
-    fn pbr_descriptor_layout(device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<vk::DescriptorSetLayout>> {
-        let bindings = [
-            // color
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            // metallic roughness
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            // normal
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            // emissive
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(3)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            // occlusion
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(4)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(5)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::VERTEX),
-            // transmission
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(6)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            // volume thickness
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(7)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-        ];
-        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        // SAFETY: The binding slice contains distinct binding numbers and no immutable sampler pointers.
-        let mut desc_layout = unsafe { info.create_owned(device) }?;
-        desc_layout.set_debug_name("PBR desc layout");
-        Ok(desc_layout)
-    }
-
-    pub fn pbr_desc_layout(&self) -> vk::DescriptorSetLayout {
-        *self.pbr_desc_layout
     }
 
     #[inline]
@@ -287,11 +234,6 @@ impl VulkanEngine {
         &self.default_texture
     }
 
-    /// The engine's shared flat tangent-space normal map.
-    pub fn default_normalmap(&self) -> &Texture {
-        &self.default_normalmap
-    }
-
     /// Access the current target for a late draw. Prepare the frame first if it may need recreation.
     pub fn overlay_context(&self) -> OverlayContext<'_> {
         self.draw_context(GraphicsPipelineTarget::from_engine(self))
@@ -307,6 +249,7 @@ impl VulkanEngine {
     }
 
     /// Number of mesh pipeline variants currently cached across render targets.
+    #[cfg(feature = "scene")]
     pub fn cached_mesh_pipeline_count(&self) -> usize {
         self.mesh_pipelines.lock().unwrap().len()
     }
@@ -487,72 +430,6 @@ impl VulkanEngine {
             Some(vk::SamplerAddressMode::CLAMP_TO_EDGE.into()),
             Default::default(),
         )
-    }
-
-    /// Writes the PBR material bindings, using engine defaults for omitted textures.
-    ///
-    /// # Safety
-    /// `descriptor` must be a live set allocated on this device with the layout returned by
-    /// `pbr_desc_layout`. The caller must synchronize host access to the set, ensure no pending
-    /// GPU work uses it, and account for any recorded command buffers invalidated by the update.
-    ///
-    /// Each supplied image descriptor must contain a valid sampled view and compatible sampler
-    /// from this device. The image subresources must be in the specified layout when accessed.
-    /// `transforms` must describe a live uniform buffer from this device with a valid,
-    /// aligned offset and range for the UV transforms. Keep the set, its pool, and all referenced
-    /// resources, including any engine defaults, valid through GPU completion.
-    #[cfg(feature = "scene")]
-    pub(crate) unsafe fn write_pbr_descriptors(
-        &self, descriptor: vk::DescriptorSet, images: [Option<&vk::DescriptorImageInfo>; 7], transforms: &vk::DescriptorBufferInfo,
-    ) {
-        let [color, metal_rough, normal, emissive, occlusion, transmission, thickness] = images;
-        let desc_writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(slice::from_ref(color.unwrap_or(&self.default_texture.info))),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(slice::from_ref(metal_rough.unwrap_or(&self.default_texture.info))),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(slice::from_ref(normal.unwrap_or(&self.default_normalmap.info))),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(3)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(slice::from_ref(emissive.unwrap_or(&self.default_texture.info))),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(4)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(slice::from_ref(occlusion.unwrap_or(&self.default_texture.info))),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(5)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(slice::from_ref(transforms)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(6)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(slice::from_ref(transmission.unwrap_or(&self.default_texture.info))),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor)
-                .dst_binding(7)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(slice::from_ref(thickness.unwrap_or(&self.default_texture.info))),
-        ];
-        // SAFETY: The caller supplies valid handles and exclusive access to the set.
-        // The writes borrow the descriptor info for the duration of the update.
-        unsafe {
-            self.device.update_descriptor_sets(&desc_writes, &[]);
-        }
     }
 
     fn record_primary_command_buffer(

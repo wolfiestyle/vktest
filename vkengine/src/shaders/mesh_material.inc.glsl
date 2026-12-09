@@ -18,7 +18,33 @@ layout(push_constant) uniform PushConstants {
     float transmission_lod_bias;
     float ior;
     float thickness_factor;
+    uint material_index;
 } material;
+
+struct UvTransform {
+    vec4 u;
+    vec4 v;
+};
+
+struct MeshUvTransforms {
+    UvTransform base_color;
+    UvTransform metallic_roughness;
+    UvTransform normal;
+    UvTransform emissive;
+    UvTransform occlusion;
+    UvTransform transmission;
+    UvTransform thickness;
+};
+
+struct BindlessMaterial {
+    MeshUvTransforms transforms;
+    uint image_indices[8];
+    uint sampler_indices[8];
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer BindlessMaterials {
+    BindlessMaterial bindless_materials[];
+};
 
 bool normalMapEnabled() {
     return (material.shading_flags & DISABLE_NORMAL_MAP) == 0u;

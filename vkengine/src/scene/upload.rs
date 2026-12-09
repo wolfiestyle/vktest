@@ -238,8 +238,10 @@ fn upload_mesh(
         .iter()
         .map(|primitive| {
             let material = primitive.material.map_or(default, |id| &data.materials[id.0]);
-            let descriptor = resources.material_desc[primitive.material.map_or(0, |id| id.0 + 1)];
-            let mut draw = resolve_draw(primitive, material, descriptor)?;
+            let material_index = primitive.material.map_or(0, |id| id.0 + 1);
+            let mut draw = resolve_draw(primitive, material)?;
+            // The bindless material buffer size was validated against maxStorageBufferRange.
+            draw.material_data._reserved[0] = material_index as u32;
             offsets.rebase(&mut draw)?;
             if material
                 .normal_texture
@@ -258,9 +260,7 @@ fn upload_mesh(
     }))
 }
 
-pub(crate) fn resolve_draw(
-    primitive: &MeshPrimitive, material: &MaterialDesc, descriptor: vk::DescriptorSet,
-) -> VulkanResult<MeshRenderData> {
+pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -> VulkanResult<MeshRenderData> {
     let topology = match primitive.topology {
         PrimitiveTopology::Points => vk::PrimitiveTopology::POINT_LIST,
         PrimitiveTopology::Lines => vk::PrimitiveTopology::LINE_LIST,
@@ -289,12 +289,11 @@ pub(crate) fn resolve_draw(
         shading,
         has_vertex_pbr: primitive.has_vertex_pbr,
         alpha_mode: material.alpha_mode,
-        descriptor,
         material_data,
     })
 }
 
-pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<ModelResources> {
+pub(super) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<ModelResources> {
     let mut usage = vec![[false; 2]; data.textures.len()];
     for material in &data.materials {
         for (texture, srgb) in material
@@ -352,15 +351,13 @@ pub(crate) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
     let default = MaterialDesc::default();
     let bindings: Vec<_> = std::iter::once(&default)
         .chain(&data.materials)
-        .enumerate()
-        .map(|(index, material)| {
+        .map(|material| {
             let slots = material.texture_bindings();
             let mut textures = slots.map(|binding| binding.and_then(|binding| texture_ids[binding.texture.0]));
             if slots[0].is_some() && textures[0].is_none() {
                 textures[0] = checkerboard;
             }
             MaterialBindings {
-                name: material.name.as_deref().unwrap_or(if index == 0 { "default" } else { "" }),
                 uv_transforms: MaterialUvTransforms::from_affines(
                     slots.map(|binding| binding.map_or(Affine2::IDENTITY, |binding| binding.transform)),
                 ),
@@ -709,7 +706,7 @@ fn upload_missing_base_color(engine: &VulkanEngine) -> VulkanResult<Texture> {
 mod tests {
     use super::*;
     use crate::MeshAlphaMode;
-    use crate::model::{PrimitiveUvs, TextureBinding, TextureUploadOptions};
+    use crate::model::{PrimitiveUvs, TextureBinding};
 
     #[test]
     fn packs_mesh_geometry_and_rebases_draws() -> VulkanResult<()> {
@@ -750,7 +747,7 @@ mod tests {
             ..Default::default()
         };
         model.validate()?;
-        let mut draw = resolve_draw(&primitive, &MaterialDesc::default(), vk::DescriptorSet::null())?;
+        let mut draw = resolve_draw(&primitive, &MaterialDesc::default())?;
         let packed = PackedGeometry::new(&model.meshes, 56)?;
         assert!(packed.shared_extra_uvs);
         assert!(matches!(packed.indices, Indices::U32(ref indices) if indices == &[0, 2, 1, 0, 0, 1, 2]));
@@ -768,7 +765,7 @@ mod tests {
         let local = PackedGeometry::new(&model.meshes, 32)?;
         assert!(!local.shared_extra_uvs);
         assert!(local.extra_uvs.is_empty());
-        let mut draw = resolve_draw(&primitive, &MaterialDesc::default(), vk::DescriptorSet::null())?;
+        let mut draw = resolve_draw(&primitive, &MaterialDesc::default())?;
         local.offsets[2].rebase(&mut draw)?;
         assert_eq!(draw.material_data.extra_uv_base_vertex, 4);
         assert_eq!(draw.material_data.extra_uv_offset, 1);
@@ -787,6 +784,7 @@ mod tests {
     #[ignore = "requires a Vulkan device, validation layers and a window system"]
     #[allow(deprecated)]
     fn native_textures_share_an_image_with_independent_samplers() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::model::TextureUploadOptions;
         #[cfg(target_os = "windows")]
         use winit::platform::windows::EventLoopBuilderExtWindows as _;
         #[cfg(target_os = "linux")]
@@ -837,7 +835,7 @@ mod tests {
         };
         model.validate()?;
         let resources = upload_materials(&engine, &model)?;
-        let [first, second, mipmapped] = resources.textures.as_slice() else {
+        let [first, second, mipmapped] = resources._textures.as_slice() else {
             panic!("expected three texture entries");
         };
         assert_eq!(first.image().handle(), second.image().handle());
@@ -846,6 +844,54 @@ mod tests {
         assert_eq!(first.image().props().mip_levels, 1);
         assert_eq!(mipmapped.image().props().mip_levels, 2);
         assert_ne!(first.image().handle(), mipmapped.image().handle());
+
+        #[cfg(feature = "gltf")]
+        check_gltf_texture_variants(&engine)?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "gltf", feature = "winit", any(target_os = "windows", target_os = "linux")))]
+    fn check_gltf_texture_variants(engine: &VulkanEngine) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::gltf::import::{GltfData, ImageData};
+
+        let mut gltf = GltfData::from_memory(
+            br#"{
+                "asset":{"version":"2.0"},
+                "images":[{"uri":"data:application/octet-stream;base64,AA=="}],
+                "samplers":[{"minFilter":9729},{"minFilter":9729,"wrapS":33071},{"minFilter":9987}],
+                "textures":[{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":0,"sampler":2},{"source":0,"sampler":0}],
+                "materials":[{
+                    "pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":3}},
+                    "emissiveTexture":{"index":1}
+                },{
+                    "pbrMetallicRoughness":{"baseColorTexture":{"index":2}}
+                }]
+            }"#,
+        )?;
+        gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?)?;
+        let [base_color, emissive, mipmapped, linear] = resources._textures.as_slice() else {
+            panic!("expected four texture entries")
+        };
+        assert_eq!(base_color.image().handle(), emissive.image().handle());
+        assert_eq!(base_color.info().image_view, emissive.info().image_view);
+        assert_ne!(base_color.info().sampler, emissive.info().sampler);
+        assert_ne!(base_color.image().handle(), mipmapped.image().handle());
+        assert_eq!(mipmapped.image().props().mip_levels, 3);
+        assert_ne!(base_color.image().handle(), linear.image().handle());
+        assert_ne!(base_color.image().props().format, linear.image().props().format);
+
+        let mut gltf = GltfData::from_memory(
+            br#"{
+                "asset":{"version":"2.0"},
+                "extensionsUsed":["KHR_texture_basisu"],
+                "images":[{"uri":"data:image/ktx2;base64,AQID"},{"uri":"data:application/octet-stream;base64,AA=="}],
+                "textures":[{"source":1,"extensions":{"KHR_texture_basisu":{"source":0}}}]
+            }"#,
+        )?;
+        gltf.images[1].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?)?;
+        assert_eq!(resources._textures[0].image().props().width, 4);
         Ok(())
     }
 
@@ -1003,7 +1049,7 @@ mod tests {
             }),
             ..MaterialDesc::default()
         };
-        let draw = resolve_draw(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+        let draw = resolve_draw(&primitive, &material).unwrap();
         assert_eq!((draw.index_offset, draw.index_count, draw.vertex_offset), (12, 6, 4));
         assert_eq!(draw.shading, MeshShading::Pbr);
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
@@ -1021,13 +1067,13 @@ mod tests {
             transmission_factor: 0.75,
             ..material
         };
-        let draw = resolve_draw(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+        let draw = resolve_draw(&primitive, &material).unwrap();
         assert!(!draw.material_data.shading_flags.disable_normal_map());
         assert!(draw.uses_scene_transmission());
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
 
         primitive.has_normals = false;
-        let draw = resolve_draw(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+        let draw = resolve_draw(&primitive, &material).unwrap();
         assert_eq!(draw.shading, MeshShading::Unlit);
         assert!(!draw.uses_scene_transmission());
         assert!(draw.material_data.shading_flags.disable_normal_map());

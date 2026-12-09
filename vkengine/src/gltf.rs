@@ -5,16 +5,15 @@ use crate::model::{
     PrimitiveUvs, SceneData, TextureBinding, TextureData, TextureFormatSelection, TextureId, TextureImage, TextureMipSelection,
     TexturePixels, TextureSource, TextureUploadOptions, Vertex as ModelVertex,
 };
-use crate::renderer::MeshGeometry;
-use crate::scene::upload::{resolve_draw, upload_materials, upload_texture};
+use crate::scene::upload::upload_texture;
 use crate::scene::{ModelId, SceneModel, SceneRenderer};
 use crate::texture::decoded_pixels;
 use crate::{
-    Camera, LightData, MaterialData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading, PackedUvSets, SamplerOptions, Texture,
+    Camera, LightData, MaterialData, MeshAlphaMode, MeshShading, PackedUvSets, SamplerOptions, Texture,
     TextureOptions, VkError, VulkanEngine, VulkanResult,
 };
 use ash::vk;
-use glam::{Affine3A, Vec3};
+use glam::Vec3;
 use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets, Vertex};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -22,7 +21,7 @@ use std::path::Path;
 
 pub use crate::model::GltfImagePolicy;
 pub use crate::scene::{
-    BlendRenderer as GltfBlendRenderer, ModelResources, Scene as GltfScene, SceneMesh as GltfMesh, SceneModel as GltfModel,
+    BlendRenderer as GltfBlendRenderer, Scene as GltfScene, SceneMesh as GltfMesh, SceneModel as GltfModel,
 };
 pub use gltf_import as import;
 
@@ -241,18 +240,6 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
     })
 }
 
-impl MeshRenderer<Vertex> {
-    /// Upload a glTF mesh and create the pipelines required by its resolved draws.
-    pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A, draws: &[MeshRenderData]) -> VulkanResult<Self> {
-        let device = engine.device();
-        let geometry = match &mesh.indices {
-            Indices::U16(indices) => MeshGeometry::upload(device, &mesh.vertices, indices, &mesh.extra_uvs, &mesh.vertex_pbr)?,
-            Indices::U32(indices) => MeshGeometry::upload(device, &mesh.vertices, indices, &mesh.extra_uvs, &mesh.vertex_pbr)?,
-        };
-        Self::from_geometry(engine, geometry, transform, draws.iter().map(MeshRenderData::pipeline_key))
-    }
-}
-
 impl VulkanEngine {
     pub fn create_gltf_texture(&self, tex_data: &gltf_import::Texture, gltf: &GltfData) -> VulkanResult<Texture> {
         let mut images = ImagePayloads::default();
@@ -261,14 +248,6 @@ impl VulkanEngine {
             (VkError::ModelTexture { reason, .. }, Some(id)) => VkError::GltfImage { image: id.0, reason },
             (error, _) => error,
         })
-    }
-
-    pub fn create_resources_for_model(&self, gltf: &GltfData) -> VulkanResult<ModelResources> {
-        let model = convert_materials_and_textures(gltf, GltfImagePolicy::Strict)?;
-        model.validate()?;
-        let mut resources = upload_materials(self, &model)?;
-        resources.hide_additional_textures(gltf.textures.len());
-        Ok(resources)
     }
 }
 
@@ -630,16 +609,6 @@ impl LightData {
     }
 }
 
-impl MeshRenderData {
-    pub fn from_gltf(
-        prims: &gltf_import::Primitives, material: &gltf_import::Material, descriptor: vk::DescriptorSet,
-    ) -> VulkanResult<Self> {
-        let primitive = convert_primitive(prims)?;
-        let material = convert_material(material, |index, _| TextureId(index));
-        resolve_draw(&primitive, &material, descriptor)
-    }
-}
-
 impl MaterialData {
     /// Build draw constants from a shared glTF material and the primitive's local UV selectors.
     pub fn from_gltf(material: &gltf_import::Material, uv_sets: TextureUvSets) -> VulkanResult<Self> {
@@ -658,8 +627,16 @@ impl MaterialData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MeshRenderData;
     use crate::renderer::MeshPipelineVariant;
+    use crate::scene::upload::resolve_draw;
     use gltf_import::{BoundingBox, GltfData, Primitives, TextureInfo, VertexAttribs};
+
+    fn resolve_gltf_draw(prims: &gltf_import::Primitives, material: &gltf_import::Material) -> VulkanResult<MeshRenderData> {
+        let primitive = convert_primitive(prims)?;
+        let material = convert_material(material, |index, _| TextureId(index));
+        resolve_draw(&primitive, &material)
+    }
 
     const ZERO_BOUNDS: BoundingBox = BoundingBox {
         min: [0.0; 3],
@@ -703,7 +680,7 @@ mod tests {
             let mesh = &model.meshes[0];
             assert_eq!(mesh.primitives[1].vertices, mesh.primitives[2].vertices);
             for (i, primitive) in mesh.primitives.iter().enumerate() {
-                let draw = resolve_draw(primitive, &MaterialDesc::default(), vk::DescriptorSet::null()).unwrap();
+                let draw = resolve_draw(primitive, &MaterialDesc::default()).unwrap();
                 assert_eq!(draw.pipeline_key().vertex_pbr, vertex_pbr && i != 0);
             }
             if vertex_pbr {
@@ -900,7 +877,7 @@ mod tests {
             material.alpha_mode = mode;
             for (factor, blended) in [(0.75, true), (0.0, expected_blending_at_zero)] {
                 material.transmission_factor = factor;
-                let draw = resolve_draw(primitive, &material, vk::DescriptorSet::null()).unwrap();
+                let draw = resolve_draw(primitive, &material).unwrap();
                 assert_eq!(
                     draw.pipeline_key(),
                     MeshPipelineVariant {
@@ -965,7 +942,7 @@ mod tests {
         for (material, (mode, cutoff, cull_mode)) in document.materials.iter().zip(expected) {
             for (unlit, shading) in [(false, MeshShading::Pbr), (true, MeshShading::Unlit)] {
                 let material = Material { unlit, ..material.clone() };
-                let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+                let draw = resolve_gltf_draw(&primitive, &material).unwrap();
                 assert_eq!(
                     draw.pipeline_key(),
                     MeshPipelineVariant {
@@ -1019,7 +996,7 @@ mod tests {
                     extra_uv_count: 0,
                     has_vertex_pbr: false,
                 };
-                let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+                let draw = resolve_gltf_draw(&primitive, &material).unwrap();
                 assert_eq!(
                     draw.pipeline_key(),
                     MeshPipelineVariant {
@@ -1076,7 +1053,7 @@ mod tests {
                 extra_uv_count: 0,
                 has_vertex_pbr: false,
             };
-            let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null()).unwrap();
+            let draw = resolve_gltf_draw(&primitive, material).unwrap();
             assert_eq!(
                 draw.pipeline_key(),
                 MeshPipelineVariant {
@@ -1117,7 +1094,7 @@ mod tests {
                 unlit,
                 ..Material::DEFAULT
             };
-            let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
+            let draw = resolve_gltf_draw(&primitive, &material).unwrap();
             assert_eq!(draw.shading, MeshShading::Unlit);
             let data = draw.material_data;
             assert_eq!(data.uv_sets.base_color(), 2);

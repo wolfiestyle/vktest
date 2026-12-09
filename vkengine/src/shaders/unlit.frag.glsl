@@ -1,13 +1,10 @@
 #version 450
+#extension GL_EXT_nonuniform_qualifier : require
 #include "mesh_fragment.inc.glsl"
 #include "srgb.inc.glsl"
 #include "tonemap.inc.glsl"
 
 layout(constant_id = 0) const bool targetIsSrgb = true;
-
-layout(set = 1, binding = 0) uniform sampler2D texColor;
-layout(set = 1, binding = 1) uniform sampler2D texMetalRough;
-layout(set = 1, binding = 3) uniform sampler2D texEmissive;
 
 layout(location = 0) in FragIn {
     vec4 Color;

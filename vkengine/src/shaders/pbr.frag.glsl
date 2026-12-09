@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_nonuniform_qualifier : require
 #include "pbr.inc.glsl"
 #include "tonemap.inc.glsl"
 
@@ -30,14 +31,7 @@ layout(set = 0, binding = 4) uniform sampler2D BRDF_lut;
 
 #ifdef SCENE_TRANSMISSION
 layout(set = 2, binding = 0) uniform sampler2D opaqueScene;
-layout(set = 1, binding = 7) uniform sampler2D texThickness;
 #endif
-
-layout(set = 1, binding = 0) uniform sampler2D texColor;
-layout(set = 1, binding = 1) uniform sampler2D texMetalRough;
-layout(set = 1, binding = 2) uniform sampler2D texNormal;
-layout(set = 1, binding = 3) uniform sampler2D texEmissive;
-layout(set = 1, binding = 4) uniform sampler2D texOcclusion;
 
 #include "mesh_fragment.inc.glsl"
 

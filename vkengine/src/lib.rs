@@ -27,8 +27,12 @@ pub use engine::{
 pub use format::FormatInfo;
 pub use instance::{DeviceInfo, DeviceSelection, DeviceType};
 pub use pipeline::{ComputePipelineBuilder, GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline, PipelineMode, Shader};
+#[cfg(feature = "scene")]
+pub(crate) use renderer::MeshRenderData;
+#[cfg(feature = "scene")]
+pub use renderer::MeshRenderer;
 pub use renderer::{
-    LightData, LightType, MaterialData, MaterialShadingFlags, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading,
+    LightData, LightType, MaterialData, MaterialShadingFlags, MeshAlphaMode, MeshShading,
     PackedExtensionUvSets, PackedUvSets, SkyboxRenderer,
 };
 pub use texture::{Texture, TextureOptions};

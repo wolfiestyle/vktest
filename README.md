@@ -4,7 +4,10 @@ This is me basically following Vulkan tutorials and trying to fit it's semantics
 into the Rust type system.
 This might become a full blown 3D engine someday, maybe.
 
-Requires Vulkan 1.3 and a device with `VK_KHR_push_descriptor`.
+Requires Vulkan 1.3, `VK_KHR_push_descriptor`, and bindless material support.
+The device must support `shaderSampledImageArrayDynamicIndexing`,
+`runtimeDescriptorArray`, `descriptorBindingSampledImageUpdateAfterBind`,
+`descriptorBindingPartiallyBound`, and `descriptorBindingUpdateUnusedWhilePending`.
 
 Run `cargo run -p vktest` to open an empty scene with a generated daylight sky.
 Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR
@@ -18,6 +21,20 @@ skybox. A failed load leaves the current asset in place. Choose **Open files…*
 in the control panel to use your desktop's file picker, including on native
 Wayland. On Linux and BSD, the picker uses the desktop file chooser portal
 and can fall back to Zenity.
+
+## Known limitations
+
+All loaded models share one fixed-size bindless texture table. Its capacity
+depends on the GPU and driver. For example, the current layout on an Apple M4
+Pro with MoltenVK 1.4.2 has 1,060 sampled-image slots and 151 sampler slots,
+including slots reserved for default textures. A model load fails if its
+textures or new samplers exceed the available slots. The table has a fixed
+capacity for the lifetime of the renderer.
+
+Slots are reusable once the model is unloaded and all references to its
+materials are released. Mesh instances placed in other scenes still render
+after the source model is unloaded, so they keep the source model's material
+allocation alive. In-flight draws also retain the resources they use.
 
 ## Repeatable profiling runs
 
@@ -80,8 +97,8 @@ let model = GltfModel::from_file(&engine, "model.glb")?;
 ```
 
 The model exposes renderable meshes, cameras, and lights per scene, along with the
-document's default scene index when present. Use `MeshRenderer::from_gltf` to
-upload an individual imported mesh.
+document's default scene index when present. Use `SceneRenderer::place_mesh`
+to place an individual mesh from an uploaded model.
 
 Use `default-features = false` for a base engine build without glTF, Basis Universal, or KTX2 dependencies.
 With the `gltf` feature, use `SceneRenderer::load_gltf_with_image_policy` and

@@ -1,118 +1,102 @@
+use super::bindless::{TextureSlot, TextureSlots};
 use crate::model::TextureId;
-use crate::renderer::MaterialUvTransforms;
-use crate::{CreateFromInfo, Texture, VkBuffer, VkError, VkOwned, VulkanEngine, VulkanResult};
+use crate::renderer::{BindlessDraw, MaterialUvTransforms};
+use crate::{Texture, VkBuffer, VkError, VulkanEngine, VulkanResult};
 use ash::vk;
+use std::sync::Arc;
+use bytemuck::{Pod, Zeroable};
 use std::collections::HashSet;
 
 /// GPU resources backing an uploaded model's material bindings.
-pub struct ModelResources {
-    desc_pool: VkOwned<vk::DescriptorPool>,
-    _uv_transforms: VkBuffer,
-    _default_textures: [std::sync::Arc<crate::texture::TextureStorage>; 2],
-    _additional_textures: Vec<Texture>,
+pub(super) struct ModelResources {
+    slots: TextureSlots,
+    records: VkBuffer,
     missing_textures: HashSet<TextureId>,
-    pub textures: Vec<Texture>,
-    pub material_desc: Vec<vk::DescriptorSet>,
+    pub(super) _textures: Vec<Texture>,
 }
 
-pub(crate) struct MaterialBindings<'a> {
-    pub name: &'a str,
+// Matches BindlessMaterial in mesh_material.inc.glsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BindlessMaterial {
+    uv_transforms: MaterialUvTransforms,
+    image_indices: [u32; 8],
+    sampler_indices: [u32; 8],
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(BindlessMaterial, image_indices) == 224);
+    assert!(std::mem::offset_of!(BindlessMaterial, sampler_indices) == 256);
+    assert!(size_of::<BindlessMaterial>() == 288);
+};
+
+pub(super) struct MaterialBindings {
     pub uv_transforms: MaterialUvTransforms,
     pub textures: [Option<TextureId>; 7],
 }
 
 impl ModelResources {
-    pub(crate) fn new(
-        engine: &VulkanEngine, textures: Vec<Texture>, bindings: &[MaterialBindings<'_>], missing_textures: HashSet<TextureId>,
+    pub(super) fn new(
+        engine: &VulkanEngine, textures: Vec<Texture>, bindings: &[MaterialBindings], missing_textures: HashSet<TextureId>,
     ) -> VulkanResult<Self> {
-        let device = engine.device();
-        let count = u32::try_from(bindings.len())
-            .map_err(|_| VkError::invalid_argument("model material upload", "bindings", "too many model materials"))?;
-        let image_count = count.checked_mul(7).ok_or(VkError::invalid_argument(
-            "model material upload",
-            "bindings",
-            "too many model material texture bindings",
-        ))?;
-        let pool_sizes = [
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: image_count,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: count,
-            },
-        ];
-        let info = vk::DescriptorPoolCreateInfo::default().max_sets(count).pool_sizes(&pool_sizes);
-        // SAFETY: The local pool sizes cover every binding of every material set.
-        let mut desc_pool = unsafe { info.create_owned(device) }?;
-        desc_pool.set_debug_name("Model materials pool");
-        let layouts = vec![engine.pbr_desc_layout(); bindings.len()];
-        // SAFETY: The layouts belong to the same device and the fresh pool is exclusively accessed.
-        let material_desc = unsafe { desc_pool.allocate_sets(&layouts) }?;
-
-        let transform_size = size_of::<MaterialUvTransforms>() as vk::DeviceSize;
-        let stride = transform_size.next_multiple_of(device.dev_info().min_uniform_buffer_offset_alignment);
-        let buffer_size = stride.checked_mul(u64::from(count)).ok_or(VkError::invalid_argument(
-            "model material upload",
-            "bindings",
-            "model material UV buffer is too large",
-        ))?;
-        let stride_bytes = usize::try_from(stride)
-            .map_err(|_| VkError::invalid_argument("model material upload", "bindings", "model material UV buffer is too large"))?;
-        if usize::try_from(buffer_size).is_err() {
+        let table = &engine.bindless_materials;
+        if bindings.len() > engine.device().dev_info().max_storage_buffer_range as usize / size_of::<BindlessMaterial>() {
             return Err(VkError::invalid_argument(
                 "model material upload",
                 "bindings",
-                "model material UV buffer is too large",
+                "bindless material records exceed maxStorageBufferRange",
             ));
         }
-        let mut uv_transforms = device.allocate_cpu_buffer(buffer_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        {
-            let mut mapped = uv_transforms.map()?;
-            for (index, binding) in bindings.iter().enumerate() {
-                mapped.write_bytes(bytemuck::bytes_of(&binding.uv_transforms), index * stride_bytes);
+        let mut indices = vec![None; textures.len()];
+        let mut images = Vec::new();
+        for id in bindings.iter().flat_map(|binding| binding.textures.into_iter().flatten()) {
+            if indices[id.0].is_none() {
+                indices[id.0] = Some(images.len());
+                images.push(textures[id.0].info());
             }
         }
-        for (index, (binding, &descriptor)) in bindings.iter().zip(&material_desc).enumerate() {
-            let transform_info = vk::DescriptorBufferInfo {
-                buffer: uv_transforms.handle(),
-                offset: index as u64 * stride,
-                range: transform_size,
-            };
-            let images = binding.textures.map(|id| id.map(|id| &textures[id.0].info));
-            // SAFETY: This set was allocated above with the engine's PBR layout and has
-            // never been bound. Model upload creates these sampled textures and their
-            // samplers on this device. This owner retains the pool, textures, defaults,
-            // and uniform buffer. Its aligned stride keeps each uniform range in bounds.
-            unsafe { engine.write_pbr_descriptors(descriptor, images, &transform_info) };
-            device.debug(|d| unsafe { d.set_object_name(descriptor, &format!("Descriptor material {}", binding.name)) });
-        }
-        Ok(Self {
-            desc_pool,
-            _uv_transforms: uv_transforms,
-            _default_textures: [engine.default_texture().storage.clone(), engine.default_normalmap().storage.clone()],
-            _additional_textures: Vec::new(),
-            missing_textures,
-            textures,
-            material_desc,
-        })
-    }
-
-    #[cfg(feature = "gltf")]
-    pub(crate) fn hide_additional_textures(&mut self, count: usize) {
-        self._additional_textures = self.textures.split_off(count);
+        // SAFETY: These textures were uploaded on this engine. ModelResources owns both
+        // the textures and the lease and is retained by recorded draws.
+        let slots = unsafe { table.allocate(&images) }?;
+        let [white, normal] = table.defaults;
+        let defaults = [white, white, normal, white, white, white, white];
+        let records = bindings
+            .iter()
+            .map(|binding| {
+                let texture_slots: [TextureSlot; 7] = std::array::from_fn(|index| {
+                    binding.textures[index].map_or(defaults[index], |id| slots.entries[indices[id.0].unwrap()])
+                });
+                let mut record = BindlessMaterial {
+                    uv_transforms: binding.uv_transforms,
+                    image_indices: [0; 8],
+                    sampler_indices: [0; 8],
+                };
+                for (index, slot) in texture_slots.into_iter().enumerate() {
+                    record.image_indices[index] = slot.image;
+                    record.sampler_indices[index] = slot.sampler;
+                }
+                record
+            })
+            .collect::<Vec<_>>();
+        let mut records = engine
+            .device()
+            .create_buffer_from_data(&records, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        records.set_debug_name("Bindless model materials");
+        Ok(Self { slots, records, missing_textures, _textures: textures })
     }
 
     pub(super) fn belongs_to(&self, engine: &VulkanEngine) -> bool {
-        std::sync::Arc::ptr_eq(self.desc_pool.device(), engine.device())
+        Arc::ptr_eq(self.slots.table.device(), engine.device())
+    }
+
+    pub(super) fn bindless_draw(&self) -> BindlessDraw<'_> {
+        BindlessDraw {
+            set: self.slots.table.set(),
+            records: &self.records,
+        }
     }
 
     pub(super) fn texture_is_missing(&self, id: TextureId) -> bool {
         self.missing_textures.contains(&id)
-    }
-
-    pub fn desc_pool(&self) -> vk::DescriptorPool {
-        *self.desc_pool
     }
 }

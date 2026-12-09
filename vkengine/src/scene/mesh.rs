@@ -1,5 +1,5 @@
-use super::ModelResources;
 use super::frustum::Frustum;
+use super::material::ModelResources;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::{MeshGeometry, MeshPipelineVariant};
@@ -143,8 +143,13 @@ impl SceneMesh {
             None => {
                 // SAFETY: There are no draw ranges or material descriptors in this payload.
                 let result = unsafe {
-                    self.renderer
-                        .render_draws(engine, target, std::iter::empty(), irrmap, prefmap, brdf_lut)
+                    self.renderer.render_draws(
+                        engine,
+                        target,
+                        std::iter::empty(),
+                        [irrmap, prefmap, brdf_lut],
+                        self.mesh.materials.bindless_draw(),
+                    )
                 };
                 if result.is_err() {
                     self.prepared_blend = None;
@@ -178,6 +183,7 @@ impl SceneMesh {
     ) -> VulkanResult<Option<DrawPayload>> {
         self.prepared_blend = None;
         self.validate_draw_source(engine)?;
+        let bindless = self.mesh.materials.bindless_draw();
         let frustum = Frustum::new(engine.view_proj * self.renderer.model);
         for (primitives, visible) in [
             (&self.mesh.opaque, &mut self.visible_opaque),
@@ -203,7 +209,10 @@ impl SceneMesh {
             let draws = self.visible_opaque.iter().map(|&index| &self.mesh.opaque[index].draw);
             // SAFETY: These immutable draws were validated at upload for this geometry and materials.
             // The source check above ties them to the current renderer and device.
-            let mut payload = unsafe { self.renderer.render_draws(engine, target, draws, irrmap, prefmap, brdf_lut) }?;
+            let mut payload = unsafe {
+                self.renderer
+                    .render_draws(engine, target, draws, [irrmap, prefmap, brdf_lut], bindless)
+            }?;
             payload.keep_alive(self.mesh.clone());
             Some(payload)
         };
@@ -328,6 +337,7 @@ impl BlendRenderer {
             let _label = engine
                 .device()
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
+            let mut bound_table = None;
             for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
                 recording.keep_alive(run[0].1.mesh.clone());
                 // SAFETY: These draws were validated at upload and each mesh passed the source
@@ -340,6 +350,8 @@ impl BlendRenderer {
                         run.iter().map(|entry| entry.2),
                         lighting,
                         snapshot.map(Arc::as_ref),
+                        run[0].1.mesh.materials.bindless_draw(),
+                        &mut bound_table,
                     )
                 }?;
             }
