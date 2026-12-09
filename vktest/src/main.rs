@@ -339,7 +339,7 @@ fn initialize_renderer<'a>(
                         }
                         Err(err) => Err(err.to_string()),
                     },
-                    Ok(DecodedAsset::Environment(image)) => match renderer.create_environment(&image, environment_options) {
+                    Ok(DecodedAsset::Environment(data)) => match renderer.create_environment_from_data(data, environment_options) {
                         Ok(loaded) => {
                             if let Some(previous) = environment {
                                 if let Err(err) = renderer.unload_environment(previous) {

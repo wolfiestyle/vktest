@@ -1,4 +1,3 @@
-use image::DynamicImage;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
@@ -6,6 +5,7 @@ use std::time::Instant;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
 use vkengine::model::ModelData;
+use vkengine::scene::EnvironmentData;
 use vkengine::{VkError, VulkanResult};
 
 #[derive(Default)]
@@ -29,7 +29,7 @@ enum LoadingIndicator {
 
 pub(crate) enum DecodedAsset {
     Model(ModelData),
-    Environment(DynamicImage),
+    Environment(EnvironmentData),
 }
 
 impl AssetLoads {
@@ -84,9 +84,7 @@ impl AssetLoads {
         let worker_path = path.clone();
         let worker = match thread::Builder::new().name("asset loader".to_owned()).spawn(move || match kind {
             AssetKind::Model => load_model(&worker_path, "interactive", image_policy).map(DecodedAsset::Model),
-            AssetKind::Environment => image::open(&worker_path)
-                .map(DecodedAsset::Environment)
-                .map_err(|source| VkError::EnvironmentImage { path: worker_path, source }),
+            AssetKind::Environment => EnvironmentData::from_file(&worker_path).map(DecodedAsset::Environment),
         }) {
             Ok(worker) => worker,
             Err(error) => return Some((path, Err(format!("Could not start the asset loader. {error}")))),

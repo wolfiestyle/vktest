@@ -10,12 +10,13 @@ default = ["scene"]
 gltf = ["dep:gltf-import", "scene"]
 gpu-markers = []
 image = ["dep:image"]
-scene = ["dep:basisu", "dep:half", "dep:ktx2", "dep:yastl", "image"]
+scene = ["dep:basisu", "dep:exr", "dep:half", "dep:ktx2", "dep:yastl", "image"]
 
 [dependencies]
 ash = { workspace = true }
 bitfield-struct = "0.13.0"
 basisu = { version = "0.1.0", optional = true }
+exr = { version = "1.74.3", optional = true }
 ktx2 = { version = "0.5", optional = true }
 half = { version = "2.7", optional = true }
 image = { workspace = true, optional = true }
