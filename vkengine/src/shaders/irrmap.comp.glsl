@@ -12,13 +12,19 @@ void main() {
     vec3 N = getCubemapDir(gl_GlobalInvocationID, imageSize(outputTex));
     mat3 TBN = computeTangentBasis(N);
 
+    // The samples cover one hemisphere and the six cube faces cover the whole sphere.
+    // Match each sample's average solid angle to the corresponding mip texel's footprint.
+    vec2 faceSize = vec2(textureSize(inputTex, 0));
+    float baseTexels = 6.0 * faceSize.x * faceSize.y;
+    float sourceLod = clamp(0.5 * log2(baseTexels / (2.0 * float(NumSamples))), 0.0, float(textureQueryLevels(inputTex) - 1));
+
     vec3 color = vec3(0.0);
     float total_weight = 0.0;
     for (uint i = 0; i < NumSamples; ++i) {
         vec2 Xi = sampleHammersley(i, NumSamples);
         vec3 L = TBN * sampleHemisphere(Xi);
         float NdotL = max(dot(N, L), 0.0);
-        color += texture(inputTex, L).rgb * NdotL;
+        color += textureLod(inputTex, L, sourceLod).rgb * NdotL;
         total_weight += NdotL;
     }
     vec3 irradiance = color / total_weight;
