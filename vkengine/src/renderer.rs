@@ -25,23 +25,25 @@ pub enum MeshShading {
 }
 
 impl MeshShading {
-    fn create_shader(self, device: &Arc<VulkanDevice>, scene_transmission: bool) -> VulkanResult<Shader> {
-        // SAFETY: Both variants use stage modules compiled from the engine shaders.
+    fn create_shader(self, device: &Arc<VulkanDevice>, scene_transmission: bool, vertex_pbr: bool) -> VulkanResult<Shader> {
+        macro_rules! pbr {
+            ($($define:ident),*) => {
+                Shader::new(
+                    device,
+                    include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl $(, D $define)*),
+                    include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl $(, D $define)*),
+                )
+            };
+        }
+        // SAFETY: All variants use stage modules compiled from the engine shaders.
         unsafe {
             match self {
-                Self::Pbr => Shader::new(
-                    device,
-                    if scene_transmission {
-                        include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl, D SCENE_TRANSMISSION)
-                    } else {
-                        include_spirv!("src/shaders/pbr.vert.glsl", vert, glsl)
-                    },
-                    if scene_transmission {
-                        include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl, D SCENE_TRANSMISSION)
-                    } else {
-                        include_spirv!("src/shaders/pbr.frag.glsl", frag, glsl)
-                    },
-                ),
+                Self::Pbr => match (scene_transmission, vertex_pbr) {
+                    (false, false) => pbr!(),
+                    (true, false) => pbr!(SCENE_TRANSMISSION),
+                    (false, true) => pbr!(VERTEX_PBR),
+                    (true, true) => pbr!(SCENE_TRANSMISSION, VERTEX_PBR),
+                },
                 Self::Unlit => Shader::new(
                     device,
                     include_spirv!("src/shaders/unlit.vert.glsl", vert, glsl),
@@ -62,7 +64,14 @@ pub enum MeshAlphaMode {
     Blend = 2,
 }
 
-type MeshPipelineVariant = (vk::PrimitiveTopology, MeshShading, MeshAlphaMode, bool);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MeshPipelineVariant {
+    pub topology: vk::PrimitiveTopology,
+    pub shading: MeshShading,
+    pub alpha_mode: MeshAlphaMode,
+    pub blend_enabled: bool,
+    pub vertex_pbr: bool,
+}
 type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -78,9 +87,7 @@ struct MeshPipelineKey {
     target: GraphicsPipelineTarget,
     variant: MeshPipelineVariant,
     scene_transmission: bool,
-    binding: u32,
-    stride: u32,
-    input_rate: vk::VertexInputRate,
+    bindings: Vec<(u32, u32, vk::VertexInputRate)>,
     attributes: Vec<MeshVertexAttribute>,
 }
 
@@ -88,7 +95,7 @@ struct MeshPipelineKey {
 pub(crate) struct MeshPipelineCache {
     // Keep pipelines alive for recorded draws, including across render target changes.
     pipelines: HashMap<MeshPipelineKey, Arc<Pipeline>>,
-    shaders: HashMap<(MeshShading, bool), Shader>,
+    shaders: HashMap<(MeshShading, bool, bool), Shader>,
     push_desc_layout: Option<VkOwned<vk::DescriptorSetLayout>>,
 }
 
@@ -119,7 +126,13 @@ impl MeshPipelineCache {
     fn get_pipeline<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant, scene_transmission: bool,
     ) -> VulkanResult<Arc<Pipeline>> {
-        let (topology, shading, alpha_mode, blend_enabled) = variant;
+        let MeshPipelineVariant {
+            topology,
+            shading,
+            alpha_mode,
+            blend_enabled,
+            vertex_pbr,
+        } = variant;
         let supported = match topology {
             vk::PrimitiveTopology::POINT_LIST
             | vk::PrimitiveTopology::LINE_LIST
@@ -136,7 +149,7 @@ impl MeshPipelineCache {
                 "unsupported mesh pipeline topology",
             ));
         }
-        let binding = V::binding_desc(0);
+        let mut bindings = vec![V::binding_desc(0)];
         let mut attributes = V::attr_desc(0);
         if shading == MeshShading::Unlit {
             // Match the input locations in mesh_vertex.inc.glsl.
@@ -148,14 +161,29 @@ impl MeshPipelineCache {
                 attribute.location == POSITION_LOCATION || (TEXCOORD_LOCATION..=COLOR_LOCATION).contains(&attribute.location)
             });
         }
+        if vertex_pbr {
+            let (format, stride) = vertex_pbr_layout(&engine.device)?;
+            bindings.push(vk::VertexInputBindingDescription {
+                binding: VERTEX_PBR_BINDING,
+                stride,
+                input_rate: vk::VertexInputRate::VERTEX,
+            });
+            attributes.push(vk::VertexInputAttributeDescription {
+                location: 6, // VERTEX_PBR_LOCATION in mesh_vertex.inc.glsl.
+                binding: VERTEX_PBR_BINDING,
+                format,
+                offset: 0,
+            });
+        }
         attributes.sort_unstable_by_key(|attribute| attribute.location);
         let key = MeshPipelineKey {
             target,
             variant,
             scene_transmission,
-            binding: binding.binding,
-            stride: binding.stride,
-            input_rate: binding.input_rate,
+            bindings: bindings
+                .iter()
+                .map(|binding| (binding.binding, binding.stride, binding.input_rate))
+                .collect(),
             attributes: attributes
                 .iter()
                 .map(|attribute| MeshVertexAttribute {
@@ -173,9 +201,9 @@ impl MeshPipelineCache {
                     Some(layout) => **layout,
                     None => **self.push_desc_layout.insert(Self::create_push_desc_layout(engine)?),
                 };
-                let shader = match self.shaders.entry((shading, scene_transmission)) {
+                let shader = match self.shaders.entry((shading, scene_transmission, vertex_pbr)) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device, scene_transmission)?),
+                    Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device, scene_transmission, vertex_pbr)?),
                 };
                 let layouts = [push_desc_layout, engine.pbr_desc_layout(), *engine.transmission_desc_layout];
                 let layout_count = if scene_transmission { 3 } else { 2 };
@@ -195,7 +223,7 @@ impl MeshPipelineCache {
                     })
                     .descriptor_layouts(&layouts[..layout_count])
                     .push_constants(&push_constants);
-                builder.binding_desc.push(binding);
+                builder.binding_desc = bindings;
                 builder.attrib_desc = attributes;
 
                 let word_size = size_of::<u32>();
@@ -278,17 +306,36 @@ impl MeshPipelineCache {
     }
 }
 
+const VERTEX_PBR_BINDING: u32 = 1;
+
+fn vertex_pbr_layout(device: &VulkanDevice) -> VulkanResult<(vk::Format, u32)> {
+    let alignment = device.dev_info().vertex_input_stride_alignment;
+    for (format, size) in [(vk::Format::R8G8_UNORM, 2u32), (vk::Format::R8G8B8A8_UNORM, 4)] {
+        if device.supports_vertex_buffer_format(format) {
+            return Ok((format, size.next_multiple_of(alignment)));
+        }
+    }
+    Err(VkError::invalid_argument(
+        "vertex PBR input",
+        "format",
+        "device lacks a compatible UNORM vertex buffer format",
+    ))
+}
+
 #[derive(Debug)]
 pub(crate) struct MeshGeometry<V> {
     vertex_buffer: Arc<VkBuffer>,
     index_buffer: Arc<VkBuffer>,
     extra_uv_buffer: Option<Arc<VkBuffer>>,
+    vertex_pbr_buffer: Option<Arc<VkBuffer>>,
     index_type: vk::IndexType,
     _vertex_type: PhantomData<fn() -> V>,
 }
 
 impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
-    pub(crate) fn upload<I>(device: &Arc<VulkanDevice>, vertices: &[V], indices: &[I], extra_uvs: &[[f32; 2]]) -> VulkanResult<Arc<Self>>
+    pub(crate) fn upload<I>(
+        device: &Arc<VulkanDevice>, vertices: &[V], indices: &[I], extra_uvs: &[[f32; 2]], vertex_pbr: &[[u8; 2]],
+    ) -> VulkanResult<Arc<Self>>
     where
         I: IndexInput + bytemuck::NoUninit,
     {
@@ -300,6 +347,32 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
             ));
         }
 
+        let vertex_pbr_buffer = if vertex_pbr.is_empty() {
+            None
+        } else {
+            if vertex_pbr.len() != vertices.len() {
+                return Err(VkError::invalid_argument(
+                    "MeshGeometry::upload",
+                    "vertex_pbr",
+                    "must contain one pair per mesh vertex",
+                ));
+            }
+            let (_, stride) = vertex_pbr_layout(device)?;
+            let usage = vk::BufferUsageFlags::VERTEX_BUFFER;
+            let buffer = if stride == 2 {
+                device.create_buffer_from_data(vertex_pbr, usage)?
+            } else {
+                let byte_len = (stride as usize).checked_mul(vertex_pbr.len()).ok_or_else(|| {
+                    VkError::invalid_argument("MeshGeometry::upload", "vertex_pbr", "padded stream exceeds the addressable size")
+                })?;
+                let mut padded = vec![0; byte_len];
+                for (slot, pair) in padded.chunks_exact_mut(stride as usize).zip(vertex_pbr) {
+                    slot[..2].copy_from_slice(pair);
+                }
+                device.create_buffer_from_data(&padded, usage)?
+            };
+            Some(Arc::new(buffer))
+        };
         let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
         let extra_uv_buffer = if extra_uvs.is_empty() {
@@ -314,6 +387,7 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
             vertex_buffer: Arc::new(vertex_buffer),
             index_buffer: Arc::new(index_buffer),
             extra_uv_buffer,
+            vertex_pbr_buffer,
             index_type: I::VK_INDEX_TYPE,
             _vertex_type: PhantomData,
         }))
@@ -416,10 +490,16 @@ impl<V: VertexInput> MeshRenderer<V> {
         V: bytemuck::NoUninit,
         I: IndexInput + bytemuck::NoUninit,
     {
-        let geometry = MeshGeometry::upload(&engine.device, vertices, indices, &[])?;
+        let geometry = MeshGeometry::upload(&engine.device, vertices, indices, &[], &[])?;
         let variants = pipeline_keys
             .into_iter()
-            .map(|(topology, shading, alpha_mode)| (topology, shading, alpha_mode, alpha_mode == MeshAlphaMode::Blend));
+            .map(|(topology, shading, alpha_mode)| MeshPipelineVariant {
+                topology,
+                shading,
+                alpha_mode,
+                blend_enabled: alpha_mode == MeshAlphaMode::Blend,
+                vertex_pbr: false,
+            });
         Self::from_geometry(engine, geometry, transform, variants)
     }
 
@@ -427,6 +507,14 @@ impl<V: VertexInput> MeshRenderer<V> {
         engine: &VulkanEngine, geometry: Arc<MeshGeometry<V>>, transform: Affine3A,
         pipeline_keys: impl IntoIterator<Item = MeshPipelineVariant>,
     ) -> VulkanResult<Self> {
+        let pipeline_keys: Vec<_> = pipeline_keys.into_iter().collect();
+        if geometry.vertex_pbr_buffer.is_none() && pipeline_keys.iter().any(|key| key.vertex_pbr) {
+            return Err(VkError::invalid_argument(
+                "MeshRenderer::from_geometry",
+                "geometry",
+                "draw uses vertex PBR without a vertex PBR buffer",
+            ));
+        }
         let device = engine.device.clone();
         let pipeline_target = GraphicsPipelineTarget::from_engine(engine);
         let pipelines = engine
@@ -624,6 +712,9 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         }
         let cmd_buffer = recording.command_buffer();
         recording.bind_vertex_buffer(&self.geometry.vertex_buffer, 0, 0)?;
+        if let Some(buffer) = &self.geometry.vertex_pbr_buffer {
+            recording.bind_vertex_buffer(buffer, VERTEX_PBR_BINDING, 0)?;
+        }
         recording.bind_index_buffer(&self.geometry.index_buffer, 0, self.geometry.index_type)?;
         if let Some(buffer) = &self.geometry.extra_uv_buffer {
             recording.keep_alive(buffer.clone());
@@ -783,6 +874,7 @@ pub struct MeshRenderData {
     pub topology: vk::PrimitiveTopology,
     pub shading: MeshShading,
     pub alpha_mode: MeshAlphaMode,
+    pub has_vertex_pbr: bool,
     pub descriptor: vk::DescriptorSet,
     pub material_data: MaterialData,
 }
@@ -797,7 +889,13 @@ impl MeshRenderData {
     }
 
     pub(crate) fn pipeline_key(&self) -> MeshPipelineVariant {
-        (self.topology, self.shading, self.alpha_mode, self.uses_blending())
+        MeshPipelineVariant {
+            topology: self.topology,
+            shading: self.shading,
+            alpha_mode: self.alpha_mode,
+            blend_enabled: self.uses_blending(),
+            vertex_pbr: self.shading == MeshShading::Pbr && self.has_vertex_pbr,
+        }
     }
 }
 

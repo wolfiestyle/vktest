@@ -2,7 +2,7 @@ use super::ModelResources;
 use super::frustum::Frustum;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
-use crate::renderer::MeshGeometry;
+use crate::renderer::{MeshGeometry, MeshPipelineVariant};
 use crate::{
     Camera, CmdBufferRing, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading,
     Texture, VkBuffer, VkError, VulkanEngine, VulkanResult,
@@ -86,12 +86,13 @@ impl SceneMesh {
         engine: &VulkanEngine, mesh: Arc<UploadedMesh>, transform: Affine3A, name: String, enabled: bool,
     ) -> VulkanResult<Self> {
         // Empty meshes can still be placed in a scene. MeshRenderer requires a pipeline.
-        let empty_mesh_pipeline = (mesh.opaque.is_empty() && mesh.blended.is_empty()).then_some((
-            vk::PrimitiveTopology::TRIANGLE_LIST,
-            MeshShading::Pbr,
-            MeshAlphaMode::Opaque,
-            false,
-        ));
+        let empty_mesh_pipeline = (mesh.opaque.is_empty() && mesh.blended.is_empty()).then_some(MeshPipelineVariant {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            shading: MeshShading::Pbr,
+            alpha_mode: MeshAlphaMode::Opaque,
+            blend_enabled: false,
+            vertex_pbr: false,
+        });
         let pipeline_keys = mesh
             .opaque
             .iter()

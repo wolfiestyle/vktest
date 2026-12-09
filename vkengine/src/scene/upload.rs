@@ -114,8 +114,20 @@ fn upload_mesh(
     };
     let device = engine.device();
     let geometry = match &mesh.indices {
-        Indices::U16(indices) => MeshGeometry::upload(device, vertices, if indices.is_empty() { &[0] } else { indices }, &mesh.extra_uvs)?,
-        Indices::U32(indices) => MeshGeometry::upload(device, vertices, if indices.is_empty() { &[0] } else { indices }, &mesh.extra_uvs)?,
+        Indices::U16(indices) => MeshGeometry::upload(
+            device,
+            vertices,
+            if indices.is_empty() { &[0] } else { indices },
+            &mesh.extra_uvs,
+            &mesh.vertex_pbr,
+        )?,
+        Indices::U32(indices) => MeshGeometry::upload(
+            device,
+            vertices,
+            if indices.is_empty() { &[0] } else { indices },
+            &mesh.extra_uvs,
+            &mesh.vertex_pbr,
+        )?,
     };
     // SAFETY: upload_model validated each primitive's ranges, signed base vertex, local
     // indices and UV accesses. The buffers contain that geometry, and each descriptor
@@ -154,6 +166,7 @@ pub(crate) fn resolve_draw(
         vertex_offset: primitive.vertices.start,
         topology,
         shading,
+        has_vertex_pbr: primitive.has_vertex_pbr,
         alpha_mode: material.alpha_mode,
         descriptor,
         material_data,

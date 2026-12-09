@@ -71,6 +71,8 @@ pub struct Primitives {
     pub extra_uv_offset: u32,
     /// Number of UV pairs stored per vertex in the extra UV buffer.
     pub extra_uv_count: u32,
+    /// This primitive has per-vertex roughness and metalness data.
+    pub has_vertex_pbr: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -184,12 +186,21 @@ pub struct MeshData {
     pub indices: Indices,
     /// Extra UV pairs in vertex order, with local sets 2 and above grouped per vertex.
     pub extra_uvs: Vec<[f32; 2]>,
+    /// Linear UNORM roughness and metalness, aligned with vertices when present.
+    pub vertex_pbr: Vec<[u8; 2]>,
     pub primitives: Vec<Primitives>,
     pub name: Option<String>,
 }
 
 impl MeshData {
     pub(crate) fn import_meshes(document: &gltf::Document, buffers: &[BufferData], materials: &[Material]) -> ImportResult<Vec<Self>> {
+        let nomad_pbr = document
+            .as_json()
+            .asset
+            .generator
+            .as_deref()
+            .and_then(|generator| generator.split_whitespace().next())
+            .is_some_and(|name| name.eq_ignore_ascii_case("nomad"));
         let meshes = std::thread::scope(|scope| {
             let threads: Vec<_> = document
                 .meshes()
@@ -203,7 +214,7 @@ impl MeshData {
                             let shared = layout
                                 .as_ref()
                                 .ok()
-                                .and_then(|layout| VertexSource::new(&prim, layout))
+                                .and_then(|layout| VertexSource::new(&prim, layout, nomad_pbr))
                                 .and_then(|source| match vertex_sources.entry(source) {
                                     Entry::Occupied(entry) => Some(*entry.get()),
                                     Entry::Vacant(entry) => {
@@ -220,7 +231,9 @@ impl MeshData {
                                     })
                                     .clone()
                             });
-                            scope.spawn(move || PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source))
+                            scope.spawn(move || {
+                                PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source, nomad_pbr)
+                            })
                         })
                         .collect::<Vec<_>>()
                 })
@@ -276,7 +289,7 @@ impl MeshData {
                 range
             }
         };
-        let (vertex_offset, vertex_count, extra_uv_offset, extra_uv_count) = match prims.vertices {
+        let (vertex_offset, vertex_count, extra_uv_offset, extra_uv_count, has_vertex_pbr) = match prims.vertices {
             PrimitiveVertices::New(vertices) => self.append_vertices(vertices, invalid)?,
             PrimitiveVertices::Shared(source) => {
                 let source = &self.primitives[source];
@@ -285,6 +298,7 @@ impl MeshData {
                     source.vertex_count,
                     source.extra_uv_offset,
                     source.extra_uv_count,
+                    source.has_vertex_pbr,
                 )
             }
         };
@@ -301,11 +315,12 @@ impl MeshData {
             uv_sets: prims.uv_sets,
             extra_uv_offset,
             extra_uv_count,
+            has_vertex_pbr,
         });
         Ok(())
     }
 
-    fn append_vertices(&mut self, prims: PrimVertices, invalid: impl Fn(&str) -> ImportError) -> ImportResult<(u32, u32, u32, u32)> {
+    fn append_vertices(&mut self, prims: PrimVertices, invalid: impl Fn(&str) -> ImportError) -> ImportResult<(u32, u32, u32, u32, bool)> {
         let (vertex_offset, vertex_count) = mesh_range(self.vertices.len(), prims.positions.len())
             .ok_or_else(|| invalid("vertex buffer exceeds the 32-bit index range"))?;
         let extra_uv_count = u32::try_from(prims.extra_uvs.len()).map_err(|_| invalid("extra UV count exceeds the 32-bit index range"))?;
@@ -324,6 +339,15 @@ impl MeshData {
             offset
         };
 
+        // Both vertex buffers use the same base vertex for indexed draws.
+        let has_vertex_pbr = !prims.vertex_pbr.is_empty();
+        if has_vertex_pbr {
+            self.vertex_pbr.resize(vertex_offset as usize, [0; 2]);
+            self.vertex_pbr.extend(prims.vertex_pbr);
+        } else if !self.vertex_pbr.is_empty() {
+            self.vertex_pbr.resize(vertex_offset as usize + vertex_count as usize, [0; 2]);
+        }
+
         let verts = prims
             .positions
             .into_iter()
@@ -341,7 +365,7 @@ impl MeshData {
                 color,
             });
         self.vertices.extend(verts);
-        Ok((vertex_offset, vertex_count, extra_uv_offset, extra_uv_count))
+        Ok((vertex_offset, vertex_count, extra_uv_offset, extra_uv_count, has_vertex_pbr))
     }
 }
 
@@ -429,6 +453,7 @@ struct PrimVertices {
     texcoords1: Vec<[f32; 2]>,
     extra_uvs: Vec<Vec<[f32; 2]>>,
     colors: Vec<[u8; 4]>,
+    vertex_pbr: Vec<[u8; 2]>,
 }
 
 struct PrimitiveUvLayout {
@@ -511,6 +536,7 @@ struct VertexSource {
     position: usize,
     normal: Option<usize>,
     color: Option<usize>,
+    vertex_pbr: Option<usize>,
     inline_uvs: [Option<usize>; 2],
     extra_uvs: Vec<Option<usize>>,
     tangents: TangentSource,
@@ -530,7 +556,7 @@ enum TangentSource {
 }
 
 impl VertexSource {
-    fn new(prim: &Primitive<'_>, layout: &PrimitiveUvLayout) -> Option<Self> {
+    fn new(prim: &Primitive<'_>, layout: &PrimitiveUvLayout, nomad_pbr: bool) -> Option<Self> {
         // Draco can use different compressed streams behind the same glTF accessors.
         if prim.extension_value(DRACO_EXTENSION).is_some() {
             return None;
@@ -560,6 +586,7 @@ impl VertexSource {
             position: accessor(Semantic::Positions)?,
             normal,
             color: accessor(Semantic::Colors(0)),
+            vertex_pbr: if nomad_pbr { accessor(Semantic::Colors(1)) } else { None },
             inline_uvs: layout.inline_uvs.map(uv),
             extra_uvs: layout
                 .source_sets
@@ -575,7 +602,7 @@ impl VertexSource {
 impl PrimData {
     fn read_primitive(
         document: &gltf::Document, buffers: &[BufferData], mesh: usize, prim: Primitive<'_>, layout: Result<PrimitiveUvLayout, String>,
-        shared: Option<usize>, index_source: Option<IndexSource>,
+        shared: Option<usize>, index_source: Option<IndexSource>, nomad_pbr: bool,
     ) -> ImportResult<Self> {
         let invalid = |reason| ImportError::InvalidPrimitive {
             mesh,
@@ -605,7 +632,7 @@ impl PrimData {
                 Semantic::Positions | Semantic::Normals => layout == (DataType::F32, Dimensions::Vec3),
                 Semantic::Tangents => layout == (DataType::F32, Dimensions::Vec4),
                 Semantic::TexCoords(_) => matches!(layout, (DataType::F32 | DataType::U8 | DataType::U16, Dimensions::Vec2)),
-                Semantic::Colors(0) => {
+                Semantic::Colors(set) if set == 0 || (set == 1 && nomad_pbr) => {
                     matches!(
                         layout,
                         (DataType::F32 | DataType::U8 | DataType::U16, Dimensions::Vec3 | Dimensions::Vec4)
@@ -615,6 +642,9 @@ impl PrimData {
             };
             if !compatible_layout {
                 return Err(invalid(format!("{semantic:?} accessor has an unsupported element type")));
+            }
+            if nomad_pbr && semantic == Semantic::Colors(1) && accessor.data_type() != DataType::F32 && !accessor.normalized() {
+                return Err(invalid("integer COLOR_1 accessor must be normalized for Nomad PBR paint".into()));
             }
             if !draco.as_ref().is_some_and(|draco| draco.contains(&semantic)) {
                 validate_accessor(&accessor, buffers).map_err(|reason| invalid(format!("unreadable {semantic:?} accessor: {reason}")))?;
@@ -758,6 +788,24 @@ impl PrimData {
             vec![[u8::MAX; 4]; vert_count]
         };
 
+        let vertex_pbr = if nomad_pbr && prim.get(&Semantic::Colors(1)).is_some() {
+            if let Some(values) = draco.as_ref().and_then(|stream| stream.read_attribute::<2>(&Semantic::Colors(1))) {
+                values
+                    .into_iter()
+                    .map(|pair| pair.map(|value| (value * U8_MAX_F).round() as u8))
+                    .collect()
+            } else {
+                reader
+                    .read_colors(1)
+                    .ok_or_else(|| invalid("unreadable COLOR_1 accessor".into()))?
+                    .into_rgba_u8()
+                    .map(|[roughness, metalness, ..]| [roughness, metalness])
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
         let mut vertices = PrimVertices {
             positions,
             normals,
@@ -766,9 +814,11 @@ impl PrimData {
             texcoords1,
             extra_uvs,
             colors,
+            vertex_pbr,
         };
 
         if vertices.colors.len() != vert_count
+            || (!vertices.vertex_pbr.is_empty() && vertices.vertex_pbr.len() != vert_count)
             || (!flat_normals && (vertices.normals.len() != vert_count || vertices.tangents.len() != vert_count))
         {
             return Err(invalid("decoded vertex attributes have inconsistent lengths".into()));
@@ -870,6 +920,9 @@ impl PrimVertices {
             *coords = copy_corners(coords, source_indices);
         }
         self.colors = copy_corners(&self.colors, source_indices);
+        if !self.vertex_pbr.is_empty() {
+            self.vertex_pbr = copy_corners(&self.vertex_pbr, source_indices);
+        }
         self.normals = self
             .positions
             .as_chunks::<3>()

@@ -10,6 +10,7 @@ const int NORMAL_LOCATION = 1;
 const int TANGENT_LOCATION = 2;
 const int TEXCOORD_LOCATION = 3;
 const int COLOR_LOCATION = TEXCOORD_LOCATION + INLINE_UVS;
+const int VERTEX_PBR_LOCATION = COLOR_LOCATION + 1;
 
 layout(binding = 0) uniform ObjectUniforms {
     mat4 mvp;

@@ -111,6 +111,9 @@ impl MeshData {
             .vertices
             .get(vertex_range)
             .ok_or("vertex range is outside the mesh vertex buffer")?;
+        if draw.has_vertex_pbr && (self.vertex_pbr.is_empty() || self.vertex_pbr.len() != self.vertices.len()) {
+            return Err("vertex PBR stream must contain one pair per mesh vertex");
+        }
         if draw.vertices.start > i32::MAX as u32 {
             return Err("base vertex exceeds the signed draw offset");
         }

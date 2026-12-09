@@ -81,6 +81,8 @@ pub struct MeshData {
     pub indices: Indices,
     /// UV pairs for sets 2 and above, grouped by vertex within each primitive.
     pub extra_uvs: Vec<[f32; 2]>,
+    /// Linear UNORM roughness and metalness, aligned with vertices when present.
+    pub vertex_pbr: Vec<[u8; 2]>,
     pub primitives: Vec<MeshPrimitive>,
 }
 
@@ -162,6 +164,8 @@ pub struct MeshPrimitive {
     /// Whether the primitive provides meaningful normal and tangent attributes.
     pub has_normals: bool,
     pub has_tangents: bool,
+    /// Use the mesh vertex PBR stream for this primitive.
+    pub has_vertex_pbr: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

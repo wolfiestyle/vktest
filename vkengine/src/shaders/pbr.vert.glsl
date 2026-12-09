@@ -3,6 +3,9 @@
 
 layout(location = NORMAL_LOCATION) in vec3 inNormal;
 layout(location = TANGENT_LOCATION) in vec4 inTangent;
+#ifdef VERTEX_PBR
+layout(location = VERTEX_PBR_LOCATION) in vec2 inRoughnessMetalness;
+#endif
 
 layout(location = 0) out FragOut {
     vec3 Pos;
@@ -10,7 +13,11 @@ layout(location = 0) out FragOut {
     vec3 Normal;
     vec4 Tangent;
     vec2 uvColor;
+#ifdef VERTEX_PBR
+    vec2 vertexMetalRough;
+#else
     vec2 uvMetalRough;
+#endif
     vec2 uvNormal;
     vec2 uvEmissive;
     vec2 uvOcclusion;
@@ -32,7 +39,11 @@ void main() {
         frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w * model_orientation);
     }
     frag.uvColor = materialUV(0, uv_transforms.base_color);
+#ifdef VERTEX_PBR
+    frag.vertexMetalRough = inRoughnessMetalness.yx;
+#else
     frag.uvMetalRough = materialUV(1, uv_transforms.metallic_roughness);
+#endif
     frag.uvNormal = materialUV(2, uv_transforms.normal);
     frag.uvEmissive = materialUV(3, uv_transforms.emissive);
     frag.uvOcclusion = materialUV(4, uv_transforms.occlusion);

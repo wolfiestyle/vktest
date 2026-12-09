@@ -286,6 +286,11 @@ impl VulkanInstance {
             return Err(VkError::UnsuitableDevice);
         }
 
+        let mut portability_props = vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
+        if extensions.contains(khr::portability_subset::NAME) {
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut portability_props);
+            unsafe { self.instance.get_physical_device_properties2(phys_dev, &mut props2) };
+        }
         Ok(DeviceInfo {
             phys_dev,
             dev_type,
@@ -300,6 +305,7 @@ impl VulkanInstance {
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             max_storage_buffer_range: limits.max_storage_buffer_range,
             max_vertex_input_bindings: limits.max_vertex_input_bindings,
+            vertex_input_stride_alignment: portability_props.min_vertex_input_binding_stride_alignment.max(1),
             max_compute_work_group_count: limits.max_compute_work_group_count,
             max_framebuffer_extent: vk::Extent2D {
                 width: limits.max_framebuffer_width,
@@ -438,6 +444,7 @@ pub struct DeviceInfo {
     pub min_uniform_buffer_offset_alignment: vk::DeviceSize,
     pub max_storage_buffer_range: u32,
     pub max_vertex_input_bindings: u32,
+    pub vertex_input_stride_alignment: u32,
     pub max_compute_work_group_count: [u32; 3],
     pub max_framebuffer_extent: vk::Extent2D,
     pub timestamp_period: f32,

@@ -47,7 +47,11 @@ layout(location = 0) in FragIn {
     vec3 Normal;
     vec4 Tangent;
     vec2 uvColor;
+#ifdef VERTEX_PBR
+    vec2 vertexMetalRough;
+#else
     vec2 uvMetalRough;
+#endif
     vec2 uvNormal;
     vec2 uvEmissive;
     vec2 uvOcclusion;
@@ -195,7 +199,11 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
 void main() {
     vec4 albedo = texture(texColor, frag.uvColor) * material.base_color * frag.Color;
     applyAlphaMask(albedo.a);
+#ifdef VERTEX_PBR
+    vec2 metalrough = frag.vertexMetalRough;
+#else
     vec2 metalrough = texture(texMetalRough, frag.uvMetalRough).bg * material.base_pbr.bg;
+#endif
     vec3 emissive = texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     float occlusion = (texture(texOcclusion, frag.uvOcclusion).r - 1.0) * material.base_pbr.r + 1.0;
     vec3 normal = normalize(frag.Normal);

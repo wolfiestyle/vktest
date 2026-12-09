@@ -667,6 +667,12 @@ impl VulkanDevice {
         unsafe { image.update_from_data(current_layout, pos, dims, base_layer, data) }
     }
 
+    pub(crate) fn supports_vertex_buffer_format(&self, format: vk::Format) -> bool {
+        self.format_properties(format)
+            .buffer_features
+            .contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
+    }
+
     fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
         *self.format_properties.lock().unwrap().entry(format).or_insert_with(|| {
             // SAFETY: This physical device was selected from the instance retained here.

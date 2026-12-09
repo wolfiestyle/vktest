@@ -175,6 +175,7 @@ fn convert_mesh(mesh: Cow<'_, MeshData>) -> VulkanResult<model::MeshData> {
         vertices,
         indices,
         extra_uvs,
+        vertex_pbr,
         ..
     } = mesh.into_owned();
     Ok(model::MeshData {
@@ -185,6 +186,7 @@ fn convert_mesh(mesh: Cow<'_, MeshData>) -> VulkanResult<model::MeshData> {
             Indices::U32(indices) => model::Indices::U32(indices),
         },
         extra_uvs,
+        vertex_pbr,
         primitives,
     })
 }
@@ -235,6 +237,7 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
         // The importer fills missing normals and tangents for triangles.
         has_normals: is_triangle || source.attributes.normal,
         has_tangents: is_triangle || source.attributes.tangent,
+        has_vertex_pbr: source.has_vertex_pbr,
     })
 }
 
@@ -243,8 +246,8 @@ impl MeshRenderer<Vertex> {
     pub fn from_gltf(engine: &VulkanEngine, mesh: &MeshData, transform: Affine3A, draws: &[MeshRenderData]) -> VulkanResult<Self> {
         let device = engine.device();
         let geometry = match &mesh.indices {
-            Indices::U16(indices) => MeshGeometry::upload(device, &mesh.vertices, indices, &mesh.extra_uvs)?,
-            Indices::U32(indices) => MeshGeometry::upload(device, &mesh.vertices, indices, &mesh.extra_uvs)?,
+            Indices::U16(indices) => MeshGeometry::upload(device, &mesh.vertices, indices, &mesh.extra_uvs, &mesh.vertex_pbr)?,
+            Indices::U32(indices) => MeshGeometry::upload(device, &mesh.vertices, indices, &mesh.extra_uvs, &mesh.vertex_pbr)?,
         };
         Self::from_geometry(engine, geometry, transform, draws.iter().map(MeshRenderData::pipeline_key))
     }
@@ -655,12 +658,66 @@ impl MaterialData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::MeshPipelineVariant;
     use gltf_import::{BoundingBox, GltfData, Primitives, TextureInfo, VertexAttribs};
 
     const ZERO_BOUNDS: BoundingBox = BoundingBox {
         min: [0.0; 3],
         max: [0.0; 3],
     };
+
+    #[test]
+    fn nomad_vertex_pbr_follows_render_vertex_ranges() {
+        let fixture = r#"{
+            "asset": {"version": "2.0", "generator": "nomad 11"},
+            "buffers": [{"uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/////////////////AvD/AFC+fwD/AAAAH0f/AB9H/wAfR/8AAgAB", "byteLength": 111}],
+            "bufferViews": [
+                {"buffer": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 84, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 96, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 108, "byteLength": 3}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": true},
+                {"bufferView": 3, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": true},
+                {"bufferView": 4, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": true},
+                {"bufferView": 5, "componentType": 5121, "count": 3, "type": "SCALAR"}
+            ],
+            "meshes": [{"primitives": [
+                {"attributes": {"POSITION": 0, "NORMAL": 1, "COLOR_0": 2}, "indices": 5},
+                {"attributes": {"POSITION": 0, "NORMAL": 1, "COLOR_0": 2, "COLOR_1": 3}, "indices": 5},
+                {"attributes": {"POSITION": 0, "NORMAL": 1, "COLOR_0": 2, "COLOR_1": 3}, "indices": 5},
+                {"attributes": {"POSITION": 0, "NORMAL": 1, "COLOR_0": 2, "COLOR_1": 4}, "indices": 5},
+                {"attributes": {"POSITION": 0, "COLOR_0": 2, "COLOR_1": 3}, "indices": 5}
+            ]}]
+        }"#;
+
+        for (generator, vertex_pbr) in [("nomad 11", true), ("Blender", false)] {
+            let json = fixture.replace("nomad 11", generator);
+            let model = ModelData::try_from(GltfData::from_memory(json.as_bytes()).unwrap()).unwrap();
+            model.validate().unwrap();
+            let mesh = &model.meshes[0];
+            assert_eq!(mesh.primitives[1].vertices, mesh.primitives[2].vertices);
+            for (i, primitive) in mesh.primitives.iter().enumerate() {
+                let draw = resolve_draw(primitive, &MaterialDesc::default(), vk::DescriptorSet::null()).unwrap();
+                assert_eq!(draw.pipeline_key().vertex_pbr, vertex_pbr && i != 0);
+            }
+            if vertex_pbr {
+                let paint = [[2, 240], [80, 190], [255, 0]];
+                assert_eq!(mesh.primitives[3].vertices, 6..9);
+                assert_eq!(mesh.vertex_pbr[..3], [[0; 2]; 3]);
+                assert_eq!(mesh.vertex_pbr[3..6], paint);
+                assert_eq!(mesh.vertex_pbr[6..9], [[31, 71]; 3]);
+                assert_eq!(mesh.vertex_pbr[9..12], [paint[2], paint[0], paint[1]]);
+            } else {
+                assert!(mesh.vertex_pbr.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn imports_orthographic_and_perspective_camera_projections() {
@@ -846,7 +903,13 @@ mod tests {
                 let draw = resolve_draw(primitive, &material, vk::DescriptorSet::null()).unwrap();
                 assert_eq!(
                     draw.pipeline_key(),
-                    (vk::PrimitiveTopology::POINT_LIST, MeshShading::Unlit, mode, blended)
+                    MeshPipelineVariant {
+                        topology: vk::PrimitiveTopology::POINT_LIST,
+                        shading: MeshShading::Unlit,
+                        alpha_mode: mode,
+                        blend_enabled: blended,
+                        vertex_pbr: false
+                    }
                 );
                 assert_eq!(draw.material_data.transmission_factor, factor);
                 assert_eq!(draw.material_data.extension_uv_sets.transmission(), 2);
@@ -888,6 +951,7 @@ mod tests {
             uv_sets: TextureUvSets::default(),
             extra_uv_offset: 0,
             extra_uv_count: 0,
+            has_vertex_pbr: false,
         };
         let expected = [
             (MeshAlphaMode::Opaque, 0.5, vk::CullModeFlags::BACK),
@@ -904,7 +968,13 @@ mod tests {
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
                 assert_eq!(
                     draw.pipeline_key(),
-                    (vk::PrimitiveTopology::TRIANGLE_LIST, shading, mode, mode == MeshAlphaMode::Blend)
+                    MeshPipelineVariant {
+                        topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                        shading,
+                        alpha_mode: mode,
+                        blend_enabled: mode == MeshAlphaMode::Blend,
+                        vertex_pbr: false
+                    }
                 );
                 assert_eq!(draw.material_data.alpha_cutoff, cutoff);
                 assert_eq!(draw.material_data.cull_mode(), cull_mode);
@@ -947,9 +1017,19 @@ mod tests {
                     },
                     extra_uv_offset: 0,
                     extra_uv_count: 0,
+                    has_vertex_pbr: false,
                 };
                 let draw = MeshRenderData::from_gltf(&primitive, &material, vk::DescriptorSet::null()).unwrap();
-                assert_eq!(draw.pipeline_key(), (topology, shading, MeshAlphaMode::Opaque, false));
+                assert_eq!(
+                    draw.pipeline_key(),
+                    MeshPipelineVariant {
+                        topology,
+                        shading,
+                        alpha_mode: MeshAlphaMode::Opaque,
+                        blend_enabled: false,
+                        vertex_pbr: false
+                    }
+                );
                 assert_eq!(draw.material_data.uv_sets.normal(), 1);
                 assert_eq!(draw.material_data.shading_flags.disable_normal_map(), !normal_map);
             }
@@ -994,9 +1074,19 @@ mod tests {
                 uv_sets: TextureUvSets::default(),
                 extra_uv_offset: 0,
                 extra_uv_count: 0,
+                has_vertex_pbr: false,
             };
             let draw = MeshRenderData::from_gltf(&primitive, material, vk::DescriptorSet::null()).unwrap();
-            assert_eq!(draw.pipeline_key(), (topology, MeshShading::Unlit, MeshAlphaMode::Opaque, false));
+            assert_eq!(
+                draw.pipeline_key(),
+                MeshPipelineVariant {
+                    topology,
+                    shading: MeshShading::Unlit,
+                    alpha_mode: MeshAlphaMode::Opaque,
+                    blend_enabled: false,
+                    vertex_pbr: false
+                }
+            );
             assert!(draw.material_data.shading_flags.disable_normal_map());
             assert!(draw.material_data.shading_flags.unlit_base_color_only());
         }
@@ -1021,6 +1111,7 @@ mod tests {
                 },
                 extra_uv_offset: 11,
                 extra_uv_count: 2,
+                has_vertex_pbr: false,
             };
             let material = Material {
                 unlit,
