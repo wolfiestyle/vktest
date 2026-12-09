@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use ash::vk;
 use exr::meta::attribute::{Chromaticities, EnvironmentMap, SampleType};
-use exr::prelude::{ReadChannels, ReadLayers, RgbaChannels, Sample, Vec2, read};
-use glam::UVec2;
+use exr::prelude::{ReadChannels, ReadLayers, RgbaChannels, Sample, Vec2, f16, read};
+use glam::{UVec2, Vec4};
 use image::error::DecodingError;
 
-use crate::{ImageData, Texture, VkError, VulkanDevice, VulkanResult};
+use crate::baker::PanoramaProjection;
+use crate::{CubeData, ImageData, Texture, TextureOptions, VkError, VulkanDevice, VulkanResult};
 
 /// A decoded environment image that can be loaded without access to the renderer.
 pub struct EnvironmentData(EnvironmentPixels);
@@ -17,6 +18,11 @@ pub struct EnvironmentData(EnvironmentPixels);
 enum EnvironmentPixels {
     Image(image::DynamicImage),
     Exr(ExrImage),
+}
+
+pub(super) enum UploadedEnvironment {
+    Panorama(Texture, PanoramaProjection),
+    Cubemap(Texture),
 }
 
 struct ExrImage {
@@ -54,21 +60,13 @@ impl EnvironmentData {
         })
     }
 
-    pub(super) fn upload_panorama(self, device: &Arc<VulkanDevice>) -> VulkanResult<Texture> {
+    pub(super) fn upload(self, device: &Arc<VulkanDevice>, max_size: Option<u32>) -> VulkanResult<UploadedEnvironment> {
         match self.0 {
-            EnvironmentPixels::Image(image) => Texture::from_dynamicimage(device, &image, false, false, None),
-            EnvironmentPixels::Exr(exr) => {
-                if exr.projection == Some(EnvironmentMap::Cube) {
-                    return Err(VkError::invalid_argument(
-                        "SceneRenderer::create_environment_from_data",
-                        "environment",
-                        "tagged OpenEXR cubemaps require cubemap import",
-                    ));
-                }
-                let (format, bytes) = exr.image.pixels.texture_data();
-                tracing::debug!(?exr.projection, ?exr.chromaticities, ?format, "Uploading OpenEXR environment");
-                Texture::new(device, exr.image.size, format, ImageData::Single(bytes), None, Default::default())
+            EnvironmentPixels::Image(image) => {
+                let texture = Texture::from_dynamicimage(device, &image, false, false, None)?;
+                Ok(UploadedEnvironment::Panorama(texture, PanoramaProjection::Legacy))
             }
+            EnvironmentPixels::Exr(exr) => exr.upload(device, max_size),
         }
     }
 }
@@ -94,11 +92,66 @@ impl ExrImage {
             .all_attributes()
             .from_buffered(reader)
             .map_err(decode_error)?;
+        let image = decoded.layer_data.channel_data.pixels?;
+        let projection = decoded.layer_data.attributes.environment_map;
+        match projection {
+            Some(EnvironmentMap::Cube) if image.size.x.checked_mul(6) != Some(image.size.y) => {
+                return Err(decode_error("OpenEXR CUBE data window must be N pixels wide and 6*N pixels high"));
+            }
+            Some(EnvironmentMap::LatitudeLongitude) if image.size.y.checked_mul(2) != Some(image.size.x) => {
+                return Err(decode_error("OpenEXR LATLONG data window must be twice as wide as it is high"));
+            }
+            _ => {}
+        }
         Ok(Self {
-            image: decoded.layer_data.channel_data.pixels?,
-            projection: decoded.layer_data.attributes.environment_map,
+            image,
+            projection,
             chromaticities: decoded.attributes.chromaticities,
         })
+    }
+
+    fn upload(self, device: &Arc<VulkanDevice>, max_size: Option<u32>) -> VulkanResult<UploadedEnvironment> {
+        let Self {
+            image,
+            projection,
+            chromaticities,
+        } = self;
+        tracing::debug!(?projection, ?chromaticities, size = ?image.size, "Uploading OpenEXR environment");
+        if projection == Some(EnvironmentMap::Cube) {
+            let face_size = image.size.x.min(max_size.unwrap_or(image.size.x));
+            if face_size == 0 {
+                return Err(VkError::invalid_argument(
+                    "SceneRenderer::create_environment_from_data",
+                    "max_size",
+                    "cubemap face size must be nonzero",
+                ));
+            }
+            let pixels = image.pixels.into_cube_faces(image.size.x as usize, face_size as usize)?;
+            let (format, bytes) = pixels.texture_data();
+            let face_bytes = bytes.len() / 6;
+            let faces = std::array::from_fn(|face| &bytes[face * face_bytes..(face + 1) * face_bytes]);
+            let cubemap = Texture::new(
+                device,
+                UVec2::splat(face_size),
+                format,
+                ImageData::Cube(CubeData::from_array(faces)),
+                None,
+                TextureOptions {
+                    gen_mipmaps: true,
+                    ..Default::default()
+                },
+            )?;
+            tracing::debug!(face_size, ?format, "Uploaded OpenEXR cubemap");
+            return Ok(UploadedEnvironment::Cubemap(cubemap));
+        }
+        let (format, bytes) = image.pixels.texture_data();
+        let texture = Texture::new(device, image.size, format, ImageData::Single(bytes), None, Default::default())?;
+        let mapping = if projection == Some(EnvironmentMap::LatitudeLongitude) {
+            PanoramaProjection::OpenExr
+        } else {
+            PanoramaProjection::Legacy
+        };
+        Ok(UploadedEnvironment::Panorama(texture, mapping))
     }
 }
 
@@ -123,6 +176,72 @@ impl PackedExr {
 }
 
 impl ExrPixels {
+    fn into_cube_faces(self, source_size: usize, face_size: usize) -> VulkanResult<Self> {
+        fn prepare<T: Copy>(
+            mut pixels: Vec<T>, source_size: usize, face_size: usize, unpack: impl Fn(T) -> Vec4, pack: impl Fn(Vec4) -> T,
+        ) -> VulkanResult<Vec<T>> {
+            for (face, pixels) in pixels.chunks_exact_mut(source_size * source_size).enumerate() {
+                // OpenEXR stores layers in Vulkan order with X/Z faces mirrored in X
+                // and Y faces mirrored in Y. See OpenEXR's ImfEnvmap.h cube diagram.
+                if matches!(face, 2 | 3) {
+                    for row in 0..source_size / 2 {
+                        let top = row * source_size;
+                        let bottom = (source_size - 1 - row) * source_size;
+                        let (before_bottom, from_bottom) = pixels.split_at_mut(bottom);
+                        before_bottom[top..top + source_size].swap_with_slice(&mut from_bottom[..source_size]);
+                    }
+                } else {
+                    for row in pixels.chunks_exact_mut(source_size) {
+                        row.reverse();
+                    }
+                }
+            }
+            if source_size == face_size {
+                return Ok(pixels);
+            }
+
+            let mut resized = Vec::new();
+            let count = 6 * face_size * face_size;
+            resized
+                .try_reserve_exact(count)
+                .map_err(|source| VkError::TextureConversionAllocation {
+                    bytes: count * std::mem::size_of::<T>(),
+                    source,
+                })?;
+            let scale = (source_size - 1) as f32 / face_size as f32;
+            let source_coord = |coord: usize| {
+                let pos = (coord as f32 + 0.5) * scale;
+                let low = pos as usize;
+                (low, (low + 1).min(source_size - 1), pos.fract())
+            };
+            for face in pixels.chunks_exact(source_size * source_size) {
+                for y in 0..face_size {
+                    let (top, bottom, ty) = source_coord(y);
+                    for x in 0..face_size {
+                        let (left, right, tx) = source_coord(x);
+                        let sample = |y, x| unpack(face[y * source_size + x]);
+                        let upper = sample(top, left).lerp(sample(top, right), tx);
+                        let lower = sample(bottom, left).lerp(sample(bottom, right), tx);
+                        resized.push(pack(upper.lerp(lower, ty)));
+                    }
+                }
+            }
+            Ok(resized)
+        }
+
+        match self {
+            Self::Half(pixels) => prepare(
+                pixels,
+                source_size,
+                face_size,
+                |pixel| Vec4::from_array(pixel.map(|value| f16::from_bits(value).to_f32())),
+                |pixel| pixel.to_array().map(|value| f16::from_f32(value).to_bits()),
+            )
+            .map(Self::Half),
+            Self::Float(pixels) => prepare(pixels, source_size, face_size, Vec4::from_array, |pixel| pixel.to_array()).map(Self::Float),
+        }
+    }
+
     fn texture_data(&self) -> (vk::Format, &[u8]) {
         match self {
             Self::Half(pixels) => (vk::Format::R16G16B16A16_SFLOAT, bytemuck::cast_slice(pixels)),
@@ -150,7 +269,7 @@ fn decode_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> i
 mod tests {
     use std::io::Cursor;
 
-    use exr::prelude::{Image, IntegerBounds, SpecificChannels, WritableImage, f16};
+    use exr::prelude::{Image, IntegerBounds, SpecificChannels, WritableImage};
 
     use super::*;
 
@@ -189,5 +308,67 @@ mod tests {
             panic!("expected FLOAT pixels");
         };
         assert_eq!(pixels, vec![[0.25, color.1, color.2, color.3]; 2]);
+    }
+
+    #[test]
+    fn repacks_tagged_cube_faces_with_native_samples_and_orientation() {
+        let mut source = Image::from_channels(
+            (2, 12),
+            SpecificChannels::rgb(|Vec2(x, y): Vec2<usize>| (f16::from_f32((y * 2 + x) as f32), f16::ONE, f16::ZERO)),
+        );
+        source.layer_data.attributes.environment_map = Some(EnvironmentMap::Cube);
+        source.layer_data.attributes.layer_position = Vec2(-3, 7);
+        source.attributes.display_window = IntegerBounds {
+            position: Vec2(-4, 6),
+            size: Vec2(4, 14),
+        };
+        let mut encoded = Cursor::new(Vec::new());
+        source.write().to_buffered(&mut encoded).unwrap();
+        encoded.set_position(0);
+
+        let exr = ExrImage::decode(encoded).unwrap();
+        assert_eq!(exr.projection, Some(EnvironmentMap::Cube));
+        assert_eq!(exr.image.size, UVec2::new(2, 12));
+        let ExrPixels::Half(faces) = exr.image.pixels.into_cube_faces(2, 2).unwrap() else {
+            panic!("expected HALF pixels");
+        };
+        let labels: Vec<_> = faces.iter().map(|pixel| f16::from_bits(pixel[0]).to_f32() as u32).collect();
+        assert_eq!(
+            labels,
+            [1, 0, 3, 2, 5, 4, 7, 6, 10, 11, 8, 9, 14, 15, 12, 13, 17, 16, 19, 18, 21, 20, 23, 22]
+        );
+    }
+
+    #[test]
+    fn downsampling_a_cube_preserves_hdr_values_and_face_boundaries() {
+        let source = (0..24)
+            .map(|index| [(index / 4) as f32 * 32.0 + (index % 4) as f32, -0.25, 2.001, 1.0])
+            .collect();
+        let ExrPixels::Float(faces) = ExrPixels::Float(source).into_cube_faces(2, 1).unwrap() else {
+            panic!("expected FLOAT pixels");
+        };
+        assert_eq!(
+            faces,
+            (0..6).map(|face| [face as f32 * 32.0 + 1.5, -0.25, 2.001, 1.0]).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn validates_tagged_data_windows_and_accepts_untagged_images() {
+        for (projection, error) in [
+            (Some(EnvironmentMap::Cube), "OpenEXR CUBE data window"),
+            (Some(EnvironmentMap::LatitudeLongitude), "OpenEXR LATLONG data window"),
+            (None, ""),
+        ] {
+            let mut source = Image::from_channels((2, 2), SpecificChannels::rgb(|_: Vec2<usize>| (0.0_f32, 0.0_f32, 0.0_f32)));
+            source.layer_data.attributes.environment_map = projection;
+            let mut encoded = Cursor::new(Vec::new());
+            source.write().to_buffered(&mut encoded).unwrap();
+            encoded.set_position(0);
+            match ExrImage::decode(encoded) {
+                Ok(exr) => assert!(exr.projection.is_none() && projection.is_none()),
+                Err(err) => assert!(!error.is_empty() && err.to_string().contains(error), "{err}"),
+            }
+        }
     }
 }

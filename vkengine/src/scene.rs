@@ -25,8 +25,10 @@ use crate::{
     SkyboxRenderer, Texture, VkError, VulkanDevice, VulkanEngine, VulkanResult,
 };
 
+use crate::baker::PanoramaProjection;
 pub use crate::{ComputeContext, OverlayContext};
 pub use environment::EnvironmentData;
+use environment::UploadedEnvironment;
 pub use material::ModelResources;
 pub(crate) use mesh::UploadedMesh;
 pub use mesh::{BlendRenderer, Scene, SceneMesh, SceneModel};
@@ -461,19 +463,23 @@ impl SceneRenderer {
 
     /// Upload a decoded environment file and bake its lighting maps.
     pub fn create_environment_from_data(&mut self, data: EnvironmentData, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
-        let panorama = data.upload_panorama(self.device())?;
-        self.bake_panorama(&panorama, options)
+        match data.upload(self.device(), options.max_size)? {
+            UploadedEnvironment::Panorama(texture, projection) => self.bake_panorama(&texture, projection, options),
+            UploadedEnvironment::Cubemap(texture) => self.create_environment_from_cubemap(texture),
+        }
     }
 
     /// Bake lighting and skybox maps from a decoded, linear equirectangular image.
     pub fn create_environment(&mut self, image: &image::DynamicImage, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
         let panorama = Texture::from_dynamicimage(self.engine.device(), image, false, false, None)?;
-        self.bake_panorama(&panorama, options)
+        self.bake_panorama(&panorama, PanoramaProjection::Legacy, options)
     }
 
-    fn bake_panorama(&mut self, panorama: &Texture, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
+    fn bake_panorama(
+        &mut self, panorama: &Texture, projection: PanoramaProjection, options: EnvironmentOptions,
+    ) -> VulkanResult<EnvironmentId> {
         let baker = Baker::new(&self.engine)?;
-        let skybox = baker.equirect_to_cubemap(panorama, true, options.max_size)?;
+        let skybox = baker.panorama_to_cubemap(panorama, projection, true, options.max_size)?;
         self.bake_environment(&baker, skybox)
     }
 

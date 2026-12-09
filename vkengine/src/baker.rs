@@ -26,6 +26,12 @@ pub struct Baker {
     _eq2cube_desc_layout: VkOwned<vk::DescriptorSetLayout>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PanoramaProjection {
+    Legacy,
+    OpenExr,
+}
+
 /// Parameters for a cloudless sky with a ground color and a broad sun glow.
 /// All colors are linear RGB radiance.
 #[derive(Debug, Clone, Copy)]
@@ -220,7 +226,12 @@ impl Baker {
         // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
         let mut desc_layout = unsafe { info.create_owned(device) }?;
         desc_layout.set_debug_name("Baker eq2cube desc layout");
-        let builder = Pipeline::builder_compute(*eq2cube_shader).descriptor_layout(&desc_layout);
+        let range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<u32>() as u32);
+        let builder = Pipeline::builder_compute(*eq2cube_shader)
+            .descriptor_layout(&desc_layout)
+            .push_constants(slice::from_ref(&range));
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         let eq2cube_pipeline = unsafe { builder.build(engine) }?;
         Ok((eq2cube_pipeline, desc_layout))
@@ -384,6 +395,12 @@ impl Baker {
     }
 
     pub fn equirect_to_cubemap(&self, equirect: &Texture, gen_mipmaps: bool, max_size: Option<u32>) -> VulkanResult<Texture> {
+        self.panorama_to_cubemap(equirect, PanoramaProjection::Legacy, gen_mipmaps, max_size)
+    }
+
+    pub(crate) fn panorama_to_cubemap(
+        &self, equirect: &Texture, projection: PanoramaProjection, gen_mipmaps: bool, max_size: Option<u32>,
+    ) -> VulkanResult<Texture> {
         let started = Instant::now();
         equirect.validate_linear_sampled(&self.device, vk::ImageViewType::TYPE_2D, "Baker::equirect_to_cubemap", "equirect")?;
         let mut size = equirect.image().props().size().min_element();
@@ -407,6 +424,7 @@ impl Baker {
                 c"Convert HDR panorama to cubemap",
                 |compute, output| {
                     compute.bind_pipeline(&self.eq2cube_pipeline)?;
+                    compute.push_constant_block(&u32::from(matches!(projection, PanoramaProjection::OpenExr)))?;
                     compute.push_descriptor_set(
                         0,
                         &[

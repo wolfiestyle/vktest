@@ -5,6 +5,10 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0) uniform sampler2D inputTex;
 layout(binding = 1) uniform writeonly imageCube outputTex;
 
+layout(push_constant) uniform Projection {
+    uint openExrLatlong;
+};
+
 void main() {
     ivec2 size = imageSize(outputTex);
     if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(size)))) {
@@ -12,7 +16,16 @@ void main() {
     }
 
     vec3 dir = getCubemapDir(gl_GlobalInvocationID, size);
-    vec2 uv = cubemapDirToEquirect(dir);
+    vec2 uv;
+    if (openExrLatlong != 0) {
+        // OpenEXR puts +Z at longitude zero and its poles and seam at texel centers.
+        float longitude = dir.z == 0.0 ? sign(dir.x) * (PI * 0.5) : atan(dir.x, dir.z);
+        uv = vec2(0.5 - longitude / TwoPI, acos(dir.y) / PI);
+        vec2 inputSize = vec2(textureSize(inputTex, 0));
+        uv = (uv * (inputSize - 1.0) + 0.5) / inputSize;
+    } else {
+        uv = cubemapDirToEquirect(dir);
+    }
     vec4 color = texture(inputTex, uv);
     imageStore(outputTex, ivec3(gl_GlobalInvocationID), color);
 }
