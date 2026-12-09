@@ -79,7 +79,7 @@ impl AssetLoads {
                 return Some((path, Err("Environment lighting is disabled by --no-environment.".to_owned())));
             }
             Some(kind) => kind,
-            None => return Some((path, Err("Choose a .gltf, .glb, or .exr file.".to_owned()))),
+            None => return Some((path, Err("Choose a .gltf, .glb, .exr, or .hdr file.".to_owned()))),
         };
         let worker_path = path.clone();
         let worker = match thread::Builder::new().name("asset loader".to_owned()).spawn(move || match kind {
@@ -110,7 +110,7 @@ impl AssetKind {
         let extension = path.extension()?.to_str()?;
         if extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb") {
             Some(Self::Model)
-        } else if extension.eq_ignore_ascii_case("exr") {
+        } else if extension.eq_ignore_ascii_case("exr") || extension.eq_ignore_ascii_case("hdr") {
             Some(Self::Environment)
         } else {
             None
@@ -148,7 +148,9 @@ mod tests {
         for path in ["scene.gltf", "Scene.GLB"] {
             assert_eq!(AssetKind::from_path(Path::new(path)), Some(AssetKind::Model));
         }
-        assert_eq!(AssetKind::from_path(Path::new("studio.EXR")), Some(AssetKind::Environment));
+        for path in ["studio.EXR", "studio.hdr", "studio.HDR"] {
+            assert_eq!(AssetKind::from_path(Path::new(path)), Some(AssetKind::Environment));
+        }
         for path in ["scene", "scene.glb.zip", "scene.exr/texture.png"] {
             assert_eq!(AssetKind::from_path(Path::new(path)), None);
         }

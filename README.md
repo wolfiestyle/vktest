@@ -13,7 +13,7 @@ skybox. Either option can be used on its own. Use the Background controls or
 `--no-environment` to use only the scene's own lights.
 
 On macOS, Windows, and Linux/X11, drop a `.gltf` or `.glb` file anywhere in
-the window to replace the model, or drop an `.exr` file to replace the
+the window to replace the model, or drop an `.exr` or `.hdr` file to replace the
 skybox. A failed load leaves the current asset in place. Choose **Open files…**
 in the control panel to use your desktop's file picker, including on native
 Wayland. On Linux and BSD, the picker uses the desktop file chooser portal

@@ -14,7 +14,7 @@ pub(crate) struct Arguments {
     pub strict_images: bool,
     #[arg(long, num_args = 2, value_names = ["FILE", "X,Y,Z"], allow_hyphen_values = true, help = "Place a glTF model at a translation in the initial scene (repeatable)")]
     place: Vec<OsString>,
-    #[arg(short, long, help = "HDR panorama or tagged OpenEXR cubemap")]
+    #[arg(short, long, help = "Skybox panorama (.exr or .hdr) or tagged OpenEXR cubemap")]
     pub skybox: Option<PathBuf>,
     #[arg(long, help = "Max skybox size for IBL (default: 1024, 0 = unlimited)")]
     pub skybox_size: Option<u32>,

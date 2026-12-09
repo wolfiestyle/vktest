@@ -27,7 +27,7 @@ impl FilePicker {
         }
         let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open scene assets");
         let dialog = if allow_environment {
-            dialog.add_filter("Models and skyboxes", &["gltf", "glb", "exr", "GLTF", "GLB", "EXR"])
+            dialog.add_filter("Models and skyboxes", &["gltf", "glb", "exr", "hdr", "GLTF", "GLB", "EXR", "HDR"])
         } else {
             dialog.add_filter("Models", &["gltf", "glb", "GLTF", "GLB"])
         };
