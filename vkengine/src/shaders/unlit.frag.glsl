@@ -1,6 +1,5 @@
 #version 450
 #extension GL_EXT_nonuniform_qualifier : require
-#include "mesh_fragment.inc.glsl"
 #include "srgb.inc.glsl"
 #include "tonemap.inc.glsl"
 
@@ -12,7 +11,10 @@ layout(location = 0) in FragIn {
     vec2 uvEmissive;
     vec2 uvMetalRough;
     vec2 uvTransmission;
+    flat uint draw_index;
 } frag;
+
+#include "mesh_fragment.inc.glsl"
 
 layout(location = 0) out vec4 outColor;
 

@@ -1,16 +1,17 @@
 use super::bindless::{TextureSlot, TextureSlots};
 use crate::model::TextureId;
-use crate::renderer::{BindlessDraw, MaterialUvTransforms};
+use crate::renderer::{BindlessDraw, DrawRecord, MaterialFactors, MaterialUvTransforms};
 use crate::{Texture, VkBuffer, VkError, VulkanEngine, VulkanResult};
 use ash::vk;
-use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashSet;
+use std::sync::Arc;
 
-/// GPU resources backing an uploaded model's material bindings.
+/// GPU resources backing an uploaded model's materials and draw records.
 pub(super) struct ModelResources {
     slots: TextureSlots,
-    records: VkBuffer,
+    materials: VkBuffer,
+    draw_records: Option<VkBuffer>,
     missing_textures: HashSet<TextureId>,
     pub(super) _textures: Vec<Texture>,
 }
@@ -19,18 +20,22 @@ pub(super) struct ModelResources {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BindlessMaterial {
+    factors: MaterialFactors,
     uv_transforms: MaterialUvTransforms,
     image_indices: [u32; 8],
     sampler_indices: [u32; 8],
 }
 
 const _: () = {
-    assert!(std::mem::offset_of!(BindlessMaterial, image_indices) == 224);
-    assert!(std::mem::offset_of!(BindlessMaterial, sampler_indices) == 256);
-    assert!(size_of::<BindlessMaterial>() == 288);
+    assert!(std::mem::offset_of!(BindlessMaterial, factors) == 0);
+    assert!(std::mem::offset_of!(BindlessMaterial, uv_transforms) == 80);
+    assert!(std::mem::offset_of!(BindlessMaterial, image_indices) == 304);
+    assert!(std::mem::offset_of!(BindlessMaterial, sampler_indices) == 336);
+    assert!(size_of::<BindlessMaterial>() == 368);
 };
 
 pub(super) struct MaterialBindings {
+    pub factors: MaterialFactors,
     pub uv_transforms: MaterialUvTransforms,
     pub textures: [Option<TextureId>; 7],
 }
@@ -67,6 +72,7 @@ impl ModelResources {
                     binding.textures[index].map_or(defaults[index], |id| slots.entries[indices[id.0].unwrap()])
                 });
                 let mut record = BindlessMaterial {
+                    factors: binding.factors,
                     uv_transforms: binding.uv_transforms,
                     image_indices: [0; 8],
                     sampler_indices: [0; 8],
@@ -78,11 +84,30 @@ impl ModelResources {
                 record
             })
             .collect::<Vec<_>>();
-        let mut records = engine
+        let mut materials = engine
             .device()
             .create_buffer_from_data(&records, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        records.set_debug_name("Bindless model materials");
-        Ok(Self { slots, records, missing_textures, _textures: textures })
+        materials.set_debug_name("Bindless model materials");
+        Ok(Self {
+            slots,
+            materials,
+            draw_records: None,
+            missing_textures,
+            _textures: textures,
+        })
+    }
+
+    pub(super) fn upload_draw_records(&mut self, records: &[DrawRecord]) -> VulkanResult<()> {
+        if !records.is_empty() {
+            let mut buffer = self
+                .slots
+                .table
+                .device()
+                .create_buffer_from_data(records, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            buffer.set_debug_name("Model primitive draw records");
+            self.draw_records = Some(buffer);
+        }
+        Ok(())
     }
 
     pub(super) fn belongs_to(&self, engine: &VulkanEngine) -> bool {
@@ -92,7 +117,8 @@ impl ModelResources {
     pub(super) fn bindless_draw(&self) -> BindlessDraw<'_> {
         BindlessDraw {
             set: self.slots.table.set(),
-            records: &self.records,
+            materials: &self.materials,
+            draw_records: self.draw_records.as_ref(),
         }
     }
 

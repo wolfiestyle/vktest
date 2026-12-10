@@ -225,9 +225,9 @@ impl MeshPipelineCache {
                 let layouts = [push_desc_layout, engine.bindless_materials.layout(), *engine.transmission_desc_layout];
                 let layout_count = if scene_transmission { 3 } else { 2 };
                 let push_constants = [vk::PushConstantRange {
-                    stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
                     offset: 0,
-                    size: size_of::<MaterialData>() as _,
+                    size: size_of::<f32>() as _,
                 }];
                 let mut builder = Pipeline::builder_graphics(shader)
                     .dynamic_front_face()
@@ -314,6 +314,11 @@ impl MeshPipelineCache {
                 .stage_flags(vk::ShaderStageFlags::VERTEX),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(6)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
@@ -456,7 +461,15 @@ struct MeshDrawResources<'a, V> {
 #[derive(Clone, Copy)]
 pub(crate) struct BindlessDraw<'a> {
     pub(crate) set: vk::DescriptorSet,
-    pub(crate) records: &'a VkBuffer,
+    pub(crate) materials: &'a VkBuffer,
+    pub(crate) draw_records: Option<&'a VkBuffer>,
+}
+
+#[cfg(feature = "scene")]
+#[derive(Default)]
+pub(crate) struct MeshDrawState {
+    bound_table: Option<vk::DescriptorSet>,
+    transmission_bias_set: bool,
 }
 
 #[cfg(feature = "scene")]
@@ -508,8 +521,8 @@ impl<V: VertexInput> MeshRenderer<V> {
     }
 
     /// # Safety
-    /// Draw ranges and material indices must address the supplied geometry and material buffers.
-    /// The caller must retain the material resources in the returned payload.
+    /// Draw ranges and record indices must address the supplied geometry and shader buffers.
+    /// The caller must retain the model resources in the returned payload.
     pub(crate) unsafe fn render_draws<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone,
         lighting: [&Texture; 3], bindless: BindlessDraw<'_>,
@@ -525,13 +538,6 @@ impl<V: VertexInput> MeshRenderer<V> {
                 "MeshRenderer::render_draws",
                 "submeshes",
                 "draw uses a topology, shading, and alpha mode combination without a pipeline",
-            ));
-        }
-        if self.geometry.extra_uv_buffer.is_none() && submeshes.clone().any(|draw| draw.material_data.extra_uv_count != 0) {
-            return Err(VkError::invalid_argument(
-                "MeshRenderer::render_draws",
-                "submeshes",
-                "draw uses extra UVs without a UV buffer",
             ));
         }
         let has_draws = submeshes.clone().next().is_some();
@@ -558,7 +564,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 bindless,
             };
             // SAFETY: The caller validates the draws and the renderer prepared the uniforms and pipelines above.
-            unsafe { resources.record(engine, &mut recording, submeshes, lighting, &mut None) }?;
+            unsafe { resources.record(engine, &mut recording, submeshes, lighting, &mut MeshDrawState::default()) }?;
         }
         recording.finish()
     }
@@ -579,14 +585,13 @@ impl<V: VertexInput> MeshRenderer<V> {
     }
 
     /// # Safety
-    /// Draw ranges and material indices must address the supplied geometry and material buffers.
+    /// Draw ranges and record indices must address the supplied geometry and shader buffers.
     /// This renderer's object uniforms and pipelines must be prepared for the current frame.
-    /// The guard must be recording on this engine and retain the material resources before submission.
+    /// The guard must be recording on this engine and retain the model resources before submission.
     #[cfg(feature = "scene")]
     pub(crate) unsafe fn record_draws<'a>(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
-        lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>, bindless: BindlessDraw<'_>,
-        bound_table: &mut Option<vk::DescriptorSet>,
+        lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>, bindless: BindlessDraw<'_>, state: &mut MeshDrawState,
     ) -> VulkanResult<()>
     where
         V: 'static,
@@ -602,7 +607,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             bindless,
         };
         // SAFETY: The caller validates the draws, prepared resources, and recording context.
-        unsafe { resources.record(engine, recording, submeshes, lighting, bound_table) }
+        unsafe { resources.record(engine, recording, submeshes, lighting, state) }
     }
 }
 
@@ -624,11 +629,11 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     }
 
     /// # Safety
-    /// The draws must reference valid geometry and bindless material records. The resources
+    /// The draws must reference valid geometry and shader records. The resources
     /// must be prepared for this frame and the guard must be recording on the supplied engine.
     unsafe fn record<'a>(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
-        lighting: [&Texture; 3], bound_table: &mut Option<vk::DescriptorSet>,
+        lighting: [&Texture; 3], state: &mut MeshDrawState,
     ) -> VulkanResult<()> {
         let [irrmap, prefmap, brdf_lut] = lighting;
         let mut submeshes = submeshes.into_iter().peekable();
@@ -646,6 +651,11 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                 "mesh and textures must belong to the engine device",
             ));
         }
+        let draw_records = self.bindless.draw_records.ok_or(VkError::invalid_argument(
+            "mesh draw recording",
+            "draw records",
+            "model has no draw-record buffer",
+        ))?;
         let cmd_buffer = recording.command_buffer();
         recording.bind_vertex_buffer(&self.geometry.vertex_buffer, 0, 0)?;
         if let Some(buffer) = &self.geometry.vertex_pbr_buffer {
@@ -664,6 +674,10 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         let snapshot_for_draw = |draw: &MeshRenderData| self.snapshot.filter(|_| draw.uses_scene_transmission());
         let mut current_pipeline = (first.pipeline_key(), snapshot_for_draw(first).is_some());
         self.bind_draw_pipeline(engine, recording, current_pipeline.0, snapshot_for_draw(first))?;
+        if let Some(snapshot) = self.snapshot.filter(|_| !state.transmission_bias_set) {
+            recording.push_constant_block(&snapshot.lod_bias())?;
+            state.transmission_bias_set = true;
+        }
         let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
             vk::FrontFace::CLOCKWISE
         } else {
@@ -684,7 +698,8 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                 .extra_uv_buffer
                 .as_deref()
                 .map_or(light_buffer_info, VkBuffer::descriptor);
-            let material_buffer_info = self.bindless.records.descriptor();
+            let material_buffer_info = self.bindless.materials.descriptor();
+            let draw_buffer_info = draw_records.descriptor();
             recording.push_descriptor_set(
                 0,
                 &[
@@ -716,11 +731,15 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                         .dst_binding(6)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(slice::from_ref(&material_buffer_info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(7)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(slice::from_ref(&draw_buffer_info)),
                 ],
             )?;
-            if *bound_table != Some(self.bindless.set) {
+            if state.bound_table != Some(self.bindless.set) {
                 recording.bind_descriptor_sets(1, slice::from_ref(&self.bindless.set), &[])?;
-                *bound_table = Some(self.bindless.set);
+                state.bound_table = Some(self.bindless.set);
             }
             let mut current_cull_mode = None;
             for submesh in submeshes {
@@ -730,19 +749,10 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                     self.bind_draw_pipeline(engine, recording, key.0, snapshot)?;
                     current_pipeline = key;
                 }
-                let cull_mode = submesh.material_data.cull_mode();
+                let cull_mode = submesh.cull_mode;
                 if current_cull_mode != Some(cull_mode) {
                     self.device.cmd_set_cull_mode(cmd_buffer, cull_mode);
                     current_cull_mode = Some(cull_mode);
-                }
-                if let Some(snapshot) = snapshot {
-                    let material = MaterialData {
-                        transmission_lod_bias: snapshot.lod_bias(),
-                        ..submesh.material_data
-                    };
-                    recording.push_constant_block(&material)?;
-                } else {
-                    recording.push_constant_block(&submesh.material_data)?;
                 }
                 // SAFETY: The caller guarantees that the offset fits in i32 and the draw stays within the uploaded buffers.
                 self.device.cmd_draw_indexed(
@@ -751,7 +761,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                     1,
                     submesh.index_offset,
                     submesh.vertex_offset as i32,
-                    0,
+                    submesh.record_index,
                 );
             }
         }
@@ -821,17 +831,19 @@ pub(crate) struct MeshRenderData {
     pub shading: MeshShading,
     pub alpha_mode: MeshAlphaMode,
     pub has_vertex_pbr: bool,
-    pub material_data: MaterialData,
+    pub cull_mode: vk::CullModeFlags,
+    pub has_transmission: bool,
+    pub record_index: u32,
 }
 
 #[cfg(feature = "scene")]
 impl MeshRenderData {
     pub(crate) fn uses_scene_transmission(&self) -> bool {
-        self.shading == MeshShading::Pbr && self.material_data.transmission_factor > 0.0
+        self.shading == MeshShading::Pbr && self.has_transmission
     }
 
     pub(crate) fn uses_blending(&self) -> bool {
-        self.alpha_mode == MeshAlphaMode::Blend || self.material_data.transmission_factor > 0.0
+        self.alpha_mode == MeshAlphaMode::Blend || self.has_transmission
     }
 
     pub(crate) fn pipeline_key(&self) -> MeshPipelineVariant {
@@ -1012,7 +1024,7 @@ pub struct PackedExtensionUvSets {
     __: u32,
 }
 
-/// Material flags packed into the shader's `uint shading_flags` word.
+/// Shading overrides and the double-sided flag used by the packed material API.
 #[bitfield_struct::bitfield(u32, order = Lsb)]
 #[derive(Pod, Zeroable)]
 pub struct MaterialShadingFlags {
@@ -1023,6 +1035,104 @@ pub struct MaterialShadingFlags {
     __: u32,
 }
 
+/// Shader data resolved for one primitive. Matches DrawRecord in mesh_material.inc.glsl.
+#[cfg(feature = "scene")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct DrawRecord {
+    pub material_index: u32,
+    pub uv_sets: PackedUvSets,
+    pub extension_uv_sets: PackedExtensionUvSets,
+    pub shading_flags: MaterialShadingFlags,
+    pub extra_uv_offset: u32,
+    pub extra_uv_count: u32,
+    pub extra_uv_base_vertex: u32,
+}
+
+#[cfg(feature = "scene")]
+const _: () = {
+    use std::mem::offset_of;
+
+    assert!(offset_of!(DrawRecord, material_index) == 0);
+    assert!(offset_of!(DrawRecord, uv_sets) == 4);
+    assert!(offset_of!(DrawRecord, extension_uv_sets) == 8);
+    assert!(offset_of!(DrawRecord, shading_flags) == 12);
+    assert!(offset_of!(DrawRecord, extra_uv_offset) == 16);
+    assert!(offset_of!(DrawRecord, extra_uv_count) == 20);
+    assert!(offset_of!(DrawRecord, extra_uv_base_vertex) == 24);
+    assert!(size_of::<DrawRecord>() == 28);
+};
+
+impl PackedExtensionUvSets {
+    #[cfg(feature = "scene")]
+    pub(crate) fn from_selectors(transmission: u8, thickness: u8) -> VulkanResult<Self> {
+        Self::new()
+            .with_transmission_checked(transmission)
+            .and_then(|sets| sets.with_thickness_checked(thickness))
+            .map_err(|_| {
+                VkError::invalid_argument(
+                    "PackedExtensionUvSets::from_selectors",
+                    "UV selectors",
+                    "local UV selector exceeds 63",
+                )
+            })
+    }
+}
+
+/// Shared material factors. Matches MaterialFactors in mesh_material.inc.glsl.
+#[cfg(feature = "scene")]
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct MaterialFactors {
+    pub base_color: Vec4,
+    pub base_pbr: Vec4,
+    pub volume_attenuation: Vec4,
+    pub emissive: Vec3,
+    pub alpha_cutoff: f32,
+    pub transmission_factor: f32,
+    pub ior: f32,
+    pub thickness_factor: f32,
+    _padding: u32,
+}
+
+#[cfg(feature = "scene")]
+impl From<&crate::model::MaterialDesc> for MaterialFactors {
+    fn from(material: &crate::model::MaterialDesc) -> Self {
+        Self {
+            base_color: material.base_color,
+            base_pbr: Vec4::new(
+                material.occlusion_strength,
+                material.roughness,
+                material.metallic,
+                material.normal_scale,
+            ),
+            volume_attenuation: material.attenuation_color.extend(material.attenuation_distance),
+            emissive: material.emissive,
+            alpha_cutoff: material.alpha_cutoff,
+            transmission_factor: material.transmission_factor,
+            ior: material.ior,
+            thickness_factor: material.thickness_factor,
+            _padding: 0,
+        }
+    }
+}
+
+#[cfg(feature = "scene")]
+const _: () = {
+    use std::mem::offset_of;
+
+    assert!(offset_of!(MaterialFactors, base_color) == 0);
+    assert!(offset_of!(MaterialFactors, base_pbr) == 16);
+    assert!(offset_of!(MaterialFactors, volume_attenuation) == 32);
+    assert!(offset_of!(MaterialFactors, emissive) == 48);
+    assert!(offset_of!(MaterialFactors, alpha_cutoff) == 60);
+    assert!(offset_of!(MaterialFactors, transmission_factor) == 64);
+    assert!(offset_of!(MaterialFactors, ior) == 68);
+    assert!(offset_of!(MaterialFactors, thickness_factor) == 72);
+    assert!(size_of::<MaterialFactors>() == 80);
+};
+
+/// Material and UV data in the original packed layout, available to callers of the glTF conversion API.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MaterialData {
@@ -1068,25 +1178,23 @@ impl Default for MaterialData {
 }
 
 impl MaterialData {
-    #[cfg(feature = "scene")]
+    #[cfg(feature = "gltf")]
     pub(crate) fn from_desc(
         material: &crate::model::MaterialDesc, uv_sets: PackedUvSets, transmission_uv: u8, thickness_uv: u8,
     ) -> VulkanResult<Self> {
-        let extension_uv_sets = PackedExtensionUvSets::new()
-            .with_transmission_checked(transmission_uv)
-            .and_then(|sets| sets.with_thickness_checked(thickness_uv))
-            .map_err(|_| VkError::invalid_argument("MaterialData::from_desc", "extension_uv_sets", "local UV selector exceeds 63"))?;
+        let extension_uv_sets = PackedExtensionUvSets::from_selectors(transmission_uv, thickness_uv)?;
+        let factors = MaterialFactors::from(material);
         let mut data = Self {
-            base_color: material.base_color,
-            base_pbr: Vec3::new(material.occlusion_strength, material.roughness, material.metallic),
-            normal_scale: material.normal_scale,
-            volume_attenuation: material.attenuation_color.extend(material.attenuation_distance),
-            emissive: material.emissive,
+            base_color: factors.base_color,
+            base_pbr: factors.base_pbr.truncate(),
+            normal_scale: factors.base_pbr.w,
+            volume_attenuation: factors.volume_attenuation,
+            emissive: factors.emissive,
             uv_sets,
-            alpha_cutoff: material.alpha_cutoff,
-            transmission_factor: material.transmission_factor,
-            ior: material.ior,
-            thickness_factor: material.thickness_factor,
+            alpha_cutoff: factors.alpha_cutoff,
+            transmission_factor: factors.transmission_factor,
+            ior: factors.ior,
+            thickness_factor: factors.thickness_factor,
             extension_uv_sets,
             ..Self::default()
         };
@@ -1106,14 +1214,6 @@ impl MaterialData {
     /// Render both sides of a triangle when enabled.
     pub fn set_double_sided(&mut self, enabled: bool) {
         self.shading_flags.set_double_sided(enabled);
-    }
-
-    pub(crate) fn cull_mode(&self) -> vk::CullModeFlags {
-        if self.shading_flags.double_sided() && self.thickness_factor == 0.0 {
-            vk::CullModeFlags::NONE
-        } else {
-            vk::CullModeFlags::BACK
-        }
     }
 }
 
@@ -1338,7 +1438,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn material_draw_flags_have_separate_push_constant_offsets() {
+    fn legacy_material_data_preserves_layout() {
         use std::mem::{align_of, offset_of};
 
         assert_eq!(size_of::<PackedUvSets>(), size_of::<u32>());

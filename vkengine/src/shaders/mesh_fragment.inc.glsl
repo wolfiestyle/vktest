@@ -1,3 +1,4 @@
+#define DRAW_RECORD_INDEX frag.draw_index
 #include "mesh_material.inc.glsl"
 
 // Match MeshAlphaMode in renderer.rs.
@@ -9,10 +10,10 @@ const uint ALPHA_BLEND = 2u;
 layout(set = 1, binding = 0) uniform sampler material_samplers[];
 layout(set = 1, binding = 1) uniform texture2D material_images[];
 
-// The material index is a push constant, so the descriptor indices are uniform per draw.
+// Each draw uses one record, so its descriptor indices are dynamically uniform.
 #define MATERIAL_TEXTURE(slot) sampler2D( \
-    material_images[bindless_materials[material.material_index].image_indices[slot]], \
-    material_samplers[bindless_materials[material.material_index].sampler_indices[slot]])
+    material_images[bindless_material.image_indices[slot]], \
+    material_samplers[bindless_material.sampler_indices[slot]])
 #define texColor MATERIAL_TEXTURE(0)
 #define texMetalRough MATERIAL_TEXTURE(1)
 #define texNormal MATERIAL_TEXTURE(2)

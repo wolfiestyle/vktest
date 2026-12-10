@@ -22,9 +22,10 @@ layout(binding = 0) uniform ObjectUniforms {
     float perspective;
 };
 
+#define DRAW_RECORD_INDEX uint(gl_InstanceIndex)
 #include "mesh_material.inc.glsl"
 
-#define uv_transforms bindless_materials[material.material_index].transforms
+#define uv_transforms bindless_material.transforms
 
 layout(set = 0, binding = 5, std430) readonly buffer ExtraUvBuffer {
     vec2 extra_uvs[];
@@ -39,9 +40,9 @@ vec2 materialUV(uint uv_sets, int slot, UvTransform transform) {
     vec2 coords = vec2(0.0);
     if (uv_set < INLINE_UVS) {
         coords = inTexCoords[uv_set];
-    } else if (uv_set - INLINE_UVS < material.extra_uv_count) {
-        uint vertex = uint(gl_VertexIndex) - material.extra_uv_base_vertex;
-        uint index = material.extra_uv_offset + vertex * material.extra_uv_count + (uv_set - INLINE_UVS);
+    } else if (uv_set - INLINE_UVS < draw_record.extra_uv_count) {
+        uint vertex = uint(gl_VertexIndex) - draw_record.extra_uv_base_vertex;
+        uint index = draw_record.extra_uv_offset + vertex * draw_record.extra_uv_count + (uv_set - INLINE_UVS);
         coords = extra_uvs[index];
     }
     vec3 uv = vec3(coords, 1.0);
@@ -49,7 +50,7 @@ vec2 materialUV(uint uv_sets, int slot, UvTransform transform) {
 }
 
 vec2 materialUV(int slot, UvTransform transform) {
-    return materialUV(material.uv_sets, slot, transform);
+    return materialUV(draw_record.uv_sets, slot, transform);
 }
 
 vec4 linearVertexColor() {

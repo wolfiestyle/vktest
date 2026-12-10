@@ -7,8 +7,10 @@ use crate::model::{
     ImageId, Indices, MaterialDesc, MeshData, MeshPrimitive, ModelData, PrimitiveTopology, ResolvedTextureSource, TextureData,
     TextureFormatSelection, TextureId, TextureImage, TextureMipSelection, TexturePixels, Vertex,
 };
-use crate::renderer::{MaterialUvTransforms, MeshGeometry};
-use crate::{FormatInfo, ImageData, MaterialData, MeshRenderData, MeshShading, PackedUvSets, Texture, VkError, VulkanEngine, VulkanResult};
+use crate::renderer::{DrawRecord, MaterialFactors, MaterialUvTransforms, MeshGeometry};
+use crate::{
+    FormatInfo, ImageData, MeshRenderData, MeshShading, PackedExtensionUvSets, PackedUvSets, Texture, VkError, VulkanEngine, VulkanResult,
+};
 use ash::vk;
 use glam::Affine2;
 use std::collections::{HashMap, HashSet};
@@ -31,30 +33,63 @@ impl SceneModel {
 pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
-    let resources = Arc::new(upload_materials(engine, data)?);
+    let device = engine.device();
+    let max_storage_range = device.dev_info().max_storage_buffer_range as usize;
+    let primitive_count = data.meshes.iter().map(|mesh| mesh.primitives.len()).sum::<usize>();
+    if primitive_count > max_storage_range / size_of::<DrawRecord>() {
+        return Err(VkError::invalid_argument(
+            "model draw upload",
+            "primitives",
+            "draw records exceed maxStorageBufferRange",
+        ));
+    }
+
+    let mut resources = upload_materials(engine, data)?;
     let default = MaterialDesc::default();
-    let meshes = if data.meshes.is_empty() {
-        Vec::new()
-    } else {
-        let device = engine.device();
-        let packed = PackedGeometry::new(&data.meshes, device.dev_info().max_storage_buffer_range as usize)?;
+    let mut draw_records = Vec::with_capacity(primitive_count);
+    let mut prepared_meshes = Vec::with_capacity(data.meshes.len());
+    if !data.meshes.is_empty() {
+        let packed = PackedGeometry::new(&data.meshes, max_storage_range)?;
         let geometry = match &packed.indices {
             Indices::U16(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
             Indices::U32(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
         };
-        data.meshes
-            .iter()
-            .zip(packed.offsets)
-            .map(|(mesh, offsets)| {
-                // Use a distinct geometry object per mesh for draw-source validation.
-                let mut geometry = (*geometry).clone();
-                if !packed.shared_extra_uvs {
-                    geometry = geometry.with_local_extra_uvs(&mesh.extra_uvs)?;
+        for (mesh, offsets) in data.meshes.iter().zip(packed.offsets) {
+            // Keep a distinct geometry object per mesh for draw-source validation.
+            let mut geometry = (*geometry).clone();
+            if !packed.shared_extra_uvs {
+                geometry = geometry.with_local_extra_uvs(&mesh.extra_uvs)?;
+            }
+            let mut primitives = Vec::with_capacity(mesh.primitives.len());
+            for primitive in &mesh.primitives {
+                let material = primitive.material.map_or(&default, |id| &data.materials[id.0]);
+                let (mut draw, mut record) = resolve_draw(primitive, material)?;
+                // The buffer range checks bound both indices to u32.
+                draw.record_index = draw_records.len() as u32;
+                record.material_index = primitive.material.map_or(0, |id| id.0 + 1) as u32;
+                offsets.rebase(&mut draw, &mut record)?;
+                if material
+                    .normal_texture
+                    .is_some_and(|binding| resources.texture_is_missing(binding.texture))
+                {
+                    record.shading_flags.set_disable_normal_map(true);
                 }
-                upload_mesh(data, mesh, &default, &resources, Arc::new(geometry), offsets)
-            })
-            .collect::<VulkanResult<Vec<_>>>()?
-    };
+                draw_records.push(record);
+                primitives.push((draw, primitive.bounds));
+            }
+            prepared_meshes.push((mesh.name.clone(), Arc::new(geometry), primitives));
+        }
+    }
+    resources.upload_draw_records(&draw_records)?;
+    let resources = Arc::new(resources);
+    let meshes: Vec<_> = prepared_meshes
+        .into_iter()
+        .map(|(name, geometry, primitives)| {
+            // SAFETY: Model validation checked the local geometry and material references.
+            // Packing rebased the geometry and each draw record was written at its assigned index.
+            Arc::new(unsafe { UploadedMesh::new(name, geometry, primitives, Arc::clone(&resources)) })
+        })
+        .collect();
 
     let scenes = data
         .scenes
@@ -210,7 +245,7 @@ impl PackedGeometry {
 }
 
 impl MeshOffsets {
-    fn rebase(self, draw: &mut MeshRenderData) -> VulkanResult<()> {
+    fn rebase(self, draw: &mut MeshRenderData, record: &mut DrawRecord) -> VulkanResult<()> {
         let error = || VkError::invalid_argument("upload_model", "geometry", "packed draw range exceeds Vulkan's addressable offsets");
         let add_offset = |base: usize, offset: u32| {
             base.checked_add(offset as usize)
@@ -221,46 +256,15 @@ impl MeshOffsets {
         draw.index_offset.checked_add(draw.index_count).ok_or_else(error)?;
         draw.vertex_offset = add_offset(self.vertex, draw.vertex_offset)?;
         i32::try_from(draw.vertex_offset).map_err(|_| error())?;
-        if draw.material_data.extra_uv_count != 0 {
-            draw.material_data.extra_uv_offset = add_offset(self.extra_uv, draw.material_data.extra_uv_offset)?;
-            draw.material_data.extra_uv_base_vertex = draw.vertex_offset;
+        if record.extra_uv_count != 0 {
+            record.extra_uv_offset = add_offset(self.extra_uv, record.extra_uv_offset)?;
+            record.extra_uv_base_vertex = draw.vertex_offset;
         }
         Ok(())
     }
 }
 
-fn upload_mesh(
-    data: &ModelData, mesh: &MeshData, default: &MaterialDesc, resources: &Arc<ModelResources>, geometry: Arc<MeshGeometry<Vertex>>,
-    offsets: MeshOffsets,
-) -> VulkanResult<Arc<UploadedMesh>> {
-    let primitives = mesh
-        .primitives
-        .iter()
-        .map(|primitive| {
-            let material = primitive.material.map_or(default, |id| &data.materials[id.0]);
-            let material_index = primitive.material.map_or(0, |id| id.0 + 1);
-            let mut draw = resolve_draw(primitive, material)?;
-            // The bindless material buffer size was validated against maxStorageBufferRange.
-            draw.material_data._reserved[0] = material_index as u32;
-            offsets.rebase(&mut draw)?;
-            if material
-                .normal_texture
-                .is_some_and(|binding| resources.texture_is_missing(binding.texture))
-            {
-                draw.material_data.set_normal_map_enabled(false);
-            }
-            Ok((draw, primitive.bounds))
-        })
-        .collect::<VulkanResult<Vec<_>>>()?;
-
-    // SAFETY: Model validation checked the local ranges and indices. Packing copies those
-    // ranges in order, and rebasing checks the draw offsets. The mesh retains the descriptors.
-    Ok(Arc::new(unsafe {
-        UploadedMesh::new(mesh.name.clone(), geometry, primitives, Arc::clone(resources))
-    }))
-}
-
-pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -> VulkanResult<MeshRenderData> {
+pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -> VulkanResult<(MeshRenderData, DrawRecord)> {
     let topology = match primitive.topology {
         PrimitiveTopology::Points => vk::PrimitiveTopology::POINT_LIST,
         PrimitiveTopology::Lines => vk::PrimitiveTopology::LINE_LIST,
@@ -273,15 +277,22 @@ pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -
     };
     let uvs = primitive.uvs;
     let uv_sets = PackedUvSets::from_selectors([uvs.base_color, uvs.metallic_roughness, uvs.normal, uvs.emissive, uvs.occlusion])?;
-    let mut material_data = MaterialData::from_desc(material, uv_sets, uvs.transmission, uvs.thickness)?;
-    if uvs.extra_count != 0 {
-        material_data.extra_uv_offset = uvs.extra_offset;
-        material_data.extra_uv_count = uvs.extra_count;
-        material_data.extra_uv_base_vertex = primitive.vertices.start;
-    }
-    material_data.set_normal_map_enabled(shading == MeshShading::Pbr && material.normal_texture.is_some() && primitive.has_tangents);
-    material_data.set_unlit_emissive_enabled(material.shading != MeshShading::Unlit);
-    Ok(MeshRenderData {
+    let mut record = DrawRecord {
+        material_index: 0,
+        uv_sets,
+        extension_uv_sets: PackedExtensionUvSets::from_selectors(uvs.transmission, uvs.thickness)?,
+        shading_flags: Default::default(),
+        extra_uv_offset: uvs.extra_offset,
+        extra_uv_count: uvs.extra_count,
+        extra_uv_base_vertex: if uvs.extra_count > 0 { primitive.vertices.start } else { 0 },
+    };
+    record
+        .shading_flags
+        .set_disable_normal_map(shading != MeshShading::Pbr || material.normal_texture.is_none() || !primitive.has_tangents);
+    record
+        .shading_flags
+        .set_unlit_base_color_only(material.shading == MeshShading::Unlit);
+    let draw = MeshRenderData {
         index_offset: primitive.indices.start,
         index_count: primitive.indices.end - primitive.indices.start,
         vertex_offset: primitive.vertices.start,
@@ -289,8 +300,15 @@ pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -
         shading,
         has_vertex_pbr: primitive.has_vertex_pbr,
         alpha_mode: material.alpha_mode,
-        material_data,
-    })
+        cull_mode: if material.double_sided && material.thickness_factor == 0.0 {
+            vk::CullModeFlags::NONE
+        } else {
+            vk::CullModeFlags::BACK
+        },
+        has_transmission: material.transmission_factor > 0.0,
+        record_index: 0,
+    };
+    Ok((draw, record))
 }
 
 pub(super) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<ModelResources> {
@@ -358,6 +376,7 @@ pub(super) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
                 textures[0] = checkerboard;
             }
             MaterialBindings {
+                factors: MaterialFactors::from(material),
                 uv_transforms: MaterialUvTransforms::from_affines(
                     slots.map(|binding| binding.map_or(Affine2::IDENTITY, |binding| binding.transform)),
                 ),
@@ -747,7 +766,7 @@ mod tests {
             ..Default::default()
         };
         model.validate()?;
-        let mut draw = resolve_draw(&primitive, &MaterialDesc::default())?;
+        let (mut draw, mut record) = resolve_draw(&primitive, &MaterialDesc::default())?;
         let packed = PackedGeometry::new(&model.meshes, 56)?;
         assert!(packed.shared_extra_uvs);
         assert!(matches!(packed.indices, Indices::U32(ref indices) if indices == &[0, 2, 1, 0, 0, 1, 2]));
@@ -757,18 +776,18 @@ mod tests {
         assert_eq!(packed.vertex_pbr[3..], model.meshes[2].vertex_pbr);
         assert_eq!(packed.extra_uvs[..3], model.meshes[0].extra_uvs);
         assert_eq!(packed.extra_uvs[3..], model.meshes[2].extra_uvs);
-        packed.offsets[2].rebase(&mut draw)?;
+        packed.offsets[2].rebase(&mut draw, &mut record)?;
         assert_eq!((draw.index_offset, draw.index_count, draw.vertex_offset), (4, 3, 4));
-        assert_eq!(draw.material_data.extra_uv_base_vertex, 4);
-        assert_eq!(draw.material_data.extra_uv_offset, 4);
+        assert_eq!(record.extra_uv_base_vertex, 4);
+        assert_eq!(record.extra_uv_offset, 4);
 
         let local = PackedGeometry::new(&model.meshes, 32)?;
         assert!(!local.shared_extra_uvs);
         assert!(local.extra_uvs.is_empty());
-        let mut draw = resolve_draw(&primitive, &MaterialDesc::default())?;
-        local.offsets[2].rebase(&mut draw)?;
-        assert_eq!(draw.material_data.extra_uv_base_vertex, 4);
-        assert_eq!(draw.material_data.extra_uv_offset, 1);
+        let (mut draw, mut record) = resolve_draw(&primitive, &MaterialDesc::default())?;
+        local.offsets[2].rebase(&mut draw, &mut record)?;
+        assert_eq!(record.extra_uv_base_vertex, 4);
+        assert_eq!(record.extra_uv_offset, 1);
 
         let narrow = PackedGeometry::new(&model.meshes[..2], 56)?;
         assert!(matches!(narrow.indices, Indices::U16(ref indices) if indices == &[0, 2, 1]));
@@ -1049,33 +1068,33 @@ mod tests {
             }),
             ..MaterialDesc::default()
         };
-        let draw = resolve_draw(&primitive, &material).unwrap();
+        let (draw, record) = resolve_draw(&primitive, &material).unwrap();
         assert_eq!((draw.index_offset, draw.index_count, draw.vertex_offset), (12, 6, 4));
         assert_eq!(draw.shading, MeshShading::Pbr);
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
         assert!(!draw.uses_scene_transmission());
-        assert_eq!(draw.material_data.alpha_cutoff, 0.25);
-        assert_eq!(draw.material_data.uv_sets.normal(), 2);
-        assert_eq!(draw.material_data.extra_uv_offset, 8);
-        assert_eq!(draw.material_data.extra_uv_count, 1);
-        assert_eq!(draw.material_data.extra_uv_base_vertex, 4);
-        assert_eq!(draw.material_data.cull_mode(), vk::CullModeFlags::NONE);
-        assert!(draw.material_data.shading_flags.disable_normal_map());
+        assert_eq!(MaterialFactors::from(&material).alpha_cutoff, 0.25);
+        assert_eq!(record.uv_sets.normal(), 2);
+        assert_eq!(record.extra_uv_offset, 8);
+        assert_eq!(record.extra_uv_count, 1);
+        assert_eq!(record.extra_uv_base_vertex, 4);
+        assert_eq!(draw.cull_mode, vk::CullModeFlags::NONE);
+        assert!(record.shading_flags.disable_normal_map());
 
         primitive.has_tangents = true;
         let material = MaterialDesc {
             transmission_factor: 0.75,
             ..material
         };
-        let draw = resolve_draw(&primitive, &material).unwrap();
-        assert!(!draw.material_data.shading_flags.disable_normal_map());
+        let (draw, record) = resolve_draw(&primitive, &material).unwrap();
+        assert!(!record.shading_flags.disable_normal_map());
         assert!(draw.uses_scene_transmission());
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
 
         primitive.has_normals = false;
-        let draw = resolve_draw(&primitive, &material).unwrap();
+        let (draw, record) = resolve_draw(&primitive, &material).unwrap();
         assert_eq!(draw.shading, MeshShading::Unlit);
         assert!(!draw.uses_scene_transmission());
-        assert!(draw.material_data.shading_flags.disable_normal_map());
+        assert!(record.shading_flags.disable_normal_map());
     }
 }

@@ -31,9 +31,11 @@ layout(set = 0, binding = 4) uniform sampler2D BRDF_lut;
 
 #ifdef SCENE_TRANSMISSION
 layout(set = 2, binding = 0) uniform sampler2D opaqueScene;
+layout(push_constant) uniform TransmissionPass {
+    float lod_bias;
+} transmission_pass;
 #endif
 
-#include "mesh_fragment.inc.glsl"
 
 layout(location = 0) in FragIn {
     vec3 Pos;
@@ -53,7 +55,10 @@ layout(location = 0) in FragIn {
 #ifdef SCENE_TRANSMISSION
     vec2 uvThickness;
 #endif
+    flat uint draw_index;
 } frag;
+
+#include "mesh_fragment.inc.glsl"
 
 layout(location = 0) out vec4 outColor;
 
@@ -182,7 +187,7 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
         }
         vec2 uv = snapshotPixel / vec2(textureSize(opaqueScene, 0));
         float mip = roughness * transmissionRoughnessScale * float(textureQueryLevels(opaqueScene) - 1);
-        mip += material.transmission_lod_bias * smoothstep(0.0, 1.0, mip);
+        mip += transmission_pass.lod_bias * smoothstep(0.0, 1.0, mip);
         vec3 background = textureLod(opaqueScene, uv, mip).rgb;
         ambient += background * volumeTransmittance * albedo * max(Edss, vec3(0.0)) * transmission;
     }

@@ -610,7 +610,7 @@ impl LightData {
 }
 
 impl MaterialData {
-    /// Build draw constants from a shared glTF material and the primitive's local UV selectors.
+    /// Convert a glTF material and local UV selectors to the original packed material layout.
     pub fn from_gltf(material: &gltf_import::Material, uv_sets: TextureUvSets) -> VulkanResult<Self> {
         let packed_uvs = PackedUvSets::from_selectors([
             uv_sets.base_color,
@@ -628,11 +628,11 @@ impl MaterialData {
 mod tests {
     use super::*;
     use crate::MeshRenderData;
-    use crate::renderer::MeshPipelineVariant;
+    use crate::renderer::{DrawRecord, MaterialFactors, MeshPipelineVariant};
     use crate::scene::upload::resolve_draw;
     use gltf_import::{BoundingBox, GltfData, Primitives, TextureInfo, VertexAttribs};
 
-    fn resolve_gltf_draw(prims: &gltf_import::Primitives, material: &gltf_import::Material) -> VulkanResult<MeshRenderData> {
+    fn resolve_gltf_draw(prims: &gltf_import::Primitives, material: &gltf_import::Material) -> VulkanResult<(MeshRenderData, DrawRecord)> {
         let primitive = convert_primitive(prims)?;
         let material = convert_material(material, |index, _| TextureId(index));
         resolve_draw(&primitive, &material)
@@ -680,7 +680,7 @@ mod tests {
             let mesh = &model.meshes[0];
             assert_eq!(mesh.primitives[1].vertices, mesh.primitives[2].vertices);
             for (i, primitive) in mesh.primitives.iter().enumerate() {
-                let draw = resolve_draw(primitive, &MaterialDesc::default()).unwrap();
+                let (draw, _) = resolve_draw(primitive, &MaterialDesc::default()).unwrap();
                 assert_eq!(draw.pipeline_key().vertex_pbr, vertex_pbr && i != 0);
             }
             if vertex_pbr {
@@ -794,7 +794,7 @@ mod tests {
         for ((imported, material), ior) in document.materials.iter().zip(&model.materials).zip(expected) {
             assert_eq!(imported.ior, ior);
             assert_eq!(material.ior, ior);
-            let data = MaterialData::from_desc(material, PackedUvSets::new(), 0, 0).unwrap();
+            let data = MaterialFactors::from(material);
             assert_eq!(data.ior, ior);
         }
         assert_eq!(MaterialData::default().ior, 1.5);
@@ -877,7 +877,7 @@ mod tests {
             material.alpha_mode = mode;
             for (factor, blended) in [(0.75, true), (0.0, expected_blending_at_zero)] {
                 material.transmission_factor = factor;
-                let draw = resolve_draw(primitive, &material).unwrap();
+                let (draw, record) = resolve_draw(primitive, &material).unwrap();
                 assert_eq!(
                     draw.pipeline_key(),
                     MeshPipelineVariant {
@@ -888,13 +888,14 @@ mod tests {
                         vertex_pbr: false
                     }
                 );
-                assert_eq!(draw.material_data.transmission_factor, factor);
-                assert_eq!(draw.material_data.extension_uv_sets.transmission(), 2);
-                assert_eq!(draw.material_data.extension_uv_sets.thickness(), 2);
-                assert_eq!(draw.material_data.thickness_factor, 0.5);
-                assert_eq!(draw.material_data.volume_attenuation.to_array(), [1.0, 0.5, 0.25, 2.0]);
-                assert_eq!(draw.material_data.cull_mode(), vk::CullModeFlags::BACK);
-                assert_eq!(draw.material_data.alpha_cutoff, 0.25);
+                let factors = MaterialFactors::from(&material);
+                assert_eq!(factors.transmission_factor, factor);
+                assert_eq!(record.extension_uv_sets.transmission(), 2);
+                assert_eq!(record.extension_uv_sets.thickness(), 2);
+                assert_eq!(factors.thickness_factor, 0.5);
+                assert_eq!(factors.volume_attenuation.to_array(), [1.0, 0.5, 0.25, 2.0]);
+                assert_eq!(draw.cull_mode, vk::CullModeFlags::BACK);
+                assert_eq!(factors.alpha_cutoff, 0.25);
             }
         }
     }
@@ -942,7 +943,8 @@ mod tests {
         for (material, (mode, cutoff, cull_mode)) in document.materials.iter().zip(expected) {
             for (unlit, shading) in [(false, MeshShading::Pbr), (true, MeshShading::Unlit)] {
                 let material = Material { unlit, ..material.clone() };
-                let draw = resolve_gltf_draw(&primitive, &material).unwrap();
+                let (draw, _) = resolve_gltf_draw(&primitive, &material).unwrap();
+                let factors = MaterialFactors::from(&convert_material(&material, |index, _| TextureId(index)));
                 assert_eq!(
                     draw.pipeline_key(),
                     MeshPipelineVariant {
@@ -953,8 +955,8 @@ mod tests {
                         vertex_pbr: false
                     }
                 );
-                assert_eq!(draw.material_data.alpha_cutoff, cutoff);
-                assert_eq!(draw.material_data.cull_mode(), cull_mode);
+                assert_eq!(factors.alpha_cutoff, cutoff);
+                assert_eq!(draw.cull_mode, cull_mode);
             }
         }
     }
@@ -996,7 +998,7 @@ mod tests {
                     extra_uv_count: 0,
                     has_vertex_pbr: false,
                 };
-                let draw = resolve_gltf_draw(&primitive, &material).unwrap();
+                let (draw, record) = resolve_gltf_draw(&primitive, &material).unwrap();
                 assert_eq!(
                     draw.pipeline_key(),
                     MeshPipelineVariant {
@@ -1007,8 +1009,8 @@ mod tests {
                         vertex_pbr: false
                     }
                 );
-                assert_eq!(draw.material_data.uv_sets.normal(), 1);
-                assert_eq!(draw.material_data.shading_flags.disable_normal_map(), !normal_map);
+                assert_eq!(record.uv_sets.normal(), 1);
+                assert_eq!(record.shading_flags.disable_normal_map(), !normal_map);
             }
         }
     }
@@ -1053,7 +1055,7 @@ mod tests {
                 extra_uv_count: 0,
                 has_vertex_pbr: false,
             };
-            let draw = resolve_gltf_draw(&primitive, material).unwrap();
+            let (draw, record) = resolve_gltf_draw(&primitive, material).unwrap();
             assert_eq!(
                 draw.pipeline_key(),
                 MeshPipelineVariant {
@@ -1064,8 +1066,8 @@ mod tests {
                     vertex_pbr: false
                 }
             );
-            assert!(draw.material_data.shading_flags.disable_normal_map());
-            assert!(draw.material_data.shading_flags.unlit_base_color_only());
+            assert!(record.shading_flags.disable_normal_map());
+            assert!(record.shading_flags.unlit_base_color_only());
         }
     }
 
@@ -1094,15 +1096,14 @@ mod tests {
                 unlit,
                 ..Material::DEFAULT
             };
-            let draw = resolve_gltf_draw(&primitive, &material).unwrap();
+            let (draw, record) = resolve_gltf_draw(&primitive, &material).unwrap();
             assert_eq!(draw.shading, MeshShading::Unlit);
-            let data = draw.material_data;
-            assert_eq!(data.uv_sets.base_color(), 2);
-            assert_eq!(data.uv_sets.emissive(), 3);
-            assert_eq!(data.extra_uv_offset, 11);
-            assert_eq!(data.extra_uv_count, 2);
-            assert_eq!(data.extra_uv_base_vertex, draw.vertex_offset);
-            assert_eq!(data.shading_flags.unlit_base_color_only(), unlit);
+            assert_eq!(record.uv_sets.base_color(), 2);
+            assert_eq!(record.uv_sets.emissive(), 3);
+            assert_eq!(record.extra_uv_offset, 11);
+            assert_eq!(record.extra_uv_count, 2);
+            assert_eq!(record.extra_uv_base_vertex, draw.vertex_offset);
+            assert_eq!(record.shading_flags.unlit_base_color_only(), unlit);
         }
     }
 

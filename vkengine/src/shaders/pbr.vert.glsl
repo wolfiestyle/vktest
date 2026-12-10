@@ -25,9 +25,11 @@ layout(location = 0) out FragOut {
 #ifdef SCENE_TRANSMISSION
     vec2 uvThickness;
 #endif
+    flat uint draw_index;
 } frag;
 
 void main() {
+    frag.draw_index = DRAW_RECORD_INDEX;
     gl_Position = mvp * vec4(inPosition, 1.0);
     gl_PointSize = 1.0;
     frag.Pos = (model * vec4(inPosition, 1.0)).xyz;
@@ -47,11 +49,11 @@ void main() {
     frag.uvNormal = materialUV(2, uv_transforms.normal);
     frag.uvEmissive = materialUV(3, uv_transforms.emissive);
     frag.uvOcclusion = materialUV(4, uv_transforms.occlusion);
-    frag.uvTransmission = materialUV(material.extension_uv_sets, TRANSMISSION_UV_SLOT, uv_transforms.transmission);
+    frag.uvTransmission = materialUV(draw_record.extension_uv_sets, TRANSMISSION_UV_SLOT, uv_transforms.transmission);
 #ifdef SCENE_TRANSMISSION
     frag.uvThickness = vec2(0.0);
     if (material.thickness_factor > 0.0) {
-        frag.uvThickness = materialUV(material.extension_uv_sets, THICKNESS_UV_SLOT, uv_transforms.thickness);
+        frag.uvThickness = materialUV(draw_record.extension_uv_sets, THICKNESS_UV_SLOT, uv_transforms.thickness);
     }
 #endif
 }

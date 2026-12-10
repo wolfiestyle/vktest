@@ -2,7 +2,7 @@ use super::frustum::Frustum;
 use super::material::ModelResources;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
-use crate::renderer::{MeshGeometry, MeshPipelineVariant};
+use crate::renderer::{MeshDrawState, MeshGeometry, MeshPipelineVariant};
 use crate::{
     Camera, CmdBufferRing, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading,
     Texture, VkBuffer, VkError, VulkanEngine, VulkanResult,
@@ -59,7 +59,7 @@ struct BoundedPrimitive {
 impl UploadedMesh {
     /// # Safety
     /// Each draw must reference valid index, vertex, and extra UV ranges in this geometry
-    /// and use a material descriptor owned by `resources`.
+    /// and use a draw record owned by `resources`.
     pub(super) unsafe fn new(
         name: Option<String>, geometry: Arc<MeshGeometry<Vertex>>, primitives: impl IntoIterator<Item = (MeshRenderData, Option<Aabb>)>,
         resources: Arc<ModelResources>,
@@ -337,7 +337,7 @@ impl BlendRenderer {
             let _label = engine
                 .device()
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
-            let mut bound_table = None;
+            let mut state = MeshDrawState::default();
             for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
                 recording.keep_alive(run[0].1.mesh.clone());
                 // SAFETY: These draws were validated at upload and each mesh passed the source
@@ -351,7 +351,7 @@ impl BlendRenderer {
                         lighting,
                         snapshot.map(Arc::as_ref),
                         run[0].1.mesh.materials.bindless_draw(),
-                        &mut bound_table,
+                        &mut state,
                     )
                 }?;
             }

@@ -7,9 +7,11 @@ layout(location = 0) out FragOut {
     vec2 uvEmissive;
     vec2 uvMetalRough;
     vec2 uvTransmission;
+    flat uint draw_index;
 } frag;
 
 void main() {
+    frag.draw_index = DRAW_RECORD_INDEX;
     gl_Position = mvp * vec4(inPosition, 1.0);
     gl_PointSize = 1.0;
     frag.Color = linearVertexColor();
@@ -19,6 +21,6 @@ void main() {
     frag.uvTransmission = vec2(0.0);
     if (material.transmission_factor > 0.0) {
         frag.uvMetalRough = materialUV(1, uv_transforms.metallic_roughness);
-        frag.uvTransmission = materialUV(material.extension_uv_sets, TRANSMISSION_UV_SLOT, uv_transforms.transmission);
+        frag.uvTransmission = materialUV(draw_record.extension_uv_sets, TRANSMISSION_UV_SLOT, uv_transforms.transmission);
     }
 }
