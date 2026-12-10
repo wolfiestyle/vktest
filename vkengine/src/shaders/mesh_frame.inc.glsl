@@ -22,6 +22,6 @@ mat4 transformMatrix(uint offset) {
 }
 
 mat3 meshNormalMatrix(uint offset) {
-    return mat3(transformColumn(offset + 8u).xyz, transformColumn(offset + 9u).xyz,
-                transformColumn(offset + 10u).xyz);
+    return mat3(transformColumn(offset + 4u).xyz, transformColumn(offset + 5u).xyz,
+                transformColumn(offset + 6u).xyz);
 }

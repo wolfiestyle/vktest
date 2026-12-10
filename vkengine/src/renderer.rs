@@ -499,7 +499,7 @@ pub(crate) struct MeshFrame {
 pub(crate) struct MeshFrameUpload {
     // Both arrays share one storage binding. Draw entries contain the primitive index
     // and a transform offset in uvec4 units. The uniform block locates the draw array.
-    transforms: Vec<[Mat4; 3]>,
+    transforms: Vec<[Mat4; 2]>,
     draws: Vec<[u32; 4]>,
     uniforms: Option<UploadBuffer>,
     records: Option<UploadBuffer>,
@@ -512,9 +512,9 @@ impl MeshFrameUpload {
         self.draws.clear();
     }
 
-    pub(crate) fn push_transform(&mut self, engine: &VulkanEngine, transform: Affine3A) -> VulkanResult<u32> {
-        // A transform occupies twelve uvec4 entries in the shared storage buffer.
-        let words_per_transform = size_of::<[Mat4; 3]>() / size_of::<[u32; 4]>();
+    pub(crate) fn push_transform(&mut self, transform: Affine3A) -> VulkanResult<u32> {
+        // A transform occupies eight uvec4 entries in the shared storage buffer.
+        let words_per_transform = size_of::<[Mat4; 2]>() / size_of::<[u32; 4]>();
         let offset = self
             .transforms
             .len()
@@ -525,7 +525,7 @@ impl MeshFrameUpload {
         let normal = linear.try_inverse().map(|inverse| inverse.transpose()).unwrap_or(linear);
         let mut normal = Mat4::from_mat3(normal);
         normal.w_axis.x = if linear.determinant() < 0.0 { -1.0 } else { 1.0 };
-        self.transforms.push([engine.view_proj * transform, transform.into(), normal]);
+        self.transforms.push([transform.into(), normal]);
         Ok(offset)
     }
 
@@ -768,7 +768,7 @@ impl<V: VertexInput> MeshRenderer<V> {
     ) -> VulkanResult<MeshFrame> {
         self.rebuild_pipeline_for_target(engine, target)?;
         self.frame_upload.clear();
-        let transform = self.frame_upload.push_transform(engine, self.model)?;
+        let transform = self.frame_upload.push_transform(self.model)?;
         for index in primitive_indices {
             self.frame_upload.push_draw(index, transform)?;
         }
@@ -1293,7 +1293,7 @@ struct FrameUniforms {
 
 #[cfg(feature = "scene")]
 const _: () = {
-    assert!(size_of::<[Mat4; 3]>() == 12 * size_of::<[u32; 4]>());
+    assert!(size_of::<[Mat4; 2]>() == 8 * size_of::<[u32; 4]>());
     assert!(std::mem::offset_of!(FrameUniforms, viewport) == 64);
     assert!(std::mem::offset_of!(FrameUniforms, view_vector) == 80);
     assert!(std::mem::offset_of!(FrameUniforms, num_lights) == 92);

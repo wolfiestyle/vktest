@@ -293,7 +293,7 @@ impl SceneOpaqueRenderer {
             if !ready || mesh.visible_primitive_count() == 0 {
                 continue;
             }
-            let transform = self.frame_upload.push_transform(engine, mesh.renderer.model)?;
+            let transform = self.frame_upload.push_transform(mesh.renderer.model)?;
             if !mesh.visible_opaque.is_empty() {
                 // Placements can bring buffers from different models into this scene.
                 // Key the actual bound buffers, including the optional per-mesh UV stream.

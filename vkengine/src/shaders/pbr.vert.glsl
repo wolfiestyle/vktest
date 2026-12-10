@@ -32,16 +32,17 @@ layout(location = 0) out FragOut {
 void main() {
     frag.draw_index = DRAW_RECORD_INDEX;
     uint transform_offset = frame_draw.y;
-    mat4 model = transformMatrix(transform_offset + 4u);
-    gl_Position = transformMatrix(transform_offset) * vec4(inPosition, 1.0);
+    mat4 model = transformMatrix(transform_offset);
+    vec4 world_position = model * vec4(inPosition, 1.0);
+    gl_Position = world_to_clip * world_position;
     gl_PointSize = 1.0;
-    frag.Pos = (model * vec4(inPosition, 1.0)).xyz;
+    frag.Pos = world_position.xyz;
     frag.Color = linearVertexColor();
     frag.Normal = normalize(meshNormalMatrix(transform_offset) * inNormal);
     frag.Tangent = vec4(0.0);
     if (normalMapEnabled()) {
         // Reflections also reverse the handedness of the tangent frame.
-        frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w * transformColumn(transform_offset + 11u).x);
+        frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w * transformColumn(transform_offset + 7u).x);
     }
     frag.uvColor = materialUV(0, uv_transforms.base_color);
 #ifdef VERTEX_PBR
