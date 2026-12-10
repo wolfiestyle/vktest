@@ -218,7 +218,8 @@ pub struct SceneRenderer {
     hdr_compositor: Option<HdrCompositor>,
     blend_renderer: BlendRenderer,
     pool: yastl::Pool,
-    mesh_draws: Vec<Option<VulkanResult<Option<DrawPayload>>>>,
+    opaque_renderer: mesh::SceneOpaqueRenderer,
+    mesh_visibility: Vec<bool>,
     last_scene_frame: Option<PresentedSceneFrame>,
     frame_performance_window: Option<FramePerformanceWindow>,
     settings: RenderSettings,
@@ -254,6 +255,7 @@ impl SceneRenderer {
         }
         let black_cubemap = engine.create_cubemap(1, 1, CubeData::from_array([&[0, 0, 0, 255]; 6]))?;
         let blend_renderer = BlendRenderer::new(&engine)?;
+        let opaque_renderer = mesh::SceneOpaqueRenderer::new(&engine)?;
         // A BRDF value of (0, 1) keeps the shader's IBL math finite even for a
         // perfect conductor. The black cubemap makes the resulting IBL zero.
         let neutral_brdf = Texture::new(
@@ -277,7 +279,8 @@ impl SceneRenderer {
             hdr_compositor,
             blend_renderer,
             pool: yastl::Pool::new(workers),
-            mesh_draws: Vec::new(),
+            opaque_renderer,
+            mesh_visibility: Vec::new(),
             last_scene_frame: None,
             frame_performance_window: None,
             settings,
@@ -721,11 +724,15 @@ impl SceneRenderer {
         });
         let model = self.models.get_mut(&frame.scene.model.index).unwrap();
         let meshes = &mut model.rendered.scenes[frame.scene.index].meshes;
-        self.mesh_draws.resize_with(meshes.len(), || None);
+        self.mesh_visibility.clear();
+        self.mesh_visibility.resize(meshes.len(), false);
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {
-            for (mesh, result) in meshes.iter_mut().zip(&mut self.mesh_draws).filter(|(mesh, _)| mesh.enabled) {
-                scope.execute(move || *result = Some(mesh.render_visible(engine, scene_target, irradiance, prefiltered, brdf)));
+            for (mesh, ready) in meshes.iter_mut().zip(&mut self.mesh_visibility).filter(|(mesh, _)| mesh.enabled) {
+                scope.execute(move || match mesh.cull(engine) {
+                    Ok(()) => *ready = true,
+                    Err(error) => tracing::warn!(%error, "Skipping draw commands"),
+                });
             }
             if let Some((skybox, cubemap)) = skybox {
                 let result = &mut skybox_draw;
@@ -736,26 +743,28 @@ impl SceneRenderer {
                 .and_then(|overlay| overlay.record(&engine.draw_context(overlay_target)).transpose())
         });
 
+        let lighting = [irradiance, prefiltered, brdf];
+        let opaque_draw = self
+            .opaque_renderer
+            .render(engine, scene_target, meshes, &self.mesh_visibility, lighting)?;
+        let opaque_command_buffers = usize::from(opaque_draw.is_some());
         let mut visibility = PrimitiveVisibility::default();
-        let log_performance = tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE);
-        let (mut indirect_draws, mut indirect_batches, mut singleton_batches) = (0, 0, 0);
-        for (mesh, draw) in meshes.iter().zip(&self.mesh_draws) {
+        for (mesh, &ready) in meshes.iter().zip(&self.mesh_visibility) {
             visibility.total += mesh.primitive_count();
-            // Only scheduled meshes ran culling and refreshed their visible indices.
-            if draw.is_some() {
+            if ready {
                 visibility.visible += mesh.visible_primitive_count();
             }
-            if log_performance && matches!(draw, Some(Ok(Some(_)))) {
-                let (draws, batches, singletons) = mesh.renderer.indirect_draw_counts();
-                indirect_draws += draws;
-                indirect_batches += batches;
-                singleton_batches += singletons;
-            }
         }
+        let (indirect_draws, indirect_batches, singleton_batches) = if tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE)
+        {
+            self.opaque_renderer.counts()
+        } else {
+            (0, 0, 0)
+        };
         let prepared = meshes
             .iter()
-            .zip(&self.mesh_draws)
-            .filter_map(|(mesh, draw)| draw.as_ref().is_some_and(Result::is_ok).then_some(mesh));
+            .zip(&self.mesh_visibility)
+            .filter_map(|(mesh, &ready)| ready.then_some(mesh));
         let has_visible_transmission = prepared.clone().any(SceneMesh::has_visible_transmission);
         let snapshot = match &mut self.hdr_compositor {
             Some(compositor) if has_visible_transmission => {
@@ -798,13 +807,9 @@ impl SceneRenderer {
             None if fallback => TransmissionPasses::AlphaFallback,
             None => TransmissionPasses::Inactive,
         };
-        let draws = self
-            .mesh_draws
-            .drain(..)
-            .flatten()
-            .filter_map(Result::transpose)
-            .chain(skybox_draw)
-            .filter_map(log_draw)
+        let draws = opaque_draw
+            .into_iter()
+            .chain(skybox_draw.and_then(log_draw))
             .chain(blended.scene)
             .chain(overlay_draw.and_then(log_draw));
         match self.engine.submit_frame_passes(compute_passes, draws, clear_color, composite)? {
@@ -814,7 +819,13 @@ impl SceneRenderer {
                     visibility,
                     transmission,
                 });
-                self.log_frame_performance(visibility, indirect_draws, indirect_batches, singleton_batches);
+                self.log_frame_performance(
+                    visibility,
+                    indirect_draws,
+                    indirect_batches,
+                    singleton_batches,
+                    opaque_command_buffers,
+                );
                 Ok(FrameOutcome::Presented)
             }
             false => Ok(FrameOutcome::Skipped),
@@ -823,6 +834,7 @@ impl SceneRenderer {
 
     fn log_frame_performance(
         &mut self, visibility: PrimitiveVisibility, indirect_draws: usize, indirect_batches: usize, singleton_batches: usize,
+        opaque_command_buffers: usize,
     ) {
         if !tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE) {
             self.frame_performance_window = None;
@@ -861,6 +873,7 @@ impl SceneRenderer {
             indirect_draws,
             indirect_batches,
             singleton_batches,
+            opaque_command_buffers,
             "Frame performance"
         );
     }

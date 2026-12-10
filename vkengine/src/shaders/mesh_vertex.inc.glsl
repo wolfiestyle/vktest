@@ -12,17 +12,10 @@ const int TEXCOORD_LOCATION = 3;
 const int COLOR_LOCATION = TEXCOORD_LOCATION + INLINE_UVS;
 const int VERTEX_PBR_LOCATION = COLOR_LOCATION + 1;
 
-layout(binding = 0) uniform ObjectUniforms {
-    mat4 mvp;
-    mat4 model;
-    mat4 normal_matrix;
-    vec3 view_vector;
-    uint num_lights;
-    float model_orientation;
-    float perspective;
-};
+#include "mesh_frame.inc.glsl"
 
-#define DRAW_RECORD_INDEX uint(gl_InstanceIndex)
+#define frame_draw frame_records[draw_base + uint(gl_InstanceIndex)]
+#define DRAW_RECORD_INDEX frame_draw.x
 #include "mesh_material.inc.glsl"
 
 #define uv_transforms bindless_material.transforms

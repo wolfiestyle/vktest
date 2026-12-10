@@ -24,21 +24,24 @@ layout(location = 0) out FragOut {
     vec2 uvTransmission;
 #ifdef SCENE_TRANSMISSION
     vec2 uvThickness;
+    flat uint transform_offset;
 #endif
     flat uint draw_index;
 } frag;
 
 void main() {
     frag.draw_index = DRAW_RECORD_INDEX;
-    gl_Position = mvp * vec4(inPosition, 1.0);
+    uint transform_offset = frame_draw.y;
+    mat4 model = transformMatrix(transform_offset + 4u);
+    gl_Position = transformMatrix(transform_offset) * vec4(inPosition, 1.0);
     gl_PointSize = 1.0;
     frag.Pos = (model * vec4(inPosition, 1.0)).xyz;
     frag.Color = linearVertexColor();
-    frag.Normal = normalize(mat3(normal_matrix) * inNormal);
+    frag.Normal = normalize(meshNormalMatrix(transform_offset) * inNormal);
     frag.Tangent = vec4(0.0);
     if (normalMapEnabled()) {
         // Reflections also reverse the handedness of the tangent frame.
-        frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w * model_orientation);
+        frag.Tangent = vec4(normalize((model * vec4(inTangent.xyz, 0.0)).xyz), inTangent.w * transformColumn(transform_offset + 11u).x);
     }
     frag.uvColor = materialUV(0, uv_transforms.base_color);
 #ifdef VERTEX_PBR
@@ -51,6 +54,7 @@ void main() {
     frag.uvOcclusion = materialUV(4, uv_transforms.occlusion);
     frag.uvTransmission = materialUV(draw_record.extension_uv_sets, TRANSMISSION_UV_SLOT, uv_transforms.transmission);
 #ifdef SCENE_TRANSMISSION
+    frag.transform_offset = transform_offset;
     frag.uvThickness = vec2(0.0);
     if (material.thickness_factor > 0.0) {
         frag.uvThickness = materialUV(draw_record.extension_uv_sets, THICKNESS_UV_SLOT, uv_transforms.thickness);

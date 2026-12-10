@@ -9,17 +9,7 @@ struct LightData {
     vec4 color; // .w = spot_offset
 };
 
-layout(set = 0, binding = 0) uniform ObjectUniforms {
-    mat4 mvp;
-    mat4 model;
-    mat4 normal_matrix;
-    vec3 view_vector;
-    uint num_lights;
-    float model_orientation;
-    float perspective;
-    mat4 world_to_clip;
-    vec4 viewport;
-};
+#include "mesh_frame.inc.glsl"
 
 layout(set = 0, binding = 1, std140) readonly buffer LightBuffer {
     LightData lights[];
@@ -54,6 +44,7 @@ layout(location = 0) in FragIn {
     vec2 uvTransmission;
 #ifdef SCENE_TRANSMISSION
     vec2 uvThickness;
+    flat uint transform_offset;
 #endif
     flat uint draw_index;
 } frag;
@@ -75,7 +66,7 @@ void decodeLight(LightData light, vec3 position, out vec3 L, out vec3 radiance) 
 float volumePathLength(vec3 rayDirection, float thickness) {
     // The transpose of the normal matrix converts world directions back to mesh space.
     // Scale the ray to travel the specified mesh-space distance, including nonuniform scale.
-    float meshUnitsPerWorldUnit = length(rayDirection * mat3(normal_matrix));
+    float meshUnitsPerWorldUnit = length(rayDirection * meshNormalMatrix(frag.transform_offset));
     return meshUnitsPerWorldUnit > 0.0 ? thickness / meshUnitsPerWorldUnit : 0.0;
 }
 #endif

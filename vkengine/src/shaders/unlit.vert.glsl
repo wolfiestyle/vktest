@@ -12,7 +12,7 @@ layout(location = 0) out FragOut {
 
 void main() {
     frag.draw_index = DRAW_RECORD_INDEX;
-    gl_Position = mvp * vec4(inPosition, 1.0);
+    gl_Position = transformMatrix(frame_draw.y) * vec4(inPosition, 1.0);
     gl_PointSize = 1.0;
     frag.Color = linearVertexColor();
     frag.uvColor = materialUV(0, uv_transforms.base_color);

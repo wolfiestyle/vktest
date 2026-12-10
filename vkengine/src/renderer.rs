@@ -85,7 +85,7 @@ pub(crate) struct MeshPipelineVariant {
     pub vertex_pbr: bool,
 }
 #[cfg(feature = "scene")]
-type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
+pub(crate) type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
 
 #[cfg(feature = "scene")]
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -140,7 +140,7 @@ impl MeshPipelineCache {
         Ok(pipelines)
     }
 
-    fn get_pipeline<V: VertexInput>(
+    pub(crate) fn get_pipeline<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant, scene_transmission: bool,
         ) -> VulkanResult<Arc<Pipeline>> {
         let MeshPipelineVariant {
@@ -322,6 +322,11 @@ impl MeshPipelineCache {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(8)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
@@ -360,6 +365,29 @@ pub(crate) struct MeshGeometry<V> {
     vertex_pbr_buffer: Option<Arc<VkBuffer>>,
     index_type: vk::IndexType,
     _vertex_type: PhantomData<fn() -> V>,
+}
+
+#[cfg(feature = "scene")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MeshGeometryBindings {
+    vertex: vk::Buffer,
+    index: vk::Buffer,
+    index_type: vk::IndexType,
+    extra_uvs: Option<vk::Buffer>,
+    vertex_pbr: Option<vk::Buffer>,
+}
+
+#[cfg(feature = "scene")]
+impl<V> MeshGeometry<V> {
+    pub(crate) fn bindings(&self) -> MeshGeometryBindings {
+        MeshGeometryBindings {
+            vertex: self.vertex_buffer.handle(),
+            index: self.index_buffer.handle(),
+            index_type: self.index_type,
+            extra_uvs: self.extra_uv_buffer.as_ref().map(|buffer| buffer.handle()),
+            vertex_pbr: self.vertex_pbr_buffer.as_ref().map(|buffer| buffer.handle()),
+        }
+    }
 }
 
 #[cfg(feature = "scene")]
@@ -440,8 +468,9 @@ pub struct MeshRenderer<V> {
     pipeline_target: GraphicsPipelineTarget,
     pipelines: MeshPipelines,
     geometry: Arc<MeshGeometry<V>>,
-    cmd_buffers: CmdBufferRing,
-    obj_uniforms: UploadBuffer,
+    cmd_buffers: Option<CmdBufferRing>,
+    frame_upload: MeshFrameUpload,
+    identity: Arc<()>,
     indirect_draws: IndirectDraws,
     pub model: Affine3A,
 }
@@ -451,11 +480,113 @@ struct MeshDrawResources<'a, V> {
     device: &'a Arc<VulkanDevice>,
     pipelines: &'a MeshPipelines,
     geometry: &'a Arc<MeshGeometry<V>>,
-    uniforms: &'a Arc<VkBuffer>,
-    model: Affine3A,
+    frame: &'a MeshFrame,
     target: GraphicsPipelineTarget,
     snapshot: Option<&'a OpaqueSnapshot>,
     bindless: BindlessDraw<'a>,
+}
+
+#[cfg(feature = "scene")]
+#[derive(Debug, Clone)]
+pub(crate) struct MeshFrame {
+    uniforms: Arc<VkBuffer>,
+    records: Arc<VkBuffer>,
+    record_bytes: vk::DeviceSize,
+}
+
+#[cfg(feature = "scene")]
+#[derive(Debug, Default)]
+pub(crate) struct MeshFrameUpload {
+    // Both arrays share one storage binding. Draw entries contain the primitive index
+    // and a transform offset in uvec4 units. The uniform block locates the draw array.
+    transforms: Vec<[Mat4; 3]>,
+    draws: Vec<[u32; 4]>,
+    uniforms: Option<UploadBuffer>,
+    records: Option<UploadBuffer>,
+}
+
+#[cfg(feature = "scene")]
+impl MeshFrameUpload {
+    pub(crate) fn clear(&mut self) {
+        self.transforms.clear();
+        self.draws.clear();
+    }
+
+    pub(crate) fn push_transform(&mut self, engine: &VulkanEngine, transform: Affine3A) -> VulkanResult<u32> {
+        // A transform occupies twelve uvec4 entries in the shared storage buffer.
+        let words_per_transform = size_of::<[Mat4; 3]>() / size_of::<[u32; 4]>();
+        let offset = self
+            .transforms
+            .len()
+            .checked_mul(words_per_transform)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(Self::overflow)?;
+        let linear = Mat3::from(transform.matrix3);
+        let normal = linear.try_inverse().map(|inverse| inverse.transpose()).unwrap_or(linear);
+        let mut normal = Mat4::from_mat3(normal);
+        normal.w_axis.x = if linear.determinant() < 0.0 { -1.0 } else { 1.0 };
+        self.transforms.push([engine.view_proj * transform, transform.into(), normal]);
+        Ok(offset)
+    }
+
+    pub(crate) fn push_draw(&mut self, primitive_index: u32, transform_offset: u32) -> VulkanResult<u32> {
+        let index = u32::try_from(self.draws.len()).map_err(|_| Self::overflow())?;
+        self.draws.push([primitive_index, transform_offset, 0, 0]);
+        Ok(index)
+    }
+
+    pub(crate) fn upload(&mut self, engine: &VulkanEngine) -> VulkanResult<MeshFrame> {
+        let frame = engine.get_current_frame();
+        let transform_bytes = size_of_val(self.transforms.as_slice());
+        let draw_bytes = size_of_val(self.draws.as_slice());
+        let record_bytes = transform_bytes.checked_add(draw_bytes).ok_or_else(Self::overflow)? as vk::DeviceSize;
+        let limit = vk::DeviceSize::from(engine.device().dev_info().max_storage_buffer_range);
+        if record_bytes == 0 || record_bytes > limit {
+            return Err(Self::overflow());
+        }
+        let uniforms = FrameUniforms::new(engine, (transform_bytes / size_of::<[u32; 4]>()) as u32);
+        if self.uniforms.is_none() {
+            self.uniforms = Some(UploadBuffer::new(
+                engine.device(),
+                size_of::<FrameUniforms>() as _,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                "Mesh frame uniforms",
+            )?);
+        }
+        if self
+            .records
+            .as_ref()
+            .is_none_or(|records| records.shared_buffer(frame).size() < record_bytes)
+        {
+            self.records = Some(UploadBuffer::new(
+                engine.device(),
+                record_bytes.next_power_of_two().min(limit),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                "Mesh frame records",
+            )?);
+        }
+        let uniforms_buffer = self.uniforms.as_mut().unwrap();
+        uniforms_buffer.for_overwrite(frame)?.map()?.write_object(&uniforms, 0);
+        let records = self.records.as_mut().unwrap();
+        {
+            let mut mapped = records.for_overwrite(frame)?.map()?;
+            mapped.write_slice(&self.transforms, 0);
+            mapped.write_bytes(bytemuck::cast_slice(&self.draws), transform_bytes);
+        }
+        Ok(MeshFrame {
+            uniforms: Arc::clone(uniforms_buffer.shared_buffer(frame)),
+            records: Arc::clone(records.shared_buffer(frame)),
+            record_bytes,
+        })
+    }
+
+    fn overflow() -> VkError {
+        VkError::invalid_argument(
+            "mesh frame upload",
+            "records",
+            "frame records are empty or exceed the storage buffer range",
+        )
+    }
 }
 
 #[cfg(feature = "scene")]
@@ -475,19 +606,30 @@ pub(crate) struct MeshDrawState {
 
 #[cfg(feature = "scene")]
 #[derive(Debug, Default)]
-struct IndirectDraws {
+pub(crate) struct IndirectDraws {
     commands: Vec<IndexedIndirectCommand>,
-    batches: Vec<IndirectBatch>,
+    pub(crate) batches: Vec<IndirectBatch>,
     upload: Option<UploadBuffer>,
 }
 
 #[cfg(feature = "scene")]
 #[derive(Debug)]
-struct IndirectBatch {
+pub(crate) struct IndirectBatch {
+    pub(crate) group: usize,
+    front_face: vk::FrontFace,
     pipeline: MeshPipelineVariant,
     cull_mode: vk::CullModeFlags,
     offset: vk::DeviceSize,
     count: u32,
+}
+
+#[cfg(feature = "scene")]
+#[derive(Clone, Copy)]
+pub(crate) struct IndirectDraw {
+    pub draw: MeshRenderData,
+    pub frame_index: u32,
+    pub group: usize,
+    pub front_face: vk::FrontFace,
 }
 
 /// Upload layout for `vk::DrawIndexedIndirectCommand`.
@@ -512,17 +654,31 @@ const _: () = assert!(INDEXED_INDIRECT_STRIDE as usize == size_of::<vk::DrawInde
 
 #[cfg(feature = "scene")]
 impl IndirectDraws {
-    fn build<'a>(&mut self, draws: impl IntoIterator<Item = &'a MeshRenderData>, max_batch_count: std::num::NonZeroU32) {
+    pub(crate) fn build(&mut self, draws: impl IntoIterator<Item = IndirectDraw>, max_batch_count: std::num::NonZeroU32) {
         self.commands.clear();
         self.batches.clear();
-        for draw in draws {
+        for IndirectDraw {
+            draw,
+            frame_index,
+            group,
+            front_face,
+        } in draws
+        {
             let pipeline = draw.pipeline_key();
             let cull_mode = draw.cull_mode;
             match self.batches.last_mut() {
-                Some(batch) if batch.pipeline == pipeline && batch.cull_mode == cull_mode && batch.count < max_batch_count.get() => {
+                Some(batch)
+                    if batch.group == group
+                        && batch.front_face == front_face
+                        && batch.pipeline == pipeline
+                        && batch.cull_mode == cull_mode
+                        && batch.count < max_batch_count.get() =>
+                {
                     batch.count += 1;
                 }
                 _ => self.batches.push(IndirectBatch {
+                    group,
+                    front_face,
                     pipeline,
                     cull_mode,
                     offset: self.commands.len() as vk::DeviceSize * vk::DeviceSize::from(INDEXED_INDIRECT_STRIDE),
@@ -534,12 +690,17 @@ impl IndirectDraws {
                 instance_count: 1,
                 first_index: draw.index_offset,
                 vertex_offset: draw.vertex_offset as i32,
-                first_instance: draw.record_index,
+                first_instance: frame_index,
             });
         }
     }
 
-    fn upload(&mut self, engine: &VulkanEngine) -> VulkanResult<Arc<VkBuffer>> {
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        let singletons = self.batches.iter().filter(|batch| batch.count == 1).count();
+        (self.commands.len(), self.batches.len(), singletons)
+    }
+
+    pub(crate) fn upload(&mut self, engine: &VulkanEngine) -> VulkanResult<Arc<VkBuffer>> {
         let frame = engine.get_current_frame();
         let size = size_of_val(self.commands.as_slice()) as vk::DeviceSize;
         if self.upload.as_ref().is_none_or(|upload| upload.shared_buffer(frame).size() < size) {
@@ -580,22 +741,14 @@ impl<V: VertexInput> MeshRenderer<V> {
                 .unwrap()
                 .get_pipelines::<V>(engine, pipeline_target, pipeline_keys)?;
 
-        let cmd_buffers = CmdBufferRing::new(&device)?;
-
-        let obj_uniforms = UploadBuffer::new(
-            &device,
-            size_of::<ObjectUniforms>() as _,
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-            "MeshRenderer object uniforms",
-        )?;
-
         Ok(Self {
             device,
             pipeline_target,
             pipelines,
             geometry,
-            cmd_buffers,
-            obj_uniforms,
+            cmd_buffers: None,
+            frame_upload: MeshFrameUpload::default(),
+            identity: Arc::new(()),
             indirect_draws: IndirectDraws::default(),
             model: transform,
         })
@@ -606,34 +759,72 @@ impl<V: VertexInput> MeshRenderer<V> {
         Arc::ptr_eq(&self.geometry, geometry)
     }
 
+    pub(crate) fn identity(&self) -> &Arc<()> {
+        &self.identity
+    }
+
+    pub(crate) fn prepare_frame(
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, primitive_indices: impl IntoIterator<Item = u32>,
+    ) -> VulkanResult<MeshFrame> {
+        self.rebuild_pipeline_for_target(engine, target)?;
+        self.frame_upload.clear();
+        let transform = self.frame_upload.push_transform(engine, self.model)?;
+        for index in primitive_indices {
+            self.frame_upload.push_draw(index, transform)?;
+        }
+        self.frame_upload.upload(engine)
+    }
+
+    pub(crate) fn empty_draw(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<DrawPayload> {
+        self.command_ring()?.begin_draw_for_target(engine, target)?.finish()
+    }
+
+    fn command_ring(&mut self) -> VulkanResult<&mut CmdBufferRing> {
+        if self.cmd_buffers.is_none() {
+            self.cmd_buffers = Some(CmdBufferRing::new(&self.device)?);
+        }
+        Ok(self.cmd_buffers.as_mut().unwrap())
+    }
+
+    pub(crate) fn front_face(&self) -> vk::FrontFace {
+        if Mat3::from(self.model.matrix3).determinant() < 0.0 {
+            vk::FrontFace::CLOCKWISE
+        } else {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        }
+    }
+
     /// # Safety
     /// Draw ranges and record indices must address the supplied geometry and shader buffers.
     /// The caller must retain the model resources in the returned payload.
     pub(crate) unsafe fn render_draws<'a>(
-        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, submeshes: impl Iterator<Item = &'a MeshRenderData> + Clone,
-        lighting: [&Texture; 3], bindless: BindlessDraw<'_>,
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, draws: impl Iterator<Item = &'a MeshRenderData> + Clone,
+        lighting: [&Texture; 3], bindless: BindlessDraw<'_>, frame: &MeshFrame,
     ) -> VulkanResult<DrawPayload>
     where
         V: 'static,
     {
-        if submeshes
-            .clone()
-            .any(|primitive| !self.pipelines.contains_key(&primitive.pipeline_key()))
-        {
+        if draws.clone().any(|draw| !self.pipelines.contains_key(&draw.pipeline_key())) {
             return Err(VkError::invalid_argument(
                 "MeshRenderer::render_draws",
-                "submeshes",
+                "draws",
                 "draw uses a topology, shading, and alpha mode combination without a pipeline",
             ));
         }
-        self.indirect_draws.build(submeshes, self.device.dev_info().indirect_draw_limit()?);
-        if self.indirect_draws.batches.is_empty() {
-            return self.cmd_buffers.begin_draw_for_target(engine, target)?.finish();
-        }
-        self.prepare_draws(engine, target)?;
+        let front_face = self.front_face();
+        self.indirect_draws.build(
+            draws.zip(0..).map(|(&draw, frame_index)| IndirectDraw {
+                draw,
+                frame_index,
+                group: 0,
+                front_face,
+            }),
+            self.device.dev_info().indirect_draw_limit()?,
+        );
         let indirect_buffer = self.indirect_draws.upload(engine)?;
 
-        let mut recording = self.cmd_buffers.begin_draw_for_target(engine, target)?;
+        self.command_ring()?;
+        let mut recording = self.cmd_buffers.as_mut().unwrap().begin_draw_for_target(engine, target)?;
         let label = self
             .device
             .command_label(recording.command_buffer(), c"Opaque and masked geometry", [0.2, 0.6, 0.4, 1.0]);
@@ -641,37 +832,48 @@ impl<V: VertexInput> MeshRenderer<V> {
             device: &self.device,
             pipelines: &self.pipelines,
             geometry: &self.geometry,
-            uniforms: self.obj_uniforms.shared_buffer(engine.get_current_frame()),
-            model: self.model,
+            frame,
             target,
             snapshot: None,
             bindless,
         };
-        // SAFETY: The caller validates the draws and the renderer prepared the uniforms and pipelines above.
-        unsafe { resources.record_indirect(engine, &mut recording, &self.indirect_draws.batches, indirect_buffer, lighting) }?;
+        // SAFETY: The caller validates draws, frame data, and pipeline preparation.
+        unsafe {
+            resources.record_indirect(
+                engine,
+                &mut recording,
+                &self.indirect_draws.batches,
+                &indirect_buffer,
+                lighting,
+                &mut MeshDrawState::default(),
+            )
+        }?;
+        recording.keep_alive(indirect_buffer);
         drop(label);
         recording.finish()
     }
 
-    pub(crate) fn indirect_draw_counts(&self) -> (usize, usize, usize) {
-        let batches = &self.indirect_draws.batches;
-        let singletons = batches.iter().filter(|batch| batch.count == 1).count();
-        (self.indirect_draws.commands.len(), batches.len(), singletons)
-    }
-
-    pub(crate) fn prepare_draws(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<()> {
-        self.rebuild_pipeline_for_target(engine, target)?;
-        let ubo = self.calc_uniforms(engine);
-        self.obj_uniforms
-            .for_overwrite(engine.get_current_frame())?
-            .map()?
-            .write_object(&ubo, 0);
-        Ok(())
-    }
-
-    #[cfg(feature = "scene")]
-    pub(crate) fn object_uniforms(&self, engine: &VulkanEngine) -> &Arc<VkBuffer> {
-        self.obj_uniforms.shared_buffer(engine.get_current_frame())
+    /// # Safety
+    /// Batches must reference valid draws for this geometry and the supplied frame and model data.
+    pub(crate) unsafe fn record_indirect_group(
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, target: GraphicsPipelineTarget, pipelines: &MeshPipelines,
+        batches: &[IndirectBatch], buffer: &VkBuffer, lighting: [&Texture; 3], bindless: BindlessDraw<'_>, frame: &MeshFrame,
+        state: &mut MeshDrawState,
+    ) -> VulkanResult<()>
+    where
+        V: 'static,
+    {
+        let resources = MeshDrawResources {
+            device: &self.device,
+            pipelines,
+            geometry: &self.geometry,
+            frame,
+            target,
+            snapshot: None,
+            bindless,
+        };
+        // SAFETY: The caller validated the draw records and retains the indirect and model buffers.
+        unsafe { resources.record_indirect(engine, recording, batches, buffer, lighting, state) }
     }
 
     /// # Safety
@@ -680,8 +882,9 @@ impl<V: VertexInput> MeshRenderer<V> {
     /// The guard must be recording on this engine and retain the model resources before submission.
     #[cfg(feature = "scene")]
     pub(crate) unsafe fn record_draws<'a>(
-        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, submeshes: impl IntoIterator<Item = &'a MeshRenderData>,
-        lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>, bindless: BindlessDraw<'_>, state: &mut MeshDrawState,
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>,
+        submeshes: impl IntoIterator<Item = (&'a MeshRenderData, u32)>, lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>,
+        bindless: BindlessDraw<'_>, frame: &MeshFrame, state: &mut MeshDrawState,
     ) -> VulkanResult<()>
     where
         V: 'static,
@@ -690,14 +893,13 @@ impl<V: VertexInput> MeshRenderer<V> {
             device: &self.device,
             pipelines: &self.pipelines,
             geometry: &self.geometry,
-            uniforms: self.object_uniforms(engine),
-            model: self.model,
+            frame,
             target: self.pipeline_target,
             snapshot,
             bindless,
         };
         // SAFETY: The caller validates the draws, prepared resources, and recording context.
-        unsafe { resources.record_blended(engine, recording, submeshes, lighting, state) }
+        unsafe { resources.record_blended(engine, recording, submeshes, lighting, self.front_face(), state) }
     }
 }
 
@@ -748,7 +950,8 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         if let Some(buffer) = &self.geometry.extra_uv_buffer {
             recording.keep_alive(buffer.clone());
         }
-        recording.keep_alive(self.uniforms.clone());
+        recording.keep_alive(self.frame.uniforms.clone());
+        recording.keep_alive(self.frame.records.clone());
         recording.keep_alive(engine.light_buffer.shared_buffer(engine.get_current_frame()).clone());
         for texture in [irrmap, prefmap, brdf_lut] {
             recording.keep_alive(texture.storage.clone());
@@ -759,18 +962,12 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
             recording.push_constant_block(&snapshot.lod_bias())?;
             state.transmission_bias_set = true;
         }
-        let front_face = if Mat3::from(self.model.matrix3).determinant() < 0.0 {
-            vk::FrontFace::CLOCKWISE
-        } else {
-            vk::FrontFace::COUNTER_CLOCKWISE
-        };
-
         unsafe {
             let rect = engine.scene_rect();
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
-            self.device.cmd_set_front_face(cmd_buffer, front_face);
-            let obj_buffer_info = self.uniforms.descriptor();
+            let obj_buffer_info = self.frame.uniforms.descriptor();
+            let frame_record_info = self.frame.records.descriptor_slice(0, self.frame.record_bytes);
             let light_buffer_info = engine.light_buffer.descriptor(engine);
             // The shader statically uses this binding. Reuse a valid storage descriptor
             // when the mesh has no extra UVs and its draws never read the binding.
@@ -816,6 +1013,10 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                         .dst_binding(7)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(slice::from_ref(&draw_buffer_info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(8)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(slice::from_ref(&frame_record_info)),
                 ],
             )?;
             if state.bound_table != Some(self.bindless.set) {
@@ -829,24 +1030,28 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     /// # Safety
     /// Batches must reference valid commands in `buffer` and use prepared pipelines, geometry and shader data.
     unsafe fn record_indirect(
-        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, batches: &[IndirectBatch], buffer: Arc<VkBuffer>,
-        lighting: [&Texture; 3],
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, batches: &[IndirectBatch], buffer: &VkBuffer,
+        lighting: [&Texture; 3], state: &mut MeshDrawState,
     ) -> VulkanResult<()> {
         let Some(first) = batches.first() else {
             return Ok(());
         };
-        self.bind_draw_resources(engine, recording, lighting, first.pipeline, None, &mut MeshDrawState::default())?;
+        self.bind_draw_resources(engine, recording, lighting, first.pipeline, None, state)?;
         let indirect = buffer.handle();
-        recording.keep_alive(buffer);
         let cmd_buffer = recording.command_buffer();
         let mut current_pipeline = first.pipeline;
         let mut current_cull_mode = None;
+        let mut current_front_face = None;
         for batch in batches {
             if current_pipeline != batch.pipeline {
                 self.bind_draw_pipeline(engine, recording, batch.pipeline, None)?;
                 current_pipeline = batch.pipeline;
             }
             unsafe {
+                if current_front_face != Some(batch.front_face) {
+                    self.device.cmd_set_front_face(cmd_buffer, batch.front_face);
+                    current_front_face = Some(batch.front_face);
+                }
                 if current_cull_mode != Some(batch.cull_mode) {
                     self.device.cmd_set_cull_mode(cmd_buffer, batch.cull_mode);
                     current_cull_mode = Some(batch.cull_mode);
@@ -861,11 +1066,12 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     /// # Safety
     /// Draws must reference valid geometry and shader records, with resources prepared for this recording.
     unsafe fn record_blended<'a>(
-        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, draws: impl IntoIterator<Item = &'a MeshRenderData>,
-        lighting: [&Texture; 3], state: &mut MeshDrawState,
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>,
+        draws: impl IntoIterator<Item = (&'a MeshRenderData, u32)>, lighting: [&Texture; 3], front_face: vk::FrontFace,
+        state: &mut MeshDrawState,
     ) -> VulkanResult<()> {
         let mut draws = draws.into_iter().peekable();
-        let Some(first) = draws.peek() else {
+        let Some((first, _)) = draws.peek() else {
             return Ok(());
         };
         let snapshot_for_draw = |draw: &MeshRenderData| self.snapshot.filter(|_| draw.uses_scene_transmission());
@@ -873,7 +1079,9 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         self.bind_draw_resources(engine, recording, lighting, current_pipeline.0, snapshot_for_draw(first), state)?;
         let cmd_buffer = recording.command_buffer();
         let mut current_cull_mode = None;
-        for draw in draws {
+        // SAFETY: The recorder is active and the pipeline declares dynamic front face.
+        unsafe { self.device.cmd_set_front_face(cmd_buffer, front_face) };
+        for (draw, frame_index) in draws {
             let snapshot = snapshot_for_draw(draw);
             let key = (draw.pipeline_key(), snapshot.is_some());
             if current_pipeline != key {
@@ -891,7 +1099,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                     1,
                     draw.index_offset,
                     draw.vertex_offset as i32,
-                    draw.record_index,
+                    frame_index,
                 );
             }
         }
@@ -901,37 +1109,12 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
 
 #[cfg(feature = "scene")]
 impl<V: VertexInput> MeshRenderer<V> {
-    fn calc_uniforms(&self, engine: &VulkanEngine) -> ObjectUniforms {
-        let linear_model = Mat3::from(self.model.matrix3);
-        let normal_matrix = linear_model
-            .try_inverse()
-            .map(|inverse| inverse.transpose())
-            .unwrap_or(linear_model);
-        let (view_vector, perspective) = match engine.camera.projection {
-            crate::CameraProjection::Perspective { .. } => (engine.camera.position, 1.0),
-            crate::CameraProjection::Orthographic { .. } => (engine.camera.rotation * Vec3::Z, 0.0),
-        };
-        let viewport = engine.scene_viewport(engine.scene_rect());
-        ObjectUniforms {
-            mvp: engine.view_proj * self.model,
-            model: self.model.into(),
-            normal_matrix: Mat4::from_mat3(normal_matrix),
-            view_vector,
-            num_lights: engine.uploaded_light_count,
-            model_orientation: if linear_model.determinant() < 0.0 { -1.0 } else { 1.0 },
-            perspective,
-            _padding: [0.0; 2],
-            world_to_clip: engine.view_proj,
-            viewport: Vec4::new(viewport.x, viewport.y, viewport.width, viewport.height),
-        }
-    }
-
     /// Refresh the mesh pipelines for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         self.rebuild_pipeline_for_target(engine, GraphicsPipelineTarget::from_engine(engine))
     }
 
-    fn rebuild_pipeline_for_target(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<()> {
+    pub(crate) fn rebuild_pipeline_for_target(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<()> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
             return Err(VkError::invalid_argument(
                 "MeshRenderer::rebuild_pipeline",
@@ -1098,17 +1281,45 @@ impl Default for LightData {
 #[cfg(feature = "scene")]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-struct ObjectUniforms {
-    mvp: Mat4,
-    model: Mat4,
-    normal_matrix: Mat4,
-    view_vector: Vec3,
-    num_lights: u32,
-    model_orientation: f32,
-    perspective: f32,
-    _padding: [f32; 2],
+struct FrameUniforms {
     world_to_clip: Mat4,
     viewport: Vec4,
+    view_vector: Vec3,
+    num_lights: u32,
+    perspective: f32,
+    draw_base: u32,
+    _padding: [u32; 2],
+}
+
+#[cfg(feature = "scene")]
+const _: () = {
+    assert!(size_of::<[Mat4; 3]>() == 12 * size_of::<[u32; 4]>());
+    assert!(std::mem::offset_of!(FrameUniforms, viewport) == 64);
+    assert!(std::mem::offset_of!(FrameUniforms, view_vector) == 80);
+    assert!(std::mem::offset_of!(FrameUniforms, num_lights) == 92);
+    assert!(std::mem::offset_of!(FrameUniforms, perspective) == 96);
+    assert!(std::mem::offset_of!(FrameUniforms, draw_base) == 100);
+    assert!(size_of::<FrameUniforms>() == 112);
+};
+
+#[cfg(feature = "scene")]
+impl FrameUniforms {
+    fn new(engine: &VulkanEngine, draw_base: u32) -> Self {
+        let (view_vector, perspective) = match engine.camera.projection {
+            crate::CameraProjection::Perspective { .. } => (engine.camera.position, 1.0),
+            crate::CameraProjection::Orthographic { .. } => (engine.camera.rotation * Vec3::Z, 0.0),
+        };
+        let viewport = engine.scene_viewport(engine.scene_rect());
+        Self {
+            world_to_clip: engine.view_proj,
+            viewport: Vec4::new(viewport.x, viewport.y, viewport.width, viewport.height),
+            view_vector,
+            num_lights: engine.uploaded_light_count,
+            perspective,
+            draw_base,
+            _padding: [0; 2],
+        }
+    }
 }
 
 /// Six-bit UV selectors for core material textures in shader slot order.
@@ -1590,21 +1801,35 @@ mod tests {
             alpha_mode: MeshAlphaMode::Mask,
             ..two_sided
         };
-        let mut draws = [opaque, opaque, opaque, two_sided, masked, masked, opaque];
+        let mut draws = [opaque, opaque, opaque, two_sided, masked, masked, opaque, opaque, opaque];
         for (i, draw) in draws.iter_mut().enumerate() {
             draw.record_index += i as u32 * 2;
         }
 
         let mut indirect = IndirectDraws::default();
         let limit = std::num::NonZeroU32::new(2).unwrap();
-        indirect.build(&draws, limit);
+        indirect.build(
+            draws.iter().enumerate().map(|(index, &draw)| IndirectDraw {
+                draw,
+                frame_index: draw.record_index + 1,
+                group: usize::from(index >= 7),
+                front_face: if index == 8 {
+                    vk::FrontFace::CLOCKWISE
+                } else {
+                    vk::FrontFace::COUNTER_CLOCKWISE
+                },
+            }),
+            limit,
+        );
         let ranges: Vec<_> = indirect.batches.iter().map(|batch| (batch.offset, batch.count)).collect();
-        assert_eq!(ranges, [(0, 2), (40, 1), (60, 1), (80, 2), (120, 1)]);
+        assert_eq!(ranges, [(0, 2), (40, 1), (60, 1), (80, 2), (120, 1), (140, 1), (160, 1)]);
         assert_eq!(indirect.batches[2].cull_mode, vk::CullModeFlags::NONE);
         assert_eq!(indirect.batches[3].pipeline, masked.pipeline_key());
         assert_eq!(indirect.batches[4].pipeline, opaque.pipeline_key());
+        assert_eq!(indirect.batches[5].group, 1);
+        assert_eq!(indirect.batches[6].front_face, vk::FrontFace::CLOCKWISE);
         for (command, draw) in indirect.commands.iter().zip(draws) {
-            assert_eq!(bytemuck::cast::<_, [u32; 5]>(*command), [3, 1, 12, 6, draw.record_index]);
+            assert_eq!(bytemuck::cast::<_, [u32; 5]>(*command), [3, 1, 12, 6, draw.record_index + 1]);
         }
 
         indirect.build([], limit);

@@ -75,6 +75,28 @@ base-color image is replaced by a magenta checkerboard that uses the material's
 shading. Other affected slots use their usual defaults. Use `--strict-images`
 to fail on unusable image sources.
 
+### Draw submission stress scene
+
+Generate a grid of 4,096 visible instances of one unlit triangle. The packed
+version draws the same grid as one primitive and provides a control with the
+same triangle count and nearly the same pixel coverage.
+
+```sh
+python3 tools/mesh_batch_fixture.py /tmp/mesh-batches.gltf
+python3 tools/mesh_batch_fixture.py /tmp/mesh-batches-packed.gltf --packed
+
+RUST_LOG=info,vkengine::frame_performance=trace \
+  cargo run -p vktest --profile release-prof -- \
+  -m /tmp/mesh-batches.gltf --camera-position=0,0,4 --camera-target=0,0,0 \
+  --camera-fov 50 --lock-camera --window-size 640x400 --msaa 1 --vsync off \
+  --no-gui --no-environment --solid-background --no-hdr-composite --frame-limit 3000
+```
+
+Run both files with the same settings and compare CPU preparation time, GPU
+render time, and draw and batch counts after warm-up. Use `--instances` to
+vary the load. CPU preparation includes command recording and excludes queue
+submission and presentation.
+
 ## Using vkengine
 
 The default `scene` feature supports uploading in-memory `vkengine::model::ModelData` with
