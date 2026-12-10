@@ -2,6 +2,7 @@
 
 pub(crate) mod basis_texture;
 pub(crate) mod bindless;
+mod culling;
 mod environment;
 mod frustum;
 pub(crate) mod material;
@@ -11,8 +12,8 @@ pub(crate) mod upload;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -131,7 +132,7 @@ pub struct FrameStats {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrimitiveVisibility {
-    /// Primitives in enabled mesh instances that passed CPU frustum culling.
+    /// Primitives in enabled mesh instances that passed frustum culling.
     pub visible: usize,
     /// All primitives in the scene, including those in disabled mesh instances.
     pub total: usize,
@@ -182,6 +183,7 @@ struct RegisteredModel {
     rendered: SceneModel,
     assets: ModelAssets,
     placements: Vec<Placements>,
+    opaque_scenes: Vec<Option<mesh::OpaqueScene>>,
 }
 
 struct Environment {
@@ -197,8 +199,14 @@ struct FramePerformanceWindow {
 
 struct PresentedSceneFrame {
     scene: SceneId,
-    visibility: PrimitiveVisibility,
     transmission: TransmissionPasses,
+}
+
+struct CompletedVisibility {
+    scene: SceneId,
+    frame: u64,
+    counts: PrimitiveVisibility,
+    cull_time: Option<Duration>,
 }
 
 /// Owns uploaded scenes, environments, and the standard scene passes. Keep the
@@ -221,6 +229,7 @@ pub struct SceneRenderer {
     opaque_renderer: mesh::SceneOpaqueRenderer,
     mesh_visibility: Vec<bool>,
     last_scene_frame: Option<PresentedSceneFrame>,
+    completed_visibility: Arc<Mutex<Option<CompletedVisibility>>>,
     frame_performance_window: Option<FramePerformanceWindow>,
     settings: RenderSettings,
     engine: VulkanEngine,
@@ -282,6 +291,7 @@ impl SceneRenderer {
             opaque_renderer,
             mesh_visibility: Vec::new(),
             last_scene_frame: None,
+            completed_visibility: Arc::new(Mutex::new(None)),
             frame_performance_window: None,
             settings,
             engine,
@@ -292,10 +302,12 @@ impl SceneRenderer {
     pub fn upload_model(&mut self, data: &ModelData) -> VulkanResult<ModelId> {
         let (rendered, assets) = upload::upload_model(&self.engine, data)?;
         let placements = (0..rendered.scenes.len()).map(|_| Placements::default()).collect();
+        let opaque_scenes = (0..rendered.scenes.len()).map(|_| None).collect();
         Ok(self.register_model(RegisteredModel {
             rendered,
             assets,
             placements,
+            opaque_scenes,
         }))
     }
 
@@ -328,6 +340,10 @@ impl SceneRenderer {
             .is_some_and(|frame| models.contains(&frame.scene.model))
         {
             self.last_scene_frame = None;
+        }
+        let mut completed = self.completed_visibility.lock().unwrap();
+        if completed.as_ref().is_some_and(|frame| models.contains(&frame.scene.model)) {
+            *completed = None;
         }
         Ok(())
     }
@@ -392,30 +408,35 @@ impl SceneRenderer {
 
     /// Move the whole placement relative to the transforms saved when it was created.
     pub fn set_placement_transform(&mut self, placement: PlacementId, transform: Affine3A) -> VulkanResult<()> {
-        let (scene, placements) = self.scene_with_placements_mut(placement.scene)?;
+        let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
         let placement = placements.get(placement.id)?;
         let transforms = placement.transforms(transform)?;
         for (mesh, world) in scene.meshes[placement.range()].iter_mut().zip(transforms) {
             mesh.renderer.model = world;
+        }
+        if let Some(opaque) = opaque {
+            opaque.check_instances = true;
         }
         Ok(())
     }
 
     /// Remove the placed instances. The source package remains available for future placements.
     pub fn remove_placement(&mut self, placement: PlacementId) -> VulkanResult<()> {
-        let (scene, placements) = self.scene_with_placements_mut(placement.scene)?;
+        let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
         let range = placements.remove(placement.id)?;
         // Instance renderers wait for GPU work using their command buffers before dropping.
         drop(scene.meshes.drain(range));
+        *opaque = None;
         Ok(())
     }
 
     fn append_placement(
         &mut self, destination: SceneId, local_transforms: Vec<Affine3A>, meshes: Vec<SceneMesh>,
     ) -> VulkanResult<PlacementId> {
-        let (scene, placements) = self.scene_with_placements_mut(destination)?;
+        let (scene, placements, opaque) = self.scene_with_placements_mut(destination)?;
         let id = placements.append(scene.meshes.len(), local_transforms)?;
         scene.meshes.extend(meshes);
+        *opaque = None;
         Ok(PlacementId { scene: destination, id })
     }
 
@@ -433,7 +454,11 @@ impl SceneRenderer {
     }
 
     pub fn scene_meshes_mut(&mut self, scene: SceneId) -> VulkanResult<impl ExactSizeIterator<Item = SceneMeshMut<'_>>> {
-        let (scene, _) = self.scene_with_placements_mut(scene)?;
+        let (scene, _, opaque) = self.scene_with_placements_mut(scene)?;
+        // This API exposes mutable fields directly, so compare instance data the next time the scene renders.
+        if let Some(opaque) = opaque {
+            opaque.check_instances = true;
+        }
         Ok(scene.meshes.iter_mut().map(|mesh| SceneMeshMut {
             name: &mesh.name,
             visible: &mut mesh.enabled,
@@ -441,10 +466,14 @@ impl SceneRenderer {
         }))
     }
 
-    fn scene_with_placements_mut(&mut self, scene: SceneId) -> VulkanResult<(&mut Scene, &mut Placements)> {
+    fn scene_with_placements_mut(&mut self, scene: SceneId) -> VulkanResult<(&mut Scene, &mut Placements, &mut Option<mesh::OpaqueScene>)> {
         self.scene(scene)?;
         let model = self.models.get_mut(&scene.model.index).unwrap();
-        Ok((&mut model.rendered.scenes[scene.index], &mut model.placements[scene.index]))
+        Ok((
+            &mut model.rendered.scenes[scene.index],
+            &mut model.placements[scene.index],
+            &mut model.opaque_scenes[scene.index],
+        ))
     }
 
     fn model(&self, model: ModelId) -> VulkanResult<&RegisteredModel> {
@@ -621,12 +650,19 @@ impl SceneRenderer {
         self.engine.cached_mesh_pipeline_count()
     }
 
-    /// Return the culling counts if the last presented frame used this scene.
+    /// Return the culling counts for the latest completed sample of the currently presented scene.
+    ///
+    /// GPU visibility can take several submitted frames to become available.
     pub fn primitive_visibility(&self, scene: SceneId) -> Option<PrimitiveVisibility> {
-        self.last_scene_frame
+        if self.last_scene_frame.as_ref()?.scene != scene {
+            return None;
+        }
+        self.completed_visibility
+            .lock()
+            .unwrap()
             .as_ref()
-            .filter(|frame| frame.scene == scene)
-            .map(|frame| frame.visibility)
+            .filter(|completed| completed.scene == scene)
+            .map(|completed| completed.counts)
     }
 
     /// Return the transmission passes if the last presented frame used this scene.
@@ -724,15 +760,29 @@ impl SceneRenderer {
         });
         let model = self.models.get_mut(&frame.scene.model.index).unwrap();
         let meshes = &mut model.rendered.scenes[frame.scene.index].meshes;
+        let opaque = &mut model.opaque_scenes[frame.scene.index];
+        if opaque.is_none() {
+            *opaque = Some(mesh::OpaqueScene::new(engine, meshes)?);
+        }
+        let opaque = opaque.as_mut().unwrap();
+        opaque.refresh(engine, meshes)?;
+
         self.mesh_visibility.clear();
-        self.mesh_visibility.resize(meshes.len(), false);
+        self.mesh_visibility.resize(opaque.blended_meshes.len(), false);
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {
-            for (mesh, ready) in meshes.iter_mut().zip(&mut self.mesh_visibility).filter(|(mesh, _)| mesh.enabled) {
-                scope.execute(move || match mesh.cull(engine) {
-                    Ok(()) => *ready = true,
-                    Err(error) => tracing::warn!(%error, "Skipping draw commands"),
-                });
+            let mut remaining = meshes.as_mut_slice();
+            let mut start = 0;
+            for (&index, ready) in opaque.blended_meshes.iter().zip(&mut self.mesh_visibility) {
+                let (mesh, rest) = remaining[index - start..].split_first_mut().unwrap();
+                remaining = rest;
+                start = index + 1;
+                if mesh.enabled {
+                    scope.execute(move || match mesh.cull_blended(engine) {
+                        Ok(()) => *ready = mesh.visible_blended_count() != 0,
+                        Err(error) => tracing::warn!(%error, "Skipping draw commands"),
+                    });
+                }
             }
             if let Some((skybox, cubemap)) = skybox {
                 let result = &mut skybox_draw;
@@ -744,27 +794,60 @@ impl SceneRenderer {
         });
 
         let lighting = [irradiance, prefiltered, brdf];
-        let opaque_draw = self
-            .opaque_renderer
-            .render(engine, scene_target, meshes, &self.mesh_visibility, lighting)?;
-        let opaque_command_buffers = usize::from(opaque_draw.is_some());
-        let mut visibility = PrimitiveVisibility::default();
-        for (mesh, &ready) in meshes.iter().zip(&self.mesh_visibility) {
-            visibility.total += mesh.primitive_count();
-            if ready {
-                visibility.visible += mesh.visible_primitive_count();
-            }
-        }
-        let (indirect_draws, indirect_batches, singleton_batches) = if tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE)
-        {
-            self.opaque_renderer.counts()
-        } else {
-            (0, 0, 0)
-        };
-        let prepared = meshes
+        let prepared_indices = opaque
+            .blended_meshes
             .iter()
             .zip(&self.mesh_visibility)
-            .filter_map(|(mesh, &ready)| ready.then_some(mesh));
+            .filter_map(|(&index, &ready)| ready.then_some(index));
+        self.opaque_renderer
+            .prepare_blended(engine, scene_target, meshes, prepared_indices.clone())?;
+        let prepared = prepared_indices.map(|index| &meshes[index]);
+        let visibility = PrimitiveVisibility {
+            total: opaque.total_primitives,
+            visible: prepared.clone().map(SceneMesh::visible_blended_count).sum(),
+        };
+        let gpu_opaque = self.opaque_renderer.render(engine, scene_target, meshes, opaque, lighting)?;
+        let opaque_command_buffers = usize::from(gpu_opaque.is_some());
+        let (indirect_draws, indirect_batches, singleton_batches) = gpu_opaque.as_ref().map_or((0, 0, 0), |opaque| opaque.counts);
+        let frame_number = engine.get_current_frame();
+        let mut opaque_compute = None;
+        let mut presented = None;
+        let opaque_draw = gpu_opaque.map(|opaque| {
+            let mesh::OpaqueFrame {
+                mut draw,
+                compute,
+                visibility: readback,
+                ..
+            } = opaque;
+            opaque_compute = Some(compute);
+            let completed = self.completed_visibility.clone();
+            let scene = frame.scene;
+            let was_presented = Arc::new(AtomicBool::new(false));
+            presented = Some(was_presented.clone());
+            draw.on_complete(move |_| {
+                if !was_presented.load(Ordering::Relaxed) {
+                    return;
+                }
+                match readback.read() {
+                    Ok((visible, cull_time)) => {
+                        let mut completed = completed.lock().unwrap();
+                        if completed.as_ref().is_none_or(|previous| previous.frame < frame_number) {
+                            *completed = Some(CompletedVisibility {
+                                scene,
+                                frame: frame_number,
+                                counts: PrimitiveVisibility {
+                                    visible: visibility.visible + visible,
+                                    total: visibility.total,
+                                },
+                                cull_time,
+                            });
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "Reading opaque visibility failed"),
+                }
+            });
+            draw
+        });
         let has_visible_transmission = prepared.clone().any(SceneMesh::has_visible_transmission);
         let snapshot = match &mut self.hdr_compositor {
             Some(compositor) if has_visible_transmission => {
@@ -812,15 +895,25 @@ impl SceneRenderer {
             .chain(skybox_draw.and_then(log_draw))
             .chain(blended.scene)
             .chain(overlay_draw.and_then(log_draw));
+        let compute_passes = compute_passes.into_iter().chain(opaque_compute);
         match self.engine.submit_frame_passes(compute_passes, draws, clear_color, composite)? {
             true => {
+                if let Some(presented) = presented {
+                    presented.store(true, Ordering::Relaxed);
+                } else {
+                    *self.completed_visibility.lock().unwrap() = Some(CompletedVisibility {
+                        scene: frame.scene,
+                        frame: frame_number,
+                        counts: visibility,
+                        cull_time: None,
+                    });
+                }
                 self.last_scene_frame = Some(PresentedSceneFrame {
                     scene: frame.scene,
-                    visibility,
                     transmission,
                 });
                 self.log_frame_performance(
-                    visibility,
+                    frame.scene,
                     indirect_draws,
                     indirect_batches,
                     singleton_batches,
@@ -833,8 +926,7 @@ impl SceneRenderer {
     }
 
     fn log_frame_performance(
-        &mut self, visibility: PrimitiveVisibility, indirect_draws: usize, indirect_batches: usize, singleton_batches: usize,
-        opaque_command_buffers: usize,
+        &mut self, scene: SceneId, indirect_draws: usize, indirect_batches: usize, singleton_batches: usize, opaque_command_buffers: usize,
     ) {
         if !tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE) {
             self.frame_performance_window = None;
@@ -861,6 +953,8 @@ impl SceneRenderer {
             presented_frames: 0,
         };
         let gpu_time = self.engine.gpu_time_sample();
+        let completed = self.completed_visibility.lock().unwrap();
+        let visibility = completed.as_ref().filter(|sample| sample.scene == scene);
         tracing::trace!(
             target: FRAME_PERFORMANCE_TARGET,
             renderer_id = self.id,
@@ -868,8 +962,9 @@ impl SceneRenderer {
             cpu_time = ?self.engine.get_cpu_time(),
             gpu_time = gpu_time.map(tracing::field::debug),
             gpu_timing = gpu_time.is_none().then_some("unavailable"),
-            visible_primitives = visibility.visible,
-            total_primitives = visibility.total,
+            gpu_cull_time = visibility.and_then(|sample| sample.cull_time).map(tracing::field::debug),
+            visible_primitives = visibility.map(|sample| sample.counts.visible),
+            total_primitives = visibility.map(|sample| sample.counts.total),
             indirect_draws,
             indirect_batches,
             singleton_batches,

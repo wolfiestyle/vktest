@@ -175,12 +175,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 overlay: None,
             }) {
                 Ok(FrameOutcome::Presented) => {
-                    let counts = renderer.primitive_visibility(scene).expect("presented frame counts");
-                    let pair = (counts.visible, counts.total);
-                    if last_counts != Some(pair) {
-                        last_counts = Some(pair);
-                        tracing::info!(visible = counts.visible, total = counts.total, "Updated primitive visibility");
+                    if let Some(counts) = renderer.primitive_visibility(scene) {
+                        let pair = (counts.visible, counts.total);
+                        if last_counts != Some(pair) {
+                            last_counts = Some(pair);
+                            tracing::info!(visible = counts.visible, total = counts.total, "Updated primitive visibility");
+                        }
                     }
+                    // Keep submitting frames so asynchronous visibility samples can complete.
+                    window.request_redraw();
                 }
                 Ok(FrameOutcome::Skipped) if !renderer.is_window_hidden() => window.request_redraw(),
                 Ok(_) => (),

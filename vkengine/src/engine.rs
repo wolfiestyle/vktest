@@ -877,7 +877,7 @@ impl VulkanEngine {
     }
 }
 
-fn elapsed_timestamp_ticks([start, end]: [u64; 2], valid_bits: u32) -> u64 {
+pub(crate) fn elapsed_timestamp_ticks([start, end]: [u64; 2], valid_bits: u32) -> u64 {
     let mask = u64::MAX.checked_shr(u64::BITS - valid_bits).unwrap_or(0);
     end.wrapping_sub(start) & mask
 }
@@ -1607,6 +1607,11 @@ impl DrawPayload {
         let mut payload = unsafe { Self::new(engine, cmd_buffer, owner) };
         payload.on_frame_finish = Some(Box::new(on_frame_finish));
         payload
+    }
+
+    #[cfg(feature = "scene")]
+    pub(crate) fn on_complete(&mut self, callback: impl FnOnce(&VulkanDevice) + Send + Sync + 'static) {
+        self.on_frame_finish = Some(Box::new(callback));
     }
 
     /// Holds a resource for the lifetime of the recorded or submitted draw.

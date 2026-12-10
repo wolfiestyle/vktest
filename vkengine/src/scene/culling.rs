@@ -1,0 +1,255 @@
+use crate::device::VkBuffer;
+use crate::engine::{QUEUE_DEPTH, elapsed_timestamp_ticks};
+use crate::model::Aabb;
+use crate::{CmdBufferRing, ComputePayload, CreateFromInfo, MeshRenderData, Pipeline, VkError, VkOwned, VulkanEngine, VulkanResult};
+use ash::vk;
+use bytemuck_derive::{Pod, Zeroable};
+use glam::Mat4;
+use inline_spirv::include_spirv;
+use std::slice;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const WORKGROUP_SIZE: u32 = 64;
+// Vulkan guarantees at least this many dispatch groups in each dimension.
+const MAX_GROUPS_X: u32 = 65_535;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct CullCandidate {
+    bounds_min: [f32; 4],
+    bounds_max: [f32; 4],
+    transform_offset: u32,
+    index_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+}
+
+impl CullCandidate {
+    pub(super) fn new(draw: MeshRenderData, bounds: Option<Aabb>, transform_offset: u32) -> Self {
+        let (bounds_min, bounds_max) = bounds.map_or(([0.0; 4], [0.0; 4]), |bounds| {
+            (bounds.min.extend(1.0).to_array(), bounds.max.extend(0.0).to_array())
+        });
+        Self {
+            bounds_min,
+            bounds_max,
+            transform_offset,
+            index_count: draw.index_count,
+            first_index: draw.index_offset,
+            vertex_offset: draw.vertex_offset as i32,
+        }
+    }
+
+    pub(super) fn upload(engine: &VulkanEngine, candidates: &[Self]) -> VulkanResult<Arc<VkBuffer>> {
+        let size = size_of_val(candidates) as u64;
+        if size > u64::from(engine.device().dev_info().max_storage_buffer_range) {
+            return Err(VkError::invalid_argument(
+                "opaque culling",
+                "candidates",
+                "candidate records exceed the storage buffer range",
+            ));
+        }
+        engine
+            .device()
+            .create_buffer_from_data(candidates, vk::BufferUsageFlags::STORAGE_BUFFER)
+            .map(Arc::new)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CullParams {
+    world_to_clip: Mat4,
+    candidate_count: u32,
+    _padding: [u32; 3],
+}
+
+const _: () = {
+    assert!(size_of::<CullCandidate>() == 48);
+    assert!(std::mem::offset_of!(CullParams, candidate_count) == 64);
+};
+
+pub(super) struct SceneCulling {
+    commands: CmdBufferRing,
+    pipeline: Arc<Pipeline>,
+    layout: Arc<VkOwned<vk::DescriptorSetLayout>>,
+    outputs: [Option<CullOutput>; QUEUE_DEPTH + 1],
+}
+
+struct CullOutput {
+    indirect: Arc<VkBuffer>,
+    counts: Arc<Mutex<VkBuffer>>,
+    timing: Option<Arc<VkOwned<vk::QueryPool>>>,
+}
+
+pub(super) struct CulledDraws {
+    pub(super) pass: ComputePayload,
+    pub(super) indirect: Arc<VkBuffer>,
+    pub(super) readback: CullReadback,
+}
+
+pub(super) struct CullReadback {
+    counts: Arc<Mutex<VkBuffer>>,
+    timing: Option<Arc<VkOwned<vk::QueryPool>>>,
+    groups: u32,
+}
+
+impl CullReadback {
+    // Called by a draw completion callback after the frame's timeline wait.
+    pub(super) fn read(self) -> VulkanResult<(usize, Option<Duration>)> {
+        let mut counts = self.counts.lock().unwrap();
+        let map = counts.map()?;
+        let mut visible = 0;
+        for group in 0..self.groups as usize {
+            let mut count = 0u32;
+            // SAFETY: Every dispatched group wrote a count. The host barrier and frame
+            // completion make the writes visible in this coherent mapped allocation.
+            unsafe { map.read_bytes(bytemuck::bytes_of_mut(&mut count), group * size_of::<u32>()) };
+            visible += count as usize;
+        }
+        let time = self.timing.and_then(|query| {
+            let mut timestamps = [0u64; 2];
+            // SAFETY: This frame completed the two writes to the retained query pool.
+            unsafe { query.get_results(0, &mut timestamps, vk::QueryResultFlags::TYPE_64) }.ok()?;
+            let info = query.device().dev_info();
+            let ticks = elapsed_timestamp_ticks(timestamps, info.timestamp_valid_bits);
+            Some(Duration::from_nanos((ticks as f64 * info.timestamp_period as f64) as u64))
+        });
+        Ok((visible, time))
+    }
+}
+
+impl SceneCulling {
+    pub(super) fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
+        let device = engine.device();
+        let bindings = [0, 1, 2, 3].map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        });
+        let set_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+            .bindings(&bindings);
+        let shader_info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/scene_cull.comp.glsl", comp, glsl));
+        let range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<CullParams>() as u32);
+        // SAFETY: The descriptor layout and push constant range match the compute shader.
+        let (pipeline, layout) = unsafe {
+            let layout = set_info.create_owned(device)?;
+            let shader = shader_info.create_owned(device)?;
+            let layouts = [*layout];
+            let builder = Pipeline::builder_compute(*shader)
+                .descriptor_layouts(&layouts)
+                .push_constants(slice::from_ref(&range));
+            (engine.compute_context().build_pipeline(builder)?, layout)
+        };
+        Ok(Self {
+            commands: CmdBufferRing::new(device)?,
+            pipeline: Arc::new(pipeline),
+            layout: Arc::new(layout),
+            outputs: std::array::from_fn(|_| None),
+        })
+    }
+
+    pub(super) fn record(
+        &mut self, engine: &VulkanEngine, candidates: &Arc<VkBuffer>, records: &Arc<VkBuffer>, candidate_count: u32,
+    ) -> VulkanResult<CulledDraws> {
+        let groups = candidate_count.div_ceil(WORKGROUP_SIZE);
+        let groups_x = groups.min(MAX_GROUPS_X);
+        let groups_y = groups.div_ceil(groups_x);
+        let indirect_size = u64::from(candidate_count) * size_of::<vk::DrawIndexedIndirectCommand>() as u64;
+        let count_size = u64::from(groups) * size_of::<u32>() as u64;
+        let slot = &mut self.outputs[(engine.get_current_frame() % (QUEUE_DEPTH as u64 + 1)) as usize];
+        let device = engine.device();
+        if slot.as_ref().is_none_or(|slot| slot.indirect.size() < indirect_size) {
+            let indirect = device.allocate_gpu_buffer(
+                indirect_size,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
+            )?;
+            let counts = device.allocate_cpu_buffer(count_size, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let timing = if device.dev_info().timestamp_valid_bits != 0 {
+                let info = vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2);
+                // SAFETY: This queue supports timestamp queries.
+                Some(Arc::new(unsafe { info.create_owned(device)? }))
+            } else {
+                None
+            };
+            *slot = Some(CullOutput {
+                indirect: Arc::new(indirect),
+                counts: Arc::new(Mutex::new(counts)),
+                timing,
+            });
+        }
+        let slot = slot.as_ref().unwrap();
+        let descriptors = [
+            candidates.descriptor(),
+            records.descriptor(),
+            slot.indirect.descriptor_slice(0, indirect_size),
+            slot.counts.lock().unwrap().descriptor_slice(0, count_size),
+        ];
+        let writes = std::array::from_fn::<_, 4, _>(|binding| {
+            vk::WriteDescriptorSet::default()
+                .dst_binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(slice::from_ref(&descriptors[binding]))
+        });
+        let mut commands = engine.compute_context().begin_compute(&mut self.commands)?;
+        let cmd = commands.command_buffer();
+        let label = device.command_label(cmd, c"Opaque frustum culling", [0.3, 0.5, 0.8, 1.0]);
+        commands.bind_pipeline(&self.pipeline)?;
+        commands.push_constant_block(&CullParams {
+            world_to_clip: engine.view_proj,
+            candidate_count,
+            _padding: [0; 3],
+        })?;
+        commands.keep_alive(self.layout.clone());
+        commands.keep_alive(candidates.clone());
+        commands.keep_alive(records.clone());
+        commands.keep_alive(slot.indirect.clone());
+        commands.keep_alive(slot.counts.clone());
+        if let Some(timing) = &slot.timing {
+            commands.keep_alive(timing.clone());
+            // SAFETY: The frame ring reuses this query pool after its previous submission completes.
+            unsafe {
+                timing.cmd_reset(cmd, 0, 2);
+                timing.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, 0);
+            }
+        }
+        // SAFETY: All descriptors match the shader, and the pass retains their buffers.
+        // The engine synchronizes the compute writes with subsequent indirect reads.
+        unsafe {
+            commands.push_descriptor_set(0, &writes)?;
+            commands.dispatch([groups_x, groups_y, 1])?;
+            let host_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                slice::from_ref(&host_barrier),
+                &[],
+                &[],
+            );
+            if let Some(timing) = &slot.timing {
+                timing.cmd_write_timestamp(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, 1);
+            }
+        }
+        drop(label);
+        Ok(CulledDraws {
+            pass: commands.finish()?,
+            indirect: slot.indirect.clone(),
+            readback: CullReadback {
+                counts: slot.counts.clone(),
+                timing: slot.timing.clone(),
+                groups,
+            },
+        })
+    }
+}

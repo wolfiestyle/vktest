@@ -93,9 +93,18 @@ RUST_LOG=info,vkengine::frame_performance=trace \
 ```
 
 Run both files with the same settings and compare CPU preparation time, GPU
-render time, and draw and batch counts after warm-up. Use `--instances` to
-vary the load. CPU preparation includes command recording and excludes queue
-submission and presentation.
+culling and render times, and draw and batch counts after warm-up. Use
+`--instances` to vary the load. Aim the same camera away from the grid with
+`--camera-target=0,0,8` to measure the fully culled case.
+
+The scene renderer culls opaque and masked geometry on the GPU. Each batch has
+one indirect slot per candidate. Culled slots have an instance count of zero,
+so `indirect_draws` counts candidates while `visible_primitives` reports the
+latest completed visibility sample. Blended and transmission visibility is
+computed on the CPU. CPU preparation includes command recording and excludes
+queue submission and presentation. The render timer starts after compute.
+`gpu_cull_time` measures the culling pass separately on devices with timestamp
+support.
 
 ## Using vkengine
 

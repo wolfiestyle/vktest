@@ -490,7 +490,7 @@ struct MeshDrawResources<'a, V> {
 #[derive(Debug, Clone)]
 pub(crate) struct MeshFrame {
     uniforms: Arc<VkBuffer>,
-    records: Arc<VkBuffer>,
+    pub(crate) records: Arc<VkBuffer>,
     record_bytes: vk::DeviceSize,
 }
 
@@ -513,20 +513,26 @@ impl MeshFrameUpload {
     }
 
     pub(crate) fn push_transform(&mut self, transform: Affine3A) -> VulkanResult<u32> {
-        // A transform occupies eight uvec4 entries in the shared storage buffer.
-        let words_per_transform = size_of::<[Mat4; 2]>() / size_of::<[u32; 4]>();
-        let offset = self
-            .transforms
-            .len()
-            .checked_mul(words_per_transform)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(Self::overflow)?;
+        self.push_instance(transform, true)
+    }
+
+    pub(crate) fn push_instance(&mut self, transform: Affine3A, enabled: bool) -> VulkanResult<u32> {
+        let offset = Self::instance_offset(self.transforms.len())?;
         let linear = Mat3::from(transform.matrix3);
         let normal = linear.try_inverse().map(|inverse| inverse.transpose()).unwrap_or(linear);
         let mut normal = Mat4::from_mat3(normal);
         normal.w_axis.x = if linear.determinant() < 0.0 { -1.0 } else { 1.0 };
+        normal.w_axis.y = u32::from(enabled) as f32;
         self.transforms.push([transform.into(), normal]);
         Ok(offset)
+    }
+
+    pub(crate) fn instance_offset(index: usize) -> VulkanResult<u32> {
+        // A transform occupies eight uvec4 entries in the shared storage buffer.
+        index
+            .checked_mul(size_of::<[Mat4; 2]>() / size_of::<[u32; 4]>())
+            .and_then(|offset| u32::try_from(offset).ok())
+            .ok_or_else(Self::overflow)
     }
 
     pub(crate) fn push_draw(&mut self, primitive_index: u32, transform_offset: u32) -> VulkanResult<u32> {
@@ -539,20 +545,9 @@ impl MeshFrameUpload {
         let frame = engine.get_current_frame();
         let transform_bytes = size_of_val(self.transforms.as_slice());
         let draw_bytes = size_of_val(self.draws.as_slice());
-        let record_bytes = transform_bytes.checked_add(draw_bytes).ok_or_else(Self::overflow)? as vk::DeviceSize;
+        let record_bytes = Self::record_size(engine, transform_bytes, draw_bytes)?;
         let limit = vk::DeviceSize::from(engine.device().dev_info().max_storage_buffer_range);
-        if record_bytes == 0 || record_bytes > limit {
-            return Err(Self::overflow());
-        }
-        let uniforms = FrameUniforms::new(engine, (transform_bytes / size_of::<[u32; 4]>()) as u32);
-        if self.uniforms.is_none() {
-            self.uniforms = Some(UploadBuffer::new(
-                engine.device(),
-                size_of::<FrameUniforms>() as _,
-                vk::BufferUsageFlags::UNIFORM_BUFFER,
-                "Mesh frame uniforms",
-            )?);
-        }
+        let uniforms = self.upload_uniforms(engine, (transform_bytes / size_of::<[u32; 4]>()) as u32)?;
         if self
             .records
             .as_ref()
@@ -565,8 +560,6 @@ impl MeshFrameUpload {
                 "Mesh frame records",
             )?);
         }
-        let uniforms_buffer = self.uniforms.as_mut().unwrap();
-        uniforms_buffer.for_overwrite(frame)?.map()?.write_object(&uniforms, 0);
         let records = self.records.as_mut().unwrap();
         {
             let mut mapped = records.for_overwrite(frame)?.map()?;
@@ -574,10 +567,60 @@ impl MeshFrameUpload {
             mapped.write_bytes(bytemuck::cast_slice(&self.draws), transform_bytes);
         }
         Ok(MeshFrame {
-            uniforms: Arc::clone(uniforms_buffer.shared_buffer(frame)),
+            uniforms,
             records: Arc::clone(records.shared_buffer(frame)),
             record_bytes,
         })
+    }
+
+    pub(crate) fn upload_static_records(&self, engine: &VulkanEngine) -> VulkanResult<Arc<VkBuffer>> {
+        let transforms = bytemuck::cast_slice(self.transforms.as_slice());
+        let draws = bytemuck::cast_slice(self.draws.as_slice());
+        let size = Self::record_size(engine, transforms.len(), draws.len())?;
+        // Replace immutable records on edits so submitted frames keep their own snapshot.
+        let mut buffer = engine.device().allocate_cpu_buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        buffer.set_debug_name("Opaque scene records");
+        let mut mapped = buffer.map()?;
+        mapped.write_bytes(transforms, 0);
+        mapped.write_bytes(draws, transforms.len());
+        Ok(Arc::new(buffer))
+    }
+
+    pub(crate) fn frame_with_static_records(
+        &mut self, engine: &VulkanEngine, records: &Arc<VkBuffer>, instance_count: usize,
+    ) -> VulkanResult<MeshFrame> {
+        let draw_base = Self::instance_offset(instance_count)?;
+        Ok(MeshFrame {
+            uniforms: self.upload_uniforms(engine, draw_base)?,
+            records: records.clone(),
+            record_bytes: records.size(),
+        })
+    }
+
+    fn upload_uniforms(&mut self, engine: &VulkanEngine, draw_base: u32) -> VulkanResult<Arc<VkBuffer>> {
+        let frame = engine.get_current_frame();
+        if self.uniforms.is_none() {
+            self.uniforms = Some(UploadBuffer::new(
+                engine.device(),
+                size_of::<FrameUniforms>() as _,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                "Mesh frame uniforms",
+            )?);
+        }
+        let buffer = self.uniforms.as_mut().unwrap();
+        buffer
+            .for_overwrite(frame)?
+            .map()?
+            .write_object(&FrameUniforms::new(engine, draw_base), 0);
+        Ok(buffer.shared_buffer(frame).clone())
+    }
+
+    fn record_size(engine: &VulkanEngine, transform_bytes: usize, draw_bytes: usize) -> VulkanResult<vk::DeviceSize> {
+        let bytes = transform_bytes.checked_add(draw_bytes).ok_or_else(Self::overflow)? as vk::DeviceSize;
+        if bytes == 0 || bytes > vk::DeviceSize::from(engine.device().dev_info().max_storage_buffer_range) {
+            return Err(Self::overflow());
+        }
+        Ok(bytes)
     }
 
     fn overflow() -> VkError {
@@ -617,7 +660,7 @@ pub(crate) struct IndirectDraws {
 pub(crate) struct IndirectBatch {
     pub(crate) group: usize,
     front_face: vk::FrontFace,
-    pipeline: MeshPipelineVariant,
+    pub(crate) pipeline: MeshPipelineVariant,
     cull_mode: vk::CullModeFlags,
     offset: vk::DeviceSize,
     count: u32,
@@ -693,6 +736,10 @@ impl IndirectDraws {
                 first_instance: frame_index,
             });
         }
+    }
+
+    pub(crate) fn into_batches(self) -> Vec<IndirectBatch> {
+        self.batches
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {

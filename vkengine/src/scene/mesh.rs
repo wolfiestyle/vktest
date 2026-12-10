@@ -1,14 +1,15 @@
+use super::culling::{CullCandidate, CullReadback, SceneCulling};
 use super::frustum::Frustum;
 use super::material::ModelResources;
+use crate::device::VkBuffer;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::{
-    IndirectDraw, IndirectDraws, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshGeometryBindings, MeshPipelineVariant,
-    MeshPipelines,
+    IndirectBatch, IndirectDraw, IndirectDraws, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshPipelineVariant, MeshPipelines,
 };
 use crate::{
-    Camera, CmdBufferRing, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer, MeshShading,
-    Texture, VkError, VulkanEngine, VulkanResult,
+    Camera, CmdBufferRing, ComputePayload, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer,
+    MeshShading, Texture, VkError, VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::{Affine3A, Vec3};
@@ -175,26 +176,37 @@ impl SceneMesh {
         Ok(())
     }
 
-    pub(super) fn cull(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
+    fn cull(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         self.prepared_blend = None;
-        self.visible_opaque.clear();
+        self.validate_draw_source(engine)?;
+        let frustum = Frustum::new(engine.view_proj * self.renderer.model);
+        Self::collect_visible(&frustum, &self.mesh.opaque, &mut self.visible_opaque);
+        Self::collect_visible(&frustum, &self.mesh.blended, &mut self.visible_blended);
+        Ok(())
+    }
+
+    pub(super) fn cull_blended(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
+        self.prepared_blend = None;
         self.visible_blended.clear();
         self.validate_draw_source(engine)?;
         let frustum = Frustum::new(engine.view_proj * self.renderer.model);
-        for (primitives, visible) in [
-            (&self.mesh.opaque, &mut self.visible_opaque),
-            (&self.mesh.blended, &mut self.visible_blended),
-        ] {
-            visible.extend(primitives.iter().enumerate().filter_map(|(index, primitive)| {
-                primitive
-                    .bounds
-                    .as_ref()
-                    .is_none_or(|bounds| frustum.intersects(bounds))
-                    .then_some(index)
-            }));
-        }
-
+        Self::collect_visible(&frustum, &self.mesh.blended, &mut self.visible_blended);
         Ok(())
+    }
+
+    fn collect_visible(frustum: &Frustum, primitives: &[BoundedPrimitive], visible: &mut Vec<usize>) {
+        visible.clear();
+        visible.extend(primitives.iter().enumerate().filter_map(|(index, primitive)| {
+            primitive
+                .bounds
+                .as_ref()
+                .is_none_or(|bounds| frustum.intersects(bounds))
+                .then_some(index)
+        }));
+    }
+
+    pub(super) fn visible_blended_count(&self) -> usize {
+        self.visible_blended.len()
     }
 
     fn prepare_blend(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, shader_frame: &MeshFrame, draw_base: u32) {
@@ -244,145 +256,256 @@ impl SceneMesh {
     }
 }
 
+/// Scene-owned batch layout. Instance edits can replace the shader records without re-sorting the candidates.
+pub(super) struct OpaqueScene {
+    pub(super) total_primitives: usize,
+    pub(super) blended_meshes: Vec<usize>,
+    pub(super) check_instances: bool,
+    layout: Option<OpaqueLayout>,
+}
+
+struct OpaqueLayout {
+    instances: Vec<OpaqueInstance>,
+    draw_records: Vec<(u32, u32)>,
+    representatives: Vec<usize>,
+    batches: Vec<IndirectBatch>,
+    counts: (usize, usize, usize),
+    candidates: Arc<VkBuffer>,
+    records: Arc<VkBuffer>,
+}
+
+#[derive(PartialEq)]
+struct OpaqueInstance {
+    mesh_index: usize,
+    transform: Affine3A,
+    enabled: bool,
+    front_face: vk::FrontFace,
+}
+
+impl OpaqueInstance {
+    fn new(mesh_index: usize, mesh: &SceneMesh) -> Self {
+        Self {
+            mesh_index,
+            transform: mesh.renderer.model,
+            enabled: mesh.enabled,
+            front_face: mesh.renderer.front_face(),
+        }
+    }
+}
+
+impl OpaqueScene {
+    pub(super) fn new(engine: &VulkanEngine, meshes: &[SceneMesh]) -> VulkanResult<Self> {
+        let mut total_primitives = 0;
+        let mut blended_meshes = Vec::new();
+        let mut instances = Vec::new();
+        let mut binding_groups = HashMap::new();
+        let mut batch_order = HashMap::new();
+        let mut representatives = Vec::new();
+        let mut draws = Vec::new();
+        for (mesh_index, mesh) in meshes.iter().enumerate() {
+            total_primitives += mesh.primitive_count();
+            if !mesh.mesh.blended.is_empty() {
+                blended_meshes.push(mesh_index);
+            }
+            if mesh.mesh.opaque.is_empty() {
+                continue;
+            }
+            mesh.validate_draw_source(engine)?;
+            let transform_offset = MeshFrameUpload::instance_offset(instances.len())?;
+            let instance = OpaqueInstance::new(mesh_index, mesh);
+            // Placements can bring buffers from other models, including a distinct extra UV stream.
+            let bindings = (mesh.mesh.geometry.bindings(), Arc::as_ptr(&mesh.mesh.materials) as usize);
+            let group = *binding_groups.entry(bindings).or_insert_with(|| {
+                let group = representatives.len();
+                representatives.push(mesh_index);
+                group
+            });
+            for primitive in &mesh.mesh.opaque {
+                let draw = primitive.draw;
+                let next_batch = batch_order.len();
+                let order = *batch_order
+                    .entry((group, draw.pipeline_key(), draw.cull_mode, instance.front_face))
+                    .or_insert(next_batch);
+                draws.push((group, order, instance.front_face, primitive, transform_offset));
+            }
+            instances.push(instance);
+        }
+
+        let layout = if draws.is_empty() {
+            None
+        } else {
+            let mut indirect = IndirectDraws::default();
+            // Stable sort preserves scene and primitive order within batches.
+            draws.sort_by_key(|&(group, order, _, _, _)| (group, order));
+            let candidates: Vec<_> = draws
+                .iter()
+                .map(|&(_, _, _, primitive, offset)| CullCandidate::new(primitive.draw, primitive.bounds, offset))
+                .collect();
+            let candidates = CullCandidate::upload(engine, &candidates)?;
+            let draw_records: Vec<_> = draws
+                .iter()
+                .map(|&(_, _, _, primitive, offset)| (primitive.draw.record_index, offset))
+                .collect();
+            indirect.build(
+                draws
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(group, _, front_face, primitive, _))| IndirectDraw {
+                        draw: primitive.draw,
+                        frame_index: index as u32,
+                        group,
+                        front_face,
+                    }),
+                engine.device().dev_info().indirect_draw_limit()?,
+            );
+            let records = OpaqueLayout::upload_records(engine, &instances, &draw_records)?;
+            Some(OpaqueLayout {
+                instances,
+                draw_records,
+                representatives,
+                counts: indirect.counts(),
+                batches: indirect.into_batches(),
+                candidates,
+                records,
+            })
+        };
+        Ok(Self {
+            total_primitives,
+            blended_meshes,
+            check_instances: false,
+            layout,
+        })
+    }
+
+    pub(super) fn refresh(&mut self, engine: &VulkanEngine, meshes: &[SceneMesh]) -> VulkanResult<()> {
+        if !self.check_instances {
+            return Ok(());
+        }
+        if let Some(layout) = &mut self.layout {
+            let edits = || {
+                layout
+                    .instances
+                    .iter()
+                    .map(|instance| OpaqueInstance::new(instance.mesh_index, &meshes[instance.mesh_index]))
+            };
+            if edits()
+                .zip(&layout.instances)
+                .any(|(edit, previous)| edit.front_face != previous.front_face)
+            {
+                *self = Self::new(engine, meshes)?;
+            } else if edits().zip(&layout.instances).any(|(edit, previous)| edit != *previous) {
+                let instances: Vec<_> = edits().collect();
+                layout.records = OpaqueLayout::upload_records(engine, &instances, &layout.draw_records)?;
+                layout.instances = instances;
+            }
+        }
+        self.check_instances = false;
+        Ok(())
+    }
+}
+
+impl OpaqueLayout {
+    fn upload_records(engine: &VulkanEngine, instances: &[OpaqueInstance], draw_records: &[(u32, u32)]) -> VulkanResult<Arc<VkBuffer>> {
+        let mut upload = MeshFrameUpload::default();
+        for instance in instances {
+            upload.push_instance(instance.transform, instance.enabled)?;
+        }
+        for &(primitive, transform) in draw_records {
+            upload.push_draw(primitive, transform)?;
+        }
+        upload.upload_static_records(engine)
+    }
+}
+
+pub(super) struct OpaqueFrame {
+    pub(super) draw: DrawPayload,
+    pub(super) compute: ComputePayload,
+    pub(super) visibility: CullReadback,
+    pub(super) counts: (usize, usize, usize),
+}
+
 /// Records opaque and masked draws across the instances that share model resources.
 pub(super) struct SceneOpaqueRenderer {
     commands: CmdBufferRing,
-    frame_upload: MeshFrameUpload,
-    indirect: IndirectDraws,
+    culling: SceneCulling,
+    opaque_uniforms: MeshFrameUpload,
+    blend_upload: MeshFrameUpload,
     pipelines: MeshPipelines,
     target: Option<GraphicsPipelineTarget>,
-    binding_groups: HashMap<(MeshGeometryBindings, usize), usize>,
-    batch_order: HashMap<(usize, MeshPipelineVariant, vk::CullModeFlags, vk::FrontFace), usize>,
-    representatives: Vec<usize>,
-    visible: Vec<(usize, IndirectDraw)>,
-    blended: Vec<(usize, u32)>,
 }
 
 impl SceneOpaqueRenderer {
     pub(super) fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
         Ok(Self {
             commands: CmdBufferRing::new(engine.device())?,
-            frame_upload: MeshFrameUpload::default(),
-            indirect: IndirectDraws::default(),
+            culling: SceneCulling::new(engine)?,
+            opaque_uniforms: MeshFrameUpload::default(),
+            blend_upload: MeshFrameUpload::default(),
             pipelines: MeshPipelines::new(),
             target: None,
-            binding_groups: HashMap::new(),
-            batch_order: HashMap::new(),
-            representatives: Vec::new(),
-            visible: Vec::new(),
-            blended: Vec::new(),
         })
     }
 
-    pub(super) fn counts(&self) -> (usize, usize, usize) {
-        self.indirect.counts()
+    pub(super) fn prepare_blended(
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: &mut [SceneMesh],
+        prepared: impl Iterator<Item = usize> + Clone,
+    ) -> VulkanResult<()> {
+        self.blend_upload.clear();
+        for index in prepared.clone() {
+            let mesh = &mut meshes[index];
+            mesh.renderer.rebuild_pipeline_for_target(engine, target)?;
+            let transform = self.blend_upload.push_transform(mesh.renderer.model)?;
+            for &primitive in &mesh.visible_blended {
+                self.blend_upload
+                    .push_draw(mesh.mesh.blended[primitive].draw.record_index, transform)?;
+            }
+        }
+        if prepared.clone().next().is_some() {
+            let frame = self.blend_upload.upload(engine)?;
+            let mut draw_base = 0;
+            for index in prepared {
+                let mesh = &mut meshes[index];
+                mesh.prepare_blend(engine, target, &frame, draw_base);
+                draw_base += mesh.visible_blended.len() as u32;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn render(
-        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: &mut [SceneMesh], culled: &[bool],
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: &[SceneMesh], scene: &OpaqueScene,
         lighting: [&Texture; 3],
-    ) -> VulkanResult<Option<DrawPayload>> {
-        self.frame_upload.clear();
-        self.binding_groups.clear();
-        self.batch_order.clear();
-        self.representatives.clear();
-        self.visible.clear();
-        self.blended.clear();
-
-        for (mesh_index, (mesh, &ready)) in meshes.iter_mut().zip(culled).enumerate() {
-            if !ready || mesh.visible_primitive_count() == 0 {
-                continue;
-            }
-            let transform = self.frame_upload.push_transform(mesh.renderer.model)?;
-            if !mesh.visible_opaque.is_empty() {
-                // Placements can bring buffers from different models into this scene.
-                // Key the actual bound buffers, including the optional per-mesh UV stream.
-                let bindings = (mesh.mesh.geometry.bindings(), Arc::as_ptr(&mesh.mesh.materials) as usize);
-                let group = *self.binding_groups.entry(bindings).or_insert_with(|| {
-                    let group = self.representatives.len();
-                    self.representatives.push(mesh_index);
-                    group
-                });
-                let front_face = mesh.renderer.front_face();
-                for &primitive in &mesh.visible_opaque {
-                    let draw = mesh.mesh.opaque[primitive].draw;
-                    let next_batch = self.batch_order.len();
-                    let order = *self
-                        .batch_order
-                        .entry((group, draw.pipeline_key(), draw.cull_mode, front_face))
-                        .or_insert(next_batch);
-                    let frame_index = self.frame_upload.push_draw(draw.record_index, transform)?;
-                    self.visible.push((
-                        order,
-                        IndirectDraw {
-                            draw,
-                            frame_index,
-                            group,
-                            front_face,
-                        },
-                    ));
-                }
-            }
-            if let Some((&first, rest)) = mesh.visible_blended.split_first() {
-                mesh.renderer.rebuild_pipeline_for_target(engine, target)?;
-                let draw_base = self.frame_upload.push_draw(mesh.mesh.blended[first].draw.record_index, transform)?;
-                for &primitive in rest {
-                    self.frame_upload
-                        .push_draw(mesh.mesh.blended[primitive].draw.record_index, transform)?;
-                }
-                self.blended.push((mesh_index, draw_base));
-            }
-        }
-
-        // Binding groups and their batches follow first appearance. Preserve primitive order
-        // within a batch using the frame record index assigned during collection.
-        self.visible
-            .sort_unstable_by_key(|(order, draw)| (draw.group, *order, draw.frame_index));
-        self.indirect.build(
-            self.visible.iter().map(|(_, draw)| *draw),
-            engine.device().dev_info().indirect_draw_limit()?,
-        );
-        if self.visible.is_empty() && self.blended.is_empty() {
+    ) -> VulkanResult<Option<OpaqueFrame>> {
+        let Some(layout) = &scene.layout else {
             return Ok(None);
-        }
-        let frame = self.frame_upload.upload(engine)?;
-        let opaque = if self.indirect.batches.is_empty() {
-            None
-        } else {
-            Some(self.record_opaque(engine, target, meshes, lighting, &frame)?)
         };
-        for &(mesh, draw_base) in &self.blended {
-            meshes[mesh].prepare_blend(engine, target, &frame, draw_base);
-        }
-        Ok(opaque)
-    }
-
-    fn record_opaque(
-        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: &[SceneMesh], lighting: [&Texture; 3], frame: &MeshFrame,
-    ) -> VulkanResult<DrawPayload> {
+        let counts = layout.counts;
+        let culled = self.culling.record(engine, &layout.candidates, &layout.records, counts.0 as u32)?;
+        let frame = self
+            .opaque_uniforms
+            .frame_with_static_records(engine, &layout.records, layout.instances.len())?;
         if self.target != Some(target) {
             self.pipelines.clear();
             self.target = Some(target);
         }
         {
             let mut cache = engine.mesh_pipelines.lock().unwrap();
-            for &(_, variant, _, _) in self.batch_order.keys() {
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.pipelines.entry(variant) {
-                    entry.insert(cache.get_pipeline::<Vertex>(engine, target, variant, false)?);
+            for batch in &layout.batches {
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.pipelines.entry(batch.pipeline) {
+                    entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false)?);
                 }
             }
         }
-        let buffer = self.indirect.upload(engine)?;
         let mut recording = self.commands.begin_draw_for_target(engine, target)?;
         let label = engine
             .device()
             .command_label(recording.command_buffer(), c"Opaque and masked geometry", [0.2, 0.6, 0.4, 1.0]);
         let mut state = MeshDrawState::default();
-        for batches in self.indirect.batches.chunk_by(|a, b| a.group == b.group) {
-            let mesh = &meshes[self.representatives[batches[0].group]];
+        for batches in layout.batches.chunk_by(|a, b| a.group == b.group) {
+            let mesh = &meshes[layout.representatives[batches[0].group]];
             recording.keep_alive(mesh.mesh.clone());
-            // SAFETY: Culling validated each mesh's draw source. Each group shares geometry
-            // bindings and model resources, and its commands address the uploaded frame.
+            // SAFETY: The batch builder validated the draw source. Each group shares its geometry
+            // and model resources, and the compute pass writes commands indexing these frame records.
             unsafe {
                 mesh.renderer.record_indirect_group(
                     engine,
@@ -390,17 +513,22 @@ impl SceneOpaqueRenderer {
                     target,
                     &self.pipelines,
                     batches,
-                    &buffer,
+                    &culled.indirect,
                     lighting,
                     mesh.mesh.materials.bindless_draw(),
-                    frame,
+                    &frame,
                     &mut state,
                 )
             }?;
         }
-        recording.keep_alive(buffer);
+        recording.keep_alive(culled.indirect);
         drop(label);
-        recording.finish()
+        Ok(Some(OpaqueFrame {
+            draw: recording.finish()?,
+            compute: culled.pass,
+            visibility: culled.readback,
+            counts,
+        }))
     }
 }
 

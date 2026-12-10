@@ -56,18 +56,32 @@ fn scene_renders_with_missing_images_but_strict_loading_rejects_them() -> Result
     let scene = renderer.default_scene(model)?;
     let camera = renderer.initial_camera(scene)?;
     let lights = renderer.scene(scene)?.lights.clone();
-    assert_eq!(
-        renderer.render(Frame {
-            scene,
-            camera: &camera,
-            lights: &lights,
-            environment: None,
-            background: Default::default(),
-            overlay: None,
-        })?,
-        FrameOutcome::Presented
-    );
-    assert_eq!(renderer.primitive_visibility(scene).unwrap().visible, 3);
+    let frame = || Frame {
+        scene,
+        camera: &camera,
+        lights: &lights,
+        environment: None,
+        background: Default::default(),
+        overlay: None,
+    };
+    let wait_for_visibility = |renderer: &mut SceneRenderer, expected: usize| -> Result<(), VkError> {
+        for _ in 0..8 {
+            assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
+            if renderer
+                .primitive_visibility(scene)
+                .is_some_and(|counts| counts.visible == expected && counts.total == 3)
+            {
+                return Ok(());
+            }
+        }
+        panic!(
+            "expected {expected} visible primitives, got {:?}",
+            renderer.primitive_visibility(scene)
+        );
+    };
+    wait_for_visibility(&mut renderer, 3)?;
+    renderer.scene_meshes_mut(scene)?.for_each(|mesh| *mesh.visible = false);
+    wait_for_visibility(&mut renderer, 0)?;
 
     gltf.images[0].data = vkengine::gltf::import::ImageData::Decoded(image::DynamicImage::new_rgba8(1, 1));
     assert!(matches!(

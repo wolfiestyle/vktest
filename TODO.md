@@ -2,8 +2,8 @@
 
 - Material system. Group objects by pipeline (shader, pipeline state), ideally
   sorted to avoid state changes
-- Rough visibility determination with bounding boxes, can be done as a compute
-  pre-pass, then use the results with draw indirect.
+- Measure the cost of empty indirect slots after GPU frustum culling. Evaluate
+  command compaction and indirect-count draws on devices that support them.
 - Depth pre-pass, do shading with depth test equal + depth writes off
 - Can do alpha test in depth pre-pass, depth test equal will fail for the
   discarded fragments, now opaque and cutout share the same pass

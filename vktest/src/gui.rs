@@ -202,15 +202,27 @@ impl Gui {
                     ui.add_space(10.0);
                     light_controls(ui, lights, num_lights);
                     ui.add_space(10.0);
-                    let meshes = renderer.scene_meshes_mut(*cur_scene).unwrap();
-                    if model.is_some() || meshes.len() > 0 {
+                    let meshes = &renderer.scene(*cur_scene).unwrap().meshes;
+                    if model.is_some() || !meshes.is_empty() {
+                        let mut edits = Vec::new();
                         ui.collapsing(format!("{} Meshes", meshes.len()), |ui| {
                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                                for mesh in meshes {
-                                    ui.add(egui::Checkbox::new(mesh.visible, mesh.name));
+                                for (index, mesh) in meshes.iter().enumerate() {
+                                    let mut visible = mesh.enabled;
+                                    if ui.checkbox(&mut visible, &mesh.name).changed() {
+                                        edits.push((index, visible));
+                                    }
                                 }
                             });
                         });
+                        if !edits.is_empty() {
+                            let mut meshes = renderer.scene_meshes_mut(*cur_scene).unwrap();
+                            let mut start = 0;
+                            for (index, visible) in edits {
+                                *meshes.nth(index - start).unwrap().visible = visible;
+                                start = index + 1;
+                            }
+                        }
                     }
                     ui.add_space(10.0);
                     background.show(ui, has_environment);
