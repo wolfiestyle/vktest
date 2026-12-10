@@ -54,6 +54,10 @@ pub enum VkError {
     BindlessMaterialsUnsupported { device: String, reason: &'static str },
 
     #[cfg(feature = "scene")]
+    #[error("Vulkan device {device} cannot use the required indexed indirect draws: {reason}")]
+    IndirectDrawUnsupported { device: String, reason: &'static str },
+
+    #[cfg(feature = "scene")]
     #[error(
         "Bindless texture table exhausted: model needs {requested_images} image slots and {requested_samplers} new sampler slots, but only {free_images} image and {free_samplers} sampler slots are free"
     )]

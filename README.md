@@ -8,6 +8,8 @@ Requires Vulkan 1.3, `VK_KHR_push_descriptor`, and bindless material support.
 The device must support `shaderSampledImageArrayDynamicIndexing`,
 `runtimeDescriptorArray`, `descriptorBindingSampledImageUpdateAfterBind`,
 `descriptorBindingPartiallyBound`, and `descriptorBindingUpdateUnusedWhilePending`.
+The scene renderer also requires `multiDrawIndirect` and `drawIndirectFirstInstance`
+for opaque and masked geometry.
 
 Run `cargo run -p vktest` to open an empty scene with a generated daylight sky.
 Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR

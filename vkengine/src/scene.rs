@@ -737,11 +737,19 @@ impl SceneRenderer {
         });
 
         let mut visibility = PrimitiveVisibility::default();
+        let log_performance = tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE);
+        let (mut indirect_draws, mut indirect_batches, mut singleton_batches) = (0, 0, 0);
         for (mesh, draw) in meshes.iter().zip(&self.mesh_draws) {
             visibility.total += mesh.primitive_count();
             // Only scheduled meshes ran culling and refreshed their visible indices.
             if draw.is_some() {
                 visibility.visible += mesh.visible_primitive_count();
+            }
+            if log_performance && matches!(draw, Some(Ok(Some(_)))) {
+                let (draws, batches, singletons) = mesh.renderer.indirect_draw_counts();
+                indirect_draws += draws;
+                indirect_batches += batches;
+                singleton_batches += singletons;
             }
         }
         let prepared = meshes
@@ -806,14 +814,16 @@ impl SceneRenderer {
                     visibility,
                     transmission,
                 });
-                self.log_frame_performance(visibility);
+                self.log_frame_performance(visibility, indirect_draws, indirect_batches, singleton_batches);
                 Ok(FrameOutcome::Presented)
             }
             false => Ok(FrameOutcome::Skipped),
         }
     }
 
-    fn log_frame_performance(&mut self, visibility: PrimitiveVisibility) {
+    fn log_frame_performance(
+        &mut self, visibility: PrimitiveVisibility, indirect_draws: usize, indirect_batches: usize, singleton_batches: usize,
+    ) {
         if !tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE) {
             self.frame_performance_window = None;
             return;
@@ -848,6 +858,9 @@ impl SceneRenderer {
             gpu_timing = gpu_time.is_none().then_some("unavailable"),
             visible_primitives = visibility.visible,
             total_primitives = visibility.total,
+            indirect_draws,
+            indirect_batches,
+            singleton_batches,
             "Frame performance"
         );
     }

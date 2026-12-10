@@ -9,6 +9,8 @@ use std::convert::identity;
 use std::ffi::{CStr, CString};
 #[cfg(debug_assertions)]
 use std::mem::ManuallyDrop;
+#[cfg(feature = "scene")]
+use std::num::NonZeroU32;
 
 const VALIDATION_ENABLED: bool = cfg!(debug_assertions);
 const DEBUG_UTILS_REQUESTED: bool = cfg!(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"));
@@ -169,13 +171,16 @@ impl VulkanInstance {
             }
         };
         #[cfg(feature = "scene")]
-        let (dev_infos, missing_bindless): (Vec<_>, Vec<_>) = dev_infos.into_iter().partition(|dev| dev.bindless_materials.is_ok());
+        let (dev_infos, missing_scene_features): (Vec<_>, Vec<_>) = dev_infos
+            .into_iter()
+            .partition(|dev| dev.bindless_materials.is_ok() && dev.indirect_draw_limit.is_ok());
         if let Some(device) = choose(dev_infos) {
             return Ok(device);
         }
         #[cfg(feature = "scene")]
-        if let Some(device) = choose(missing_bindless) {
+        if let Some(device) = choose(missing_scene_features) {
             device.bindless_capacity()?;
+            device.indirect_draw_limit()?;
         }
         Err(VkError::NoSuitableDevice)
     }
@@ -226,6 +231,8 @@ impl VulkanInstance {
         unsafe { self.instance.get_physical_device_features2(phys_dev, &mut features) };
         #[cfg(feature = "scene")]
         let dynamic_sampled_image_indexing = features.features.shader_sampled_image_array_dynamic_indexing != vk::FALSE;
+        #[cfg(feature = "scene")]
+        let indirect_draw_limit = indirect_draw_limit(&features.features, limits.max_draw_indirect_count);
         let texture_compression_bc = features.features.texture_compression_bc != vk::FALSE;
         let texture_compression_astc_ldr = features.features.texture_compression_astc_ldr != vk::FALSE;
         let texture_compression_etc2 = features.features.texture_compression_etc2 != vk::FALSE;
@@ -338,6 +345,8 @@ impl VulkanInstance {
             texture_compression_astc_ldr,
             texture_compression_etc2,
             #[cfg(feature = "scene")]
+            indirect_draw_limit,
+            #[cfg(feature = "scene")]
             bindless_materials: crate::scene::bindless::TableCapacity::for_device(
                 dynamic_sampled_image_indexing,
                 &features12,
@@ -398,7 +407,11 @@ impl VulkanInstance {
         #[cfg(feature = "scene")]
         let features = {
             dev_info.bindless_capacity()?;
-            features.shader_sampled_image_array_dynamic_indexing(true)
+            dev_info.indirect_draw_limit()?;
+            features
+                .shader_sampled_image_array_dynamic_indexing(true)
+                .multi_draw_indirect(true)
+                .draw_indirect_first_instance(true)
         };
 
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
@@ -496,6 +509,8 @@ pub struct DeviceInfo {
     pub texture_compression_etc2: bool,
     #[cfg(feature = "scene")]
     bindless_materials: Result<crate::scene::bindless::TableCapacity, &'static str>,
+    #[cfg(feature = "scene")]
+    indirect_draw_limit: Result<NonZeroU32, &'static str>,
 }
 
 impl DeviceInfo {
@@ -507,10 +522,29 @@ impl DeviceInfo {
         })
     }
 
+    #[cfg(feature = "scene")]
+    pub(crate) fn indirect_draw_limit(&self) -> VulkanResult<NonZeroU32> {
+        self.indirect_draw_limit.map_err(|reason| VkError::IndirectDrawUnsupported {
+            device: self.name.clone(),
+            reason,
+        })
+    }
+
     pub fn get_max_samples(&self) -> vk::SampleCountFlags {
         let msb = self.msaa_support.as_raw().ilog2();
         vk::SampleCountFlags::from_raw(1 << msb)
     }
+}
+
+#[cfg(feature = "scene")]
+fn indirect_draw_limit(features: &vk::PhysicalDeviceFeatures, limit: u32) -> Result<NonZeroU32, &'static str> {
+    if features.multi_draw_indirect == vk::FALSE {
+        return Err("missing multiDrawIndirect");
+    }
+    if features.draw_indirect_first_instance == vk::FALSE {
+        return Err("missing drawIndirectFirstInstance");
+    }
+    NonZeroU32::new(limit).ok_or("maxDrawIndirectCount is zero")
 }
 
 #[derive(Debug, Clone)]
