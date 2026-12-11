@@ -6,6 +6,8 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms {
     uint num_lights;
     float perspective;
     uint draw_base;
+    uint tone_mapper;
+    float exposure_gain;
 };
 
 layout(set = 0, binding = 8, std430) readonly buffer MeshFrameRecords {

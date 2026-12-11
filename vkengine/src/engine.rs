@@ -8,6 +8,7 @@ use crate::renderer::LightData;
 use crate::renderer::MeshPipelineCache;
 use crate::swapchain::Swapchain;
 use crate::texture::Texture;
+use crate::tonemap::ToneMapParams;
 use crate::types::{ErrorDescription, VkError, VulkanResult};
 use crate::window_surface::{Surface, WindowSurfaceOwner};
 use ash::vk;
@@ -96,6 +97,7 @@ pub struct VulkanEngine {
     pub lights: Vec<LightData>,
     pub(crate) uploaded_light_count: u32,
     pub(crate) light_buffer: UploadBuffer,
+    pub(crate) tone_mapping: ToneMapParams,
 }
 
 impl VulkanEngine {
@@ -216,6 +218,7 @@ impl VulkanEngine {
             lights: vec![],
             uploaded_light_count: 0,
             light_buffer,
+            tone_mapping: ToneMapParams::default(),
         })
     }
 
@@ -481,15 +484,19 @@ impl VulkanEngine {
                 pool.cmd_write(cmd_buffer, FrameTimestamp::Start);
             }
             if let Some(composite) = &draws.composite {
+                let hdr_clear = clear_color.map(|[r, g, b, a]| {
+                    let [r, g, b] = self.tone_mapping.inverse(glam::Vec3::new(r, g, b)).to_array();
+                    [r, g, b, a]
+                });
                 if let Some(transmission) = &composite.transmission {
                     let snapshot = &transmission.snapshot;
                     {
                         let _rendering = self.device.command_label(cmd_buffer, c"Opaque HDR scene", [0.25, 0.50, 0.65, 1.0]);
                         let color = if transmission.snapshot_blends.is_some() {
-                            composite.scene.stored_color_attachment(clear_color)
+                            composite.scene.stored_color_attachment(hdr_clear)
                         } else {
                             composite.scene.prepare_opaque_resolve(&self.device, cmd_buffer, snapshot);
-                            composite.scene.opaque_color_attachment(clear_color, snapshot)
+                            composite.scene.opaque_color_attachment(hdr_clear, snapshot)
                         };
                         self.record_draw_scope(
                             cmd_buffer,

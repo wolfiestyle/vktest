@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use vkengine::CameraController;
-use vkengine::scene::RenderSettings;
+use vkengine::scene::{EXPOSURE_EV_RANGE, RenderSettings, ToneMapper};
 
 const VERSION: u32 = 1;
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -52,11 +52,22 @@ impl Default for InputPreferences {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "ToneMapper", rename_all = "kebab-case")]
+enum ToneMapperPreference {
+    Reinhard,
+    KhronosPbrNeutral,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct GraphicsPreferences {
     pub msaa_samples: Option<u32>,
     pub vsync: Option<bool>,
+    #[serde(with = "ToneMapperPreference")]
+    pub tone_mapper: ToneMapper,
+    pub exposure_ev: f32,
+    pub hdr_compositing: Option<bool>,
 }
 
 impl GraphicsPreferences {
@@ -65,6 +76,9 @@ impl GraphicsPreferences {
         RenderSettings {
             msaa_samples: self.msaa_samples.unwrap_or(defaults.msaa_samples),
             vsync: self.vsync.unwrap_or(defaults.vsync),
+            tone_mapper: self.tone_mapper,
+            exposure_ev: self.exposure_ev,
+            hdr_compositing: self.hdr_compositing,
         }
     }
 }
@@ -179,6 +193,9 @@ fn read_preferences(path: &Path) -> Result<Preferences, Box<dyn Error>> {
     {
         return Err("Invalid MSAA sample count".into());
     }
+    if !EXPOSURE_EV_RANGE.contains(&preferences.graphics.exposure_ev) {
+        return Err("Exposure is out of range".into());
+    }
     Ok(preferences)
 }
 
@@ -232,10 +249,14 @@ mod tests {
             args.render_settings(preferences.graphics.render_settings()),
             RenderSettings {
                 msaa_samples: 1,
-                vsync: false
+                vsync: false,
+                ..RenderSettings::default()
             }
         );
         preferences.input.mouse_sensitivity = 0.25;
+        preferences.graphics.tone_mapper = ToneMapper::Reinhard;
+        preferences.graphics.exposure_ev = -1.5;
+        preferences.graphics.hdr_compositing = Some(false);
         store.update(preferences);
         assert!(store.save_at.is_some());
         assert!(!fs::read_to_string(&path).unwrap().contains("mouse_sensitivity"));
@@ -247,7 +268,10 @@ mod tests {
             restored.graphics.render_settings(),
             RenderSettings {
                 msaa_samples: 4,
-                vsync: true
+                vsync: true,
+                tone_mapper: ToneMapper::Reinhard,
+                exposure_ev: -1.5,
+                hdr_compositing: Some(false),
             }
         );
     }

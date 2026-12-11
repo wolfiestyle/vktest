@@ -256,7 +256,7 @@ impl MeshPipelineCache {
                         size: word_size,
                     },
                     vk::SpecializationMapEntry {
-                        constant_id: 0, // targetIsSrgb in unlit.frag.glsl
+                        constant_id: 0, // targetIsSrgb in both mesh fragment shaders
                         offset: (2 * word_size) as u32,
                         size: word_size,
                     },
@@ -266,8 +266,7 @@ impl MeshPipelineCache {
                     vk::Bool32::from(target.color_format() == crate::engine::HDR_SCENE_FORMAT),
                     vk::Bool32::from(FormatInfo::is_srgb(target.color_format)),
                 ];
-                let count = if shading == MeshShading::Unlit { 3 } else { 2 };
-                let builder = builder.spec_constants(&specialization[..count], bytemuck::cast_slice(&values[..count]));
+                let builder = builder.spec_constants(&specialization, bytemuck::cast_slice(&values));
                 // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
                 let pipeline = unsafe { builder.build_for_target(engine, target) }?;
                 Ok(entry.insert(Arc::new(pipeline)).clone())
@@ -1355,7 +1354,7 @@ struct FrameUniforms {
     num_lights: u32,
     perspective: f32,
     draw_base: u32,
-    _padding: [u32; 2],
+    tone_mapping: crate::tonemap::ToneMapParams,
 }
 
 #[cfg(feature = "scene")]
@@ -1366,6 +1365,7 @@ const _: () = {
     assert!(std::mem::offset_of!(FrameUniforms, num_lights) == 92);
     assert!(std::mem::offset_of!(FrameUniforms, perspective) == 96);
     assert!(std::mem::offset_of!(FrameUniforms, draw_base) == 100);
+    assert!(std::mem::offset_of!(FrameUniforms, tone_mapping) == 104);
     assert!(size_of::<FrameUniforms>() == 112);
 };
 
@@ -1384,7 +1384,7 @@ impl FrameUniforms {
             num_lights: engine.uploaded_light_count,
             perspective,
             draw_base,
-            _padding: [0; 2],
+            tone_mapping: engine.tone_mapping,
         }
     }
 }
@@ -1757,7 +1757,10 @@ impl SkyboxRenderer {
             viewproj_inv: engine
                 .camera
                 .skybox_viewproj_inverse(engine.projection, aspect, engine.reverse_depth),
-            params: Vec4::new(self.lod, 0.0, far_depth, 0.0),
+            lod: self.lod,
+            exposure_gain: engine.tone_mapping.gain,
+            far_depth,
+            tone_mapper: engine.tone_mapping.mode,
         };
         unsafe {
             let _label = self.device.command_label(cmd_buffer, c"Skybox", [0.2, 0.4, 0.6, 1.0]);
@@ -1838,7 +1841,10 @@ impl SkyboxRenderer {
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 struct SkyboxParams {
     viewproj_inv: Mat4,
-    params: Vec4,
+    lod: f32,
+    exposure_gain: f32,
+    far_depth: f32,
+    tone_mapper: u32,
 }
 
 #[cfg(test)]

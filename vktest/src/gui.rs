@@ -5,7 +5,10 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vkengine::scene::{Background, FrameStats, ModelId, Overlay, RenderSettings, SceneId, SceneRenderer, SkyboxView, TransmissionPasses};
+use vkengine::scene::{
+    Background, EXPOSURE_EV_RANGE, FrameStats, ModelId, Overlay, RenderSettings, SceneId, SceneRenderer, SkyboxView, ToneMapper,
+    TransmissionPasses,
+};
 use vkengine::{Camera, CameraProjection, LightData, LightType, VulkanDevice, VulkanResult};
 use vkengine_egui::{EguiOverlay, egui};
 use winit::{event::WindowEvent, window::Window};
@@ -32,6 +35,7 @@ pub(crate) struct GuiFrame<'a> {
     pub settings: &'a mut RenderSettings,
     pub preferences: &'a mut Preferences,
     pub preferences_message: Option<&'a str>,
+    pub graphics_message: Option<&'a str>,
     pub camera: &'a mut Camera,
     pub navigation: &'a mut Navigation,
     pub lock_camera: bool,
@@ -117,6 +121,7 @@ impl Gui {
             settings,
             preferences,
             preferences_message,
+            graphics_message,
             camera,
             navigation,
             lock_camera,
@@ -289,7 +294,7 @@ impl Gui {
                     .open(settings_open)
                     .default_pos([350.0, 24.0])
                     .show(ctx, |ui| {
-                        show_settings(ui, renderer, settings, preferences, preferences_message);
+                        show_settings(ui, renderer, settings, preferences, preferences_message, graphics_message);
                     });
             }
             axis_gizmo::show(ctx, camera, navigation, *open, lock_camera);
@@ -300,6 +305,7 @@ impl Gui {
 
 fn show_settings(
     ui: &mut egui::Ui, renderer: &SceneRenderer, settings: &mut RenderSettings, preferences: &mut Preferences, message: Option<&str>,
+    graphics_message: Option<&str>,
 ) {
     ui.set_min_width(260.0);
     ui.group(|ui| {
@@ -345,6 +351,41 @@ fn show_settings(
                     "Preferred VSync is off"
                 });
             }
+            egui::ComboBox::from_label("Tone mapping")
+                .selected_text(tone_mapper_label(settings.tone_mapper))
+                .show_ui(ui, |ui| {
+                    for mode in [ToneMapper::KhronosPbrNeutral, ToneMapper::Reinhard] {
+                        if ui
+                            .selectable_value(&mut settings.tone_mapper, mode, tone_mapper_label(mode))
+                            .changed()
+                        {
+                            preferences.graphics.tone_mapper = mode;
+                        }
+                    }
+                });
+            if ui
+                .add(
+                    egui::Slider::new(&mut settings.exposure_ev, EXPOSURE_EV_RANGE)
+                        .step_by(0.1)
+                        .suffix(" EV")
+                        .text("Exposure"),
+                )
+                .changed()
+            {
+                preferences.graphics.exposure_ev = settings.exposure_ev;
+            }
+            let mut hdr_enabled = renderer.hdr_compositing_enabled();
+            if ui
+                .checkbox(&mut hdr_enabled, "HDR compositing")
+                .on_hover_text("Blend the scene in HDR before tone mapping. Turning this off uses alpha blending for transmission.")
+                .changed()
+            {
+                settings.hdr_compositing = Some(hdr_enabled);
+                preferences.graphics.hdr_compositing = Some(hdr_enabled);
+            }
+            if let Some(message) = graphics_message {
+                ui.label(message);
+            }
             if ui.button("Restore defaults").clicked() {
                 preferences.graphics = GraphicsPreferences::default();
                 *settings = preferences.graphics.render_settings();
@@ -354,6 +395,13 @@ fn show_settings(
     });
     if let Some(message) = message {
         ui.label(message);
+    }
+}
+
+fn tone_mapper_label(mode: ToneMapper) -> &'static str {
+    match mode {
+        ToneMapper::KhronosPbrNeutral => "Khronos PBR Neutral",
+        ToneMapper::Reinhard => "Reinhard",
     }
 }
 

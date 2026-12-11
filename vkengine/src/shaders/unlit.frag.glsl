@@ -2,6 +2,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #include "srgb.inc.glsl"
 #include "tonemap.inc.glsl"
+#include "mesh_frame.inc.glsl"
 
 layout(constant_id = 0) const bool targetIsSrgb = true;
 
@@ -26,7 +27,7 @@ void main() {
         color += texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     }
     // Preserve authored unlit colors through tone mapping on the HDR path.
-    color = linearHdr ? inverseTonemapReinhard(color) : (targetIsSrgb ? color : linearToSrgb(color));
+    color = linearHdr ? inverseToneMap(color, tone_mapper, exposure_gain) : (targetIsSrgb ? color : linearToSrgb(color));
     float metallic = material.transmission_factor > 0.0 ? texture(texMetalRough, frag.uvMetalRough).b * material.base_pbr.b : 0.0;
     outColor = meshOutputColor(color, baseColor.a, metallic, frag.uvTransmission);
 }

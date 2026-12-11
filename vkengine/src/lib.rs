@@ -10,6 +10,7 @@ mod pipeline;
 mod renderer;
 mod swapchain;
 mod texture;
+mod tonemap;
 mod types;
 mod vertex;
 mod window_surface;
@@ -36,6 +37,7 @@ pub use renderer::{
     PackedExtensionUvSets, PackedUvSets, SkyboxRenderer,
 };
 pub use texture::{Texture, TextureOptions};
+pub use tonemap::{EXPOSURE_EV_RANGE, ToneMapper};
 pub use types::{VkError, VulkanResult, WindowSize};
 pub use vertex::{IndexInput, VertexInput};
 pub use window_surface::WindowSurfaceOwner;

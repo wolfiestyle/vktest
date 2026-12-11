@@ -100,6 +100,9 @@ impl Arguments {
         if let Some(vsync) = self.vsync {
             settings.vsync = matches!(vsync, Toggle::On);
         }
+        if self.hdr_composite || self.no_hdr_composite {
+            settings.hdr_compositing = Some(self.hdr_composite);
+        }
         settings
     }
 
@@ -285,11 +288,14 @@ mod tests {
         assert_eq!(
             args.render_settings(RenderSettings {
                 msaa_samples: 8,
-                vsync: true
+                vsync: true,
+                ..RenderSettings::default()
             }),
             RenderSettings {
                 msaa_samples: 1,
-                vsync: false
+                vsync: false,
+                hdr_compositing: Some(true),
+                ..RenderSettings::default()
             }
         );
         assert!(args.no_gui && args.hdr_composite && args.lock_camera);

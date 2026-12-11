@@ -138,12 +138,16 @@ fn initialize_renderer<'a>(
     // preferences and defaults, query the active render path before choosing samples.
     let mut startup_settings = settings;
     startup_settings.msaa_samples = args.msaa.unwrap_or(1);
+    let prefer_hdr = settings.hdr_compositing == Some(true) && !args.hdr_composite;
+    if prefer_hdr {
+        startup_settings.hdr_compositing = None;
+    }
     let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), startup_settings)?;
     renderer.set_transparent_indirect_draws(!args.direct_transparency);
-    if args.no_hdr_composite {
-        renderer.set_hdr_compositing(false)?;
-    } else if args.hdr_composite {
-        renderer.set_hdr_compositing(true)?;
+    let mut graphics_message = None;
+    if prefer_hdr && !renderer.hdr_compositing_enabled() {
+        settings.hdr_compositing = None;
+        graphics_message = Some("Preferred HDR compositing is unavailable at startup.".to_owned());
     }
     if args.msaa.is_none() {
         let samples = supported_msaa(settings.msaa_samples, renderer.supported_msaa_samples());
@@ -151,8 +155,8 @@ fn initialize_renderer<'a>(
             tracing::info!(requested = settings.msaa_samples, samples, "Using a supported MSAA sample count");
             settings.msaa_samples = samples;
         }
-        renderer.set_settings(settings)?;
     }
+    renderer.set_settings(settings)?;
     let (mut model, mut cur_scene, backing_model) = if let Some((path, data)) = primary_model {
         let model = renderer.upload_model(&data).map_err(|source| ModelFileError {
             operation: "upload model",
@@ -417,6 +421,7 @@ fn initialize_renderer<'a>(
                     settings: &mut settings,
                     preferences: &mut edited_preferences,
                     preferences_message: preferences.message(),
+                    graphics_message: graphics_message.as_deref(),
                     camera: &mut camera,
                     navigation: &mut navigation,
                     lock_camera: args.lock_camera,
@@ -433,10 +438,15 @@ fn initialize_renderer<'a>(
             if output.loading_indicator_visible {
                 asset_loads.indicator_built();
             }
-            if let Err(err) = renderer.set_settings(settings) {
-                *error = Some(err.into());
-                elwt.exit();
-                return;
+            if renderer.settings() != settings || preferences.preferences().graphics != edited_preferences.graphics {
+                match renderer.set_settings(settings) {
+                    Ok(()) => graphics_message = None,
+                    Err(err) => {
+                        graphics_message = Some(err.to_string());
+                        settings = renderer.settings();
+                        edited_preferences.graphics = preferences.preferences().graphics;
+                    }
+                }
             }
             navigation.set_mouse_sensitivity(edited_preferences.input.mouse_sensitivity);
             preferences.update(edited_preferences);

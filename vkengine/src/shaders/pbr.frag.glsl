@@ -1,7 +1,9 @@
 #version 450
 #extension GL_EXT_nonuniform_qualifier : require
 #include "pbr.inc.glsl"
-#include "tonemap.inc.glsl"
+#include "presentation.inc.glsl"
+
+layout(constant_id = 0) const bool targetIsSrgb = true;
 
 struct LightData {
     vec4 pos;   // .w: 0 = directional, 1 = point/spot
@@ -213,7 +215,7 @@ void main() {
     outColor = vec4(radiance * coverage, coverage);
 #else
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion, 0.0) + emissive;
-    vec3 color = linearHdr ? radiance : tonemapReinhard(radiance);
+    vec3 color = linearHdr ? radiance : presentHdr(radiance, targetIsSrgb, tone_mapper, exposure_gain);
     outColor = meshOutputColor(color, albedo.a, metalrough.r, frag.uvTransmission);
 #endif
 }

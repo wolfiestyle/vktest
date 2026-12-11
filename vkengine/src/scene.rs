@@ -28,7 +28,8 @@ use crate::{
 };
 
 use crate::baker::PanoramaProjection;
-pub use crate::{ComputeContext, OverlayContext};
+use crate::tonemap::ToneMapParams;
+pub use crate::{ComputeContext, EXPOSURE_EV_RANGE, OverlayContext, ToneMapper};
 pub use environment::EnvironmentData;
 use environment::UploadedEnvironment;
 pub(crate) use mesh::UploadedMesh;
@@ -104,10 +105,27 @@ pub enum SkyboxView {
     Prefiltered { lod: f32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderSettings {
     pub msaa_samples: u32,
     pub vsync: bool,
+    pub tone_mapper: ToneMapper,
+    pub exposure_ev: f32,
+    /// Use HDR where supported by default. An explicit request for HDR requires support.
+    pub hdr_compositing: Option<bool>,
+}
+
+impl RenderSettings {
+    fn tone_mapping(self) -> VulkanResult<ToneMapParams> {
+        if !EXPOSURE_EV_RANGE.contains(&self.exposure_ev) {
+            return Err(VkError::invalid_argument(
+                "RenderSettings",
+                "exposure_ev",
+                "Exposure must be between -8 and +8 EV",
+            ));
+        }
+        Ok(ToneMapParams::new(self.tone_mapper, self.exposure_ev))
+    }
 }
 
 impl Default for RenderSettings {
@@ -115,6 +133,9 @@ impl Default for RenderSettings {
         Self {
             msaa_samples: DEFAULT_MSAA_SAMPLES,
             vsync: DEFAULT_VSYNC,
+            tone_mapper: ToneMapper::default(),
+            exposure_ev: 0.0,
+            hdr_compositing: None,
         }
     }
 }
@@ -251,12 +272,14 @@ impl SceneRenderer {
     where
         W: crate::WindowSurfaceOwner,
     {
-        let engine = VulkanEngine::new_with_settings(window, app_name, device_selection, settings.msaa_samples, settings.vsync)?;
+        let tone_mapping = settings.tone_mapping()?;
+        let mut engine = VulkanEngine::new_with_settings(window, app_name, device_selection, settings.msaa_samples, settings.vsync)?;
+        engine.tone_mapping = tone_mapping;
         let samples = vk::SampleCountFlags::from_raw(settings.msaa_samples);
-        let hdr_compositor = HdrCompositor::new_if_supported(&engine, samples)?;
+        let hdr_compositor = create_hdr_compositor(&engine, samples, settings.hdr_compositing)?;
         if hdr_compositor.is_some() {
-            tracing::debug!("Enabled HDR scene compositing by default");
-        } else {
+            tracing::debug!("Enabled HDR scene compositing");
+        } else if settings.hdr_compositing.is_none() {
             tracing::warn!(
                 msaa_samples = settings.msaa_samples,
                 "HDR scene compositing unavailable, using direct rendering"
@@ -610,10 +633,16 @@ impl SceneRenderer {
 
     /// Queue settings for the next drawable frame.
     pub fn set_settings(&mut self, settings: RenderSettings) -> VulkanResult<()> {
+        let tone_mapping = settings.tone_mapping()?;
         let samples = self.engine.validate_msaa_samples(settings.msaa_samples)?;
-        if let Some(compositor) = &self.hdr_compositor {
+        if settings.hdr_compositing == Some(false) {
+            self.hdr_compositor = None;
+        } else if let Some(compositor) = &self.hdr_compositor {
             validate_hdr_samples(compositor, samples, "SceneRenderer::set_settings")?;
+        } else if settings.hdr_compositing != self.settings.hdr_compositing || settings.msaa_samples != self.settings.msaa_samples {
+            self.hdr_compositor = create_hdr_compositor(&self.engine, samples, settings.hdr_compositing)?;
         }
+        self.engine.tone_mapping = tone_mapping;
         self.settings = settings;
         Ok(())
     }
@@ -621,22 +650,14 @@ impl SceneRenderer {
     /// Enable HDR compositing or switch to direct-to-swapchain rendering.
     /// Enabling explicitly returns an error when the device lacks the required format or sample count.
     pub fn set_hdr_compositing(&mut self, enabled: bool) -> VulkanResult<()> {
-        if enabled {
-            if self.hdr_compositor.is_none() {
-                let samples = vk::SampleCountFlags::from_raw(self.settings.msaa_samples);
-                let compositor = HdrCompositor::new_if_supported(&self.engine, samples)?.ok_or_else(|| {
-                    VkError::invalid_argument(
-                        "SceneRenderer::set_hdr_compositing",
-                        "enabled",
-                        "HDR compositing is unsupported at the current sample count",
-                    )
-                })?;
-                self.hdr_compositor = Some(compositor);
-            }
-        } else if self.hdr_compositor.take().is_some() {
-            tracing::debug!("Switched from HDR compositing to direct rendering");
-        }
-        Ok(())
+        self.set_settings(RenderSettings {
+            hdr_compositing: Some(enabled),
+            ..self.settings
+        })
+    }
+
+    pub fn hdr_compositing_enabled(&self) -> bool {
+        self.hdr_compositor.is_some()
     }
 
     pub fn supported_msaa_samples(&self) -> impl Iterator<Item = u32> + use<> {
@@ -1007,6 +1028,23 @@ impl SceneRenderer {
             "Frame performance"
         );
     }
+}
+
+fn create_hdr_compositor(
+    engine: &VulkanEngine, samples: vk::SampleCountFlags, requested: Option<bool>,
+) -> VulkanResult<Option<HdrCompositor>> {
+    if requested == Some(false) {
+        return Ok(None);
+    }
+    let compositor = HdrCompositor::new_if_supported(engine, samples)?;
+    if requested == Some(true) && compositor.is_none() {
+        return Err(VkError::invalid_argument(
+            "SceneRenderer",
+            "hdr_compositing",
+            "HDR compositing is unsupported at the current MSAA sample count",
+        ));
+    }
+    Ok(compositor)
 }
 
 fn validate_hdr_samples(compositor: &HdrCompositor, samples: vk::SampleCountFlags, operation: &'static str) -> VulkanResult<()> {

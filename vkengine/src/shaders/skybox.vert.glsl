@@ -3,13 +3,16 @@
 
 layout(push_constant) uniform PushConstants {
     mat4 viewproj_inv;
-    vec4 params; // .x = lod, .z = far_depth
+    float skyboxLod;
+    float exposureGain;
+    float farDepth;
+    uint toneMapper;
 };
 
 layout(location = 0) out vec3 eyeDirection;
 
 void main() {
-    vec4 pos = fullscreenTrianglePosition(gl_VertexIndex, params.z);
+    vec4 pos = fullscreenTrianglePosition(gl_VertexIndex, farDepth);
     eyeDirection = (viewproj_inv * pos).xyz;
     gl_Position = pos;
 }

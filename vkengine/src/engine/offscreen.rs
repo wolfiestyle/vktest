@@ -141,9 +141,7 @@ impl HdrTarget {
     }
 
     pub(super) fn color_attachment(&self, clear: Option<[f32; 4]>) -> vk::RenderingAttachmentInfo<'_> {
-        let clear = clear.map_or([0.0, 0.0, 0.0, 1.0], |[r, g, b, a]| {
-            [inverse_tonemap(r), inverse_tonemap(g), inverse_tonemap(b), a]
-        });
+        let clear = clear.unwrap_or([0.0, 0.0, 0.0, 1.0]);
         crate::swapchain::rendering_color_attachment(*self.color.view, self.msaa.as_ref().map(|msaa| *msaa.view), Some(clear))
     }
 
@@ -295,13 +293,6 @@ impl HdrTarget {
             );
         }
     }
-}
-
-fn inverse_tonemap(color: f32) -> f32 {
-    // Match inverseTonemapReinhard in tonemap.inc.glsl.
-    let color = color.clamp(0.0, 1.0);
-    let b = 1.0 - color;
-    2.0 * color / (b + (b * b + 4.0 * color / 9.0).sqrt())
 }
 
 #[cfg(feature = "scene")]
@@ -674,8 +665,14 @@ mod compositor {
                     size: size_of::<vk::Bool32>(),
                 }];
                 let srgb = vk::Bool32::from(FormatInfo::is_srgb(target.color_format()));
+                let push_constants = [vk::PushConstantRange {
+                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                    offset: 0,
+                    size: size_of::<crate::tonemap::ToneMapParams>() as u32,
+                }];
                 let builder = Pipeline::builder_graphics(&self.shader)
                     .descriptor_layout(&self.layout)
+                    .push_constants(&push_constants)
                     .spec_constants(&entries, bytemuck::bytes_of(&srgb))
                     .mode(PipelineMode::Fullscreen);
                 // SAFETY: The shaders and layout are live on the device and match this color-only target.
@@ -700,6 +697,7 @@ mod compositor {
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(slice::from_ref(&image))],
                 )?;
+                draw.push_constant_block(&engine.tone_mapping)?;
                 engine.device.cmd_draw(cmd, 3, 1, 0, 0);
             }
             Ok(CompositeFrame {
@@ -707,20 +705,6 @@ mod compositor {
                 draws: vec![draw.finish()?],
                 transmission: None,
             })
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::inverse_tonemap;
-
-    #[test]
-    fn hdr_clear_preserves_display_color_after_tone_mapping() {
-        for color in [0.0, 0.02, 0.18, 0.5, 1.0] {
-            let hdr = inverse_tonemap(color);
-            let output = hdr * (hdr / 9.0 + 1.0) / (1.0 + hdr);
-            assert!((output - color).abs() < 1.0e-6);
         }
     }
 }
