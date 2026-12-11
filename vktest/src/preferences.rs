@@ -57,6 +57,8 @@ impl Default for InputPreferences {
 enum ToneMapperPreference {
     Reinhard,
     KhronosPbrNeutral,
+    UnityNeutral,
+    AcesHill,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
@@ -274,6 +276,20 @@ mod tests {
                 hdr_compositing: Some(false),
             }
         );
+    }
+
+    #[test]
+    fn new_tone_mappers_round_trip_by_name() {
+        for (mode, name) in [(ToneMapper::UnityNeutral, "unity-neutral"), (ToneMapper::AcesHill, "aces-hill")] {
+            let graphics = GraphicsPreferences {
+                tone_mapper: mode,
+                ..GraphicsPreferences::default()
+            };
+            let serialized = toml::to_string(&graphics).unwrap();
+            assert!(serialized.contains(&format!("tone_mapper = \"{name}\"")));
+            let restored: GraphicsPreferences = toml::from_str(&serialized).unwrap();
+            assert_eq!(restored.tone_mapper, mode);
+        }
     }
 
     #[test]

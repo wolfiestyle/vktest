@@ -354,7 +354,12 @@ fn show_settings(
             egui::ComboBox::from_label("Tone mapping")
                 .selected_text(tone_mapper_label(settings.tone_mapper))
                 .show_ui(ui, |ui| {
-                    for mode in [ToneMapper::KhronosPbrNeutral, ToneMapper::Reinhard] {
+                    for mode in [
+                        ToneMapper::KhronosPbrNeutral,
+                        ToneMapper::Reinhard,
+                        ToneMapper::UnityNeutral,
+                        ToneMapper::AcesHill,
+                    ] {
                         if ui
                             .selectable_value(&mut settings.tone_mapper, mode, tone_mapper_label(mode))
                             .changed()
@@ -402,6 +407,8 @@ fn tone_mapper_label(mode: ToneMapper) -> &'static str {
     match mode {
         ToneMapper::KhronosPbrNeutral => "Khronos PBR Neutral",
         ToneMapper::Reinhard => "Reinhard",
+        ToneMapper::UnityNeutral => "Unity Neutral",
+        ToneMapper::AcesHill => "ACES (Hill)",
     }
 }
 

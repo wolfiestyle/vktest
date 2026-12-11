@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 
 /// Display transform applied to exposed scene radiance.
 #[repr(u32)]
@@ -8,6 +8,8 @@ pub enum ToneMapper {
     Reinhard = 0,
     #[default]
     KhronosPbrNeutral = 1,
+    UnityNeutral = 2,
+    AcesHill = 3,
 }
 
 pub const EXPOSURE_EV_RANGE: std::ops::RangeInclusive<f32> = -8.0..=8.0;
@@ -29,12 +31,15 @@ impl ToneMapParams {
 
     pub(crate) fn inverse(self, color: Vec3) -> Vec3 {
         let color = color.clamp(Vec3::ZERO, Vec3::ONE);
-        let radiance = if self.mode == ToneMapper::KhronosPbrNeutral as u32 {
-            inverse_neutral(color, self.gain)
-        } else {
-            let complement = Vec3::ONE - color;
-            let discriminant = (complement * complement + color * (4.0 / 9.0)).to_array();
-            2.0 * color / (complement + Vec3::from_array(discriminant.map(f32::sqrt)))
+        let radiance = match self.mode {
+            mode if mode == ToneMapper::KhronosPbrNeutral as u32 => inverse_neutral(color, self.gain),
+            mode if mode == ToneMapper::UnityNeutral as u32 => inverse_unity_neutral(color),
+            mode if mode == ToneMapper::AcesHill as u32 => inverse_aces_hill(color, self.gain),
+            _ => {
+                let complement = Vec3::ONE - color;
+                let discriminant = (complement * complement + color * (4.0 / 9.0)).to_array();
+                2.0 * color / (complement + Vec3::from_array(discriminant.map(f32::sqrt)))
+            }
         };
         (radiance / self.gain).clamp(Vec3::ZERO, Vec3::splat(FP16_MAX))
     }
@@ -85,6 +90,59 @@ fn inverse_neutral(mut color: Vec3, gain: f32) -> Vec3 {
     color + Vec3::splat(offset)
 }
 
+// Quadratic, linear, and constant coefficients, in that order.
+// Keep both fitted curves in sync with tonemap.inc.glsl.
+const UNITY_WHITE_LEVEL: f32 = 5.3;
+const UNITY_NUMERATOR: Vec3 = Vec3::new(0.2 * (1.0 - 0.02 / 0.3), 0.29 * (0.24 - 0.02 / 0.3), 0.0);
+const UNITY_DENOMINATOR: Vec3 = Vec3::new(0.2, 0.29, 0.272 * 0.3);
+const ACES_NUMERATOR: Vec3 = Vec3::new(1.0, 0.0245786, -0.000090537);
+const ACES_DENOMINATOR: Vec3 = Vec3::new(0.983729, 0.432951, 0.238081);
+
+#[rustfmt::skip]
+const ACES_INPUT: Mat3 = Mat3::from_cols_array(&[
+    0.59719, 0.07600, 0.02840,
+    0.35458, 0.90834, 0.13383,
+    0.04823, 0.01566, 0.83777,
+]);
+#[rustfmt::skip]
+const ACES_OUTPUT: Mat3 = Mat3::from_cols_array(&[
+     1.60475, -0.10208, -0.00327,
+    -0.53108,  1.10813, -0.07276,
+    -0.07367, -0.00605,  1.07602,
+]);
+
+fn fitted_curve(x: f32, numerator: Vec3, denominator: Vec3) -> f32 {
+    (x * (x * numerator.x + numerator.y) + numerator.z) / (x * (x * denominator.x + denominator.y) + denominator.z)
+}
+
+fn inverse_fitted_curve(color: Vec3, numerator: Vec3, denominator: Vec3) -> Vec3 {
+    // Rearrange f(x) = color into a*x² + b*x - c = 0 and take the nonnegative root.
+    Vec3::from_array(color.to_array().map(|value| {
+        let a = numerator.x - value * denominator.x;
+        let b = numerator.y - value * denominator.y;
+        let c = value * denominator.z - numerator.z;
+        let root = (b * b + 4.0 * a * c).sqrt();
+        if b >= 0.0 { 2.0 * c / (root + b) } else { (root - b) / (2.0 * a) }
+    }))
+}
+
+fn inverse_unity_neutral(color: Vec3) -> Vec3 {
+    let white_scale = 1.0 / fitted_curve(UNITY_WHITE_LEVEL, UNITY_NUMERATOR, UNITY_DENOMINATOR);
+    inverse_fitted_curve(color / white_scale, UNITY_NUMERATOR, UNITY_DENOMINATOR) / white_scale
+}
+
+fn inverse_aces_hill(color: Vec3, gain: f32) -> Vec3 {
+    if color == Vec3::ZERO {
+        return Vec3::ZERO;
+    }
+    // Clipped display colors can land outside the range of the fit after undoing the output matrix.
+    // Limit the fit before solving and project negative scene-space channels onto the gamut boundary.
+    let upper = fitted_curve(FP16_MAX * gain.min(1.0), ACES_NUMERATOR, ACES_DENOMINATOR);
+    let lower = fitted_curve(0.0, ACES_NUMERATOR, ACES_DENOMINATOR);
+    let fitted = (ACES_OUTPUT.inverse() * color).clamp(Vec3::splat(lower), Vec3::splat(upper));
+    (ACES_INPUT.inverse() * inverse_fitted_curve(fitted, ACES_NUMERATOR, ACES_DENOMINATOR)).max(Vec3::ZERO)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +181,71 @@ mod tests {
                 let color = neutral(radiance);
                 let restored = neutral(pbr_neutral.inverse(color) * pbr_neutral.gain);
                 assert!(restored.abs_diff_eq(color, 1.0e-6), "{restored:?} != {color:?}");
+            }
+        }
+    }
+
+    fn unity_neutral_reference(exposed: Vec3) -> Vec3 {
+        let curve = |x: f32| ((x * (0.2 * x + 0.24 * 0.29) + 0.272 * 0.02) / (x * (0.2 * x + 0.29) + 0.272 * 0.3)) - 0.02 / 0.3;
+        let white_scale = 1.0 / curve(5.3);
+        Vec3::from_array(exposed.to_array().map(|x| curve(x * white_scale) * white_scale)).clamp(Vec3::ZERO, Vec3::ONE)
+    }
+
+    fn aces_hill_reference(exposed: Vec3) -> Vec3 {
+        let rgb = ACES_INPUT * exposed;
+        let fitted = (rgb * (rgb + 0.0245786) - 0.000090537) / (rgb * (0.983729 * rgb + 0.4329510) + 0.238081);
+        (ACES_OUTPUT * fitted).clamp(Vec3::ZERO, Vec3::ONE)
+    }
+
+    #[test]
+    fn fitted_inverses_preserve_reachable_colors_across_exposure() {
+        let reference: [(ToneMapper, fn(Vec3) -> Vec3); 2] = [
+            (ToneMapper::UnityNeutral, unity_neutral_reference),
+            (ToneMapper::AcesHill, aces_hill_reference),
+        ];
+        for (mode, forward) in reference {
+            for ev in [-8.0, 0.0, 8.0] {
+                let params = ToneMapParams::new(mode, ev);
+                for color in [
+                    Vec3::ZERO,
+                    Vec3::splat(0.001),
+                    Vec3::new(0.01, 0.05, 0.2),
+                    forward(Vec3::new(1.3, 0.2, 0.055)),
+                    Vec3::splat(0.18),
+                    Vec3::ONE,
+                ] {
+                    let hdr = params.inverse(color);
+                    let restored = forward(hdr * params.gain);
+                    assert!(restored.abs_diff_eq(color, 2.0e-6), "{mode:?}, {ev} EV: {restored:?} != {color:?}");
+
+                    #[cfg(feature = "scene")]
+                    {
+                        let stored = Vec3::from_array(hdr.to_array().map(|v| half::f16::from_f32(v).to_f32()));
+                        let restored = forward(stored * params.gain);
+                        assert!(
+                            restored.abs_diff_eq(color, 0.001),
+                            "{mode:?}, {ev} EV (FP16): {restored:?} != {color:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aces_hill_inverse_stays_finite_for_display_saturation() {
+        for ev in [-8.0, 0.0, 8.0] {
+            let params = ToneMapParams::new(ToneMapper::AcesHill, ev);
+            for color in [
+                Vec3::X,
+                Vec3::Y,
+                Vec3::Z,
+                Vec3::ONE - Vec3::X,
+                Vec3::ONE - Vec3::Y,
+                Vec3::ONE - Vec3::Z,
+            ] {
+                let hdr = params.inverse(color);
+                assert!(hdr.is_finite() && hdr.min_element() >= 0.0 && hdr.max_element() <= FP16_MAX);
             }
         }
     }
