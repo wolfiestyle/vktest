@@ -773,25 +773,23 @@ impl SceneRenderer {
         opaque.refresh(engine, meshes)?;
 
         self.mesh_visibility.clear();
-        self.mesh_visibility.resize(opaque.blended_meshes.len(), false);
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {
-            let mut remaining = meshes.as_mut_slice();
-            let mut start = 0;
-            for (&index, ready) in opaque.blended_meshes.iter().zip(&mut self.mesh_visibility) {
-                let (mesh, rest) = remaining[index - start..].split_first_mut().unwrap();
-                remaining = rest;
-                start = index + 1;
-                if mesh.enabled {
-                    scope.execute(move || match mesh.cull_blended(engine) {
-                        Ok(()) => *ready = mesh.visible_blended_count() != 0,
-                        Err(error) => tracing::warn!(%error, "Skipping draw commands"),
-                    });
-                }
-            }
             if let Some((skybox, cubemap)) = skybox {
                 let result = &mut skybox_draw;
                 scope.execute(move || *result = Some(skybox.render_for_target(engine, scene_target, cubemap)));
+            }
+            for &index in &opaque.blended_meshes {
+                let mesh = &mut meshes[index];
+                let visible = mesh.enabled
+                    && match mesh.cull_blended(engine) {
+                        Ok(()) => mesh.visible_blended_count() != 0,
+                        Err(error) => {
+                            tracing::warn!(%error, "Skipping draw commands");
+                            false
+                        }
+                    };
+                self.mesh_visibility.push(visible);
             }
             frame
                 .overlay
