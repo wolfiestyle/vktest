@@ -30,6 +30,23 @@ pub struct Scene {
     pub lights: Vec<LightData>,
 }
 
+impl Scene {
+    /// World-space bounds of the visible mesh instances with known bounds.
+    pub fn visible_bounds(&self) -> Option<Aabb> {
+        self.meshes
+            .iter()
+            .filter(|mesh| mesh.enabled)
+            .flat_map(|mesh| {
+                mesh.mesh
+                    .opaque
+                    .iter()
+                    .chain(&mesh.mesh.blended)
+                    .filter_map(|primitive| primitive.bounds?.transformed(mesh.renderer.model))
+            })
+            .reduce(Aabb::union)
+    }
+}
+
 /// A mesh instance that keeps its material descriptors and textures alive.
 pub struct SceneMesh {
     pub renderer: MeshRenderer<Vertex>,

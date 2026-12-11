@@ -147,6 +147,52 @@ impl Aabb {
     pub(crate) fn is_valid(&self) -> bool {
         self.min.is_finite() && self.max.is_finite() && self.min.cmple(self.max).all()
     }
+
+    #[cfg(feature = "scene")]
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    #[cfg(feature = "scene")]
+    pub(crate) fn transformed(self, transform: Affine3A) -> Option<Self> {
+        let center = transform.transform_point3(self.min * 0.5 + self.max * 0.5);
+        let half = self.max * 0.5 - self.min * 0.5;
+        let matrix = transform.matrix3;
+        let extent = Vec3::from(matrix.x_axis.abs() * half.x + matrix.y_axis.abs() * half.y + matrix.z_axis.abs() * half.z);
+        let bounds = Self {
+            min: center - extent,
+            max: center + extent,
+        };
+        bounds.is_valid().then_some(bounds)
+    }
+}
+
+#[cfg(all(test, feature = "scene"))]
+mod bounds_tests {
+    use super::*;
+    use glam::Quat;
+
+    #[test]
+    fn transformed_bounds_cover_placed_instances() {
+        let bounds = Aabb {
+            min: Vec3::new(0.0, 0.0, -1.0),
+            max: Vec3::new(1.0, 2.0, 1.0),
+        };
+        let placement = Affine3A::from_scale_rotation_translation(
+            Vec3::new(-2.0, 1.0, 0.5),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            Vec3::new(10.0, 5.0, 2.0),
+        );
+        let placed = bounds.transformed(placement).unwrap();
+        assert!(placed.min.abs_diff_eq(Vec3::new(8.0, 3.0, 1.5), 1e-5));
+        assert!(placed.max.abs_diff_eq(Vec3::new(10.0, 5.0, 2.5), 1e-5));
+        let combined = bounds.union(placed);
+        assert_eq!(combined.min, bounds.min);
+        assert_eq!(combined.max, placed.max);
+    }
 }
 
 #[derive(Debug, Clone, Default)]

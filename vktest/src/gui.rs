@@ -1,9 +1,11 @@
+use crate::navigation::{CameraMode, Navigation};
+use glam::{Quat, Vec3};
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vkengine::scene::{Background, FrameStats, ModelId, Overlay, RenderSettings, SceneId, SceneRenderer, SkyboxView, TransmissionPasses};
-use vkengine::{Camera, CameraController, CameraInput, CameraProjection, LightData, LightType, VulkanDevice, VulkanResult};
+use vkengine::{Camera, CameraProjection, LightData, LightType, VulkanDevice, VulkanResult};
 use vkengine_egui::{EguiOverlay, egui};
 use winit::{event::WindowEvent, window::Window};
 
@@ -27,8 +29,8 @@ pub(crate) struct GuiFrame<'a> {
     pub cur_scene: &'a mut SceneId,
     pub settings: &'a mut RenderSettings,
     pub camera: &'a mut Camera,
-    pub controller: &'a mut CameraController,
-    pub camera_input: &'a mut CameraInput,
+    pub navigation: &'a mut Navigation,
+    pub lock_camera: bool,
     pub lights: &'a mut Vec<LightData>,
     pub background: &'a mut BackgroundControls,
     pub has_environment: bool,
@@ -109,8 +111,8 @@ impl Gui {
             cur_scene,
             settings,
             camera,
-            controller,
-            camera_input,
+            navigation,
+            lock_camera,
             lights,
             background,
             has_environment,
@@ -189,12 +191,69 @@ impl Gui {
                                 .get(*camera_index)
                                 .copied()
                                 .unwrap_or_else(|| renderer.initial_camera(*cur_scene).unwrap());
+                            let bounds = scene.visible_bounds();
+                            navigation.load_view(camera, bounds);
+                            if scene.cameras.is_empty()
+                                && let Some(bounds) = bounds
+                            {
+                                navigation.frame_scene(camera, bounds, window.inner_size());
+                            }
                             *clip_planes = ClipPlaneInputs::new(camera.projection);
-                            *controller = CameraController::default();
-                            *camera_input = CameraInput::default();
                         }
                     }
-                    camera_controls(ui, camera, controller);
+                    let projection_before_navigation = camera.projection;
+                    ui.add_enabled_ui(!lock_camera, |ui| {
+                        let mut mode = navigation.mode();
+                        egui::ComboBox::from_label("Camera mode")
+                            .selected_text(mode.label())
+                            .show_ui(ui, |ui| {
+                                for option in CameraMode::ALL {
+                                    ui.selectable_value(&mut mode, option, option.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(mode.controls());
+                        if mode != navigation.mode() {
+                            let bounds = renderer.scene(*cur_scene).unwrap().visible_bounds();
+                            navigation.switch_mode(camera, mode, bounds, window.inner_size());
+                        }
+                        if let Some(mut speed) = navigation.movement_speed() {
+                            ui.horizontal(|ui| {
+                                ui.label("Move speed");
+                                if ui
+                                    .add(egui::DragValue::new(&mut speed).range(0.0..=f32::MAX).speed(0.1).suffix(" units/s"))
+                                    .changed()
+                                {
+                                    navigation.set_movement_speed(speed);
+                                }
+                            });
+                        }
+                        if ui
+                            .button("Frame scene")
+                            .on_hover_text("Fit the visible meshes and center the orbit on their bounds.")
+                            .clicked()
+                            && let Some(bounds) = renderer.scene(*cur_scene).unwrap().visible_bounds()
+                        {
+                            navigation.frame_scene(camera, bounds, window.inner_size());
+                        }
+                        match navigation.mode() {
+                            CameraMode::Orthographic => orthographic_controls(ui, camera, navigation),
+                            CameraMode::FreeFlight => {
+                                if ui
+                                    .button("Reset roll")
+                                    .on_hover_text("Align the view with the horizon. Use Q/E to roll.")
+                                    .clicked()
+                                {
+                                    navigation.reset_roll(camera);
+                                }
+                            }
+                            CameraMode::Orbit | CameraMode::FirstPerson => (),
+                        }
+                    });
+                    if camera.projection != projection_before_navigation {
+                        *clip_planes = ClipPlaneInputs::new(camera.projection);
+                    }
+                    camera_controls(ui, camera);
                     clip_planes.show(ui, &mut camera.projection);
                     ui.add_space(10.0);
                     light_controls(ui, lights, num_lights);
@@ -475,7 +534,38 @@ fn camera_picker(ui: &mut egui::Ui, cameras: &[Camera], index: usize) -> Option<
         .flatten()
 }
 
-fn camera_controls(ui: &mut egui::Ui, camera: &mut Camera, controller: &mut CameraController) {
+fn orthographic_controls(ui: &mut egui::Ui, camera: &mut Camera, navigation: &Navigation) {
+    use std::f32::consts::FRAC_PI_2;
+
+    ui.horizontal(|ui| {
+        for (label, rotation) in [
+            ("Front", Quat::IDENTITY),
+            ("Side", Quat::from_rotation_y(FRAC_PI_2)),
+            ("Top", Quat::from_rotation_x(-FRAC_PI_2)),
+        ] {
+            if ui.button(label).clicked() {
+                navigation.rotate_orthographic(camera, rotation);
+            }
+        }
+    });
+    egui::Grid::new("orthographic_rotation").show(ui, |ui| {
+        for (label, axis) in [("World X", Vec3::X), ("World Y", Vec3::Y), ("World Z", Vec3::Z)] {
+            ui.label(label);
+            for (text, direction) in [("−45°", -1.0), ("+45°", 1.0)] {
+                if ui
+                    .button(text)
+                    .on_hover_text("Snap to the next 45° mark in this direction.")
+                    .clicked()
+                {
+                    navigation.step_orthographic(camera, axis, direction);
+                }
+            }
+            ui.end_row();
+        }
+    });
+}
+
+fn camera_controls(ui: &mut egui::Ui, camera: &mut Camera) {
     ui.horizontal(|ui| {
         for (axis, coord) in [
             ("X", &mut camera.position.x),
@@ -486,13 +576,6 @@ fn camera_controls(ui: &mut egui::Ui, camera: &mut Camera, controller: &mut Came
             ui.add(egui::DragValue::new(coord).speed(0.1).range(-10000.0..=10000.0));
         }
     });
-    if ui
-        .button("Reset roll")
-        .on_hover_text("Align the view with the horizon. Use Q/E to roll.")
-        .clicked()
-    {
-        controller.reset_roll(camera);
-    }
     match &mut camera.projection {
         CameraProjection::Perspective { fov, .. } => {
             ui.horizontal(|ui| {

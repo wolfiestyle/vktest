@@ -3,6 +3,7 @@ mod asset_loading;
 mod file_picker;
 mod gui;
 mod logging;
+mod navigation;
 
 use args::{Arguments, Placement};
 use asset_loading::{AssetLoads, DecodedAsset, load_model};
@@ -10,6 +11,7 @@ use clap::Parser;
 use file_picker::FilePicker;
 use glam::Affine3A;
 use gui::{BackgroundControls, Gui, GuiFrame};
+use navigation::Navigation;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::model::{ModelData, SceneData};
 use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, SceneId, SceneRenderer};
-use vkengine::{Camera, CameraController, CameraInput, LightData, ProceduralSky, VkError, VulkanResult};
+use vkengine::{Camera, LightData, ProceduralSky, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -183,7 +185,15 @@ fn initialize_renderer<'a>(
         initial_camera.set_rotation(0.0, 0.0, 0.0);
     }
     let mut camera = args.configure_camera(initial_camera)?;
-    let mut controller = CameraController::default();
+    let bounds = scene.visible_bounds();
+    let mut navigation = Navigation::default();
+    navigation.load_view(&camera, bounds);
+    if scene.cameras.is_empty()
+        && !args.has_camera_pose()
+        && let Some(bounds) = bounds
+    {
+        navigation.frame_scene(&mut camera, bounds, window.inner_size());
+    }
     let mut lights = scene.lights.clone();
 
     let mut environment_options = EnvironmentOptions::default();
@@ -206,7 +216,6 @@ fn initialize_renderer<'a>(
     let mut remaining_frames = args.frame_limit;
     let mut background = BackgroundControls::new(args.solid_background);
     let mut should_exit = false;
-    let mut camera_input = CameraInput::default();
     let mut asset_loads = AssetLoads::default();
 
     // Vulkan needs a window handle during setup. Show the window once loading
@@ -226,7 +235,7 @@ fn initialize_renderer<'a>(
                 return;
             }
             if !args.lock_camera {
-                camera_input.handle_window_event(&mut controller, &event, consumed);
+                navigation.handle_window_event(&event, consumed);
             }
             if consumed {
                 return;
@@ -295,7 +304,7 @@ fn initialize_renderer<'a>(
                 _ => (),
             }
         }
-        Event::DeviceEvent { event, .. } if !args.lock_camera => controller.update_from_device_event(&event),
+        Event::DeviceEvent { event, .. } if !args.lock_camera => navigation.handle_device_event(&event),
         Event::AboutToWait => {
             if should_exit {
                 elwt.exit();
@@ -328,8 +337,14 @@ fn initialize_renderer<'a>(
                             if environment.is_none() && !args.no_environment {
                                 environment = create_default_environment(&mut renderer, environment_options);
                             }
-                            controller = CameraController::default();
-                            camera_input = CameraInput::default();
+                            let scene = renderer.scene(cur_scene).unwrap();
+                            let bounds = scene.visible_bounds();
+                            navigation.load_view(&camera, bounds);
+                            if scene.cameras.is_empty()
+                                && let Some(bounds) = bounds
+                            {
+                                navigation.frame_scene(&mut camera, bounds, window.inner_size());
+                            }
                             if let Some(gui) = &mut gui {
                                 gui.reset_scene_controls(&camera, lights.len());
                             }
@@ -366,7 +381,7 @@ fn initialize_renderer<'a>(
 
             if !args.lock_camera {
                 let dt = renderer.stats().frame_time.as_secs_f32();
-                controller.update_camera(&mut camera, dt);
+                navigation.update(&mut camera, dt, window.inner_size());
             }
 
             let Some(gui) = gui.as_mut() else {
@@ -382,8 +397,8 @@ fn initialize_renderer<'a>(
                     cur_scene: &mut cur_scene,
                     settings: &mut settings,
                     camera: &mut camera,
-                    controller: &mut controller,
-                    camera_input: &mut camera_input,
+                    navigation: &mut navigation,
+                    lock_camera: args.lock_camera,
                     lights: &mut lights,
                     background: &mut background,
                     has_environment: environment.is_some(),

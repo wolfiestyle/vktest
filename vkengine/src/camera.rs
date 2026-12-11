@@ -227,6 +227,12 @@ pub struct CameraInput {
 
 #[cfg(feature = "winit")]
 impl CameraInput {
+    /// Set movement speed and refresh the velocities of currently held controls.
+    pub fn set_speed(&self, controller: &mut CameraController, speed: f32) {
+        controller.speed = speed;
+        self.update_key_controls(controller);
+    }
+
     /// Forward unconsumed presses and the releases needed to clear camera input.
     /// Pass every window event here, including events consumed by the UI.
     pub fn handle_window_event(&mut self, controller: &mut CameraController, event: &WindowEvent, consumed: bool) {
@@ -541,6 +547,9 @@ mod tests {
         assert_eq!(controller.forward_speed, 0.0);
         input.handle_key(&mut controller, KeyW, Released, false, true);
         assert_eq!(controller.forward_speed, controller.speed);
+
+        input.set_speed(&mut controller, 3.0);
+        assert_eq!(controller.forward_speed, 3.0);
 
         let mut camera = Camera::default();
         input.handle_key(&mut controller, KeyQ, Pressed, false, false);

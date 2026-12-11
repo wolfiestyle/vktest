@@ -98,6 +98,10 @@ impl Arguments {
         settings
     }
 
+    pub fn has_camera_pose(&self) -> bool {
+        self.camera_position.is_some() || self.camera_direction.is_some() || self.camera_target.is_some()
+    }
+
     pub fn configure_camera(&self, mut camera: Camera) -> VulkanResult<Camera> {
         if let Some(position) = self.camera_position {
             camera.position = position;
