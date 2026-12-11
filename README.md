@@ -108,7 +108,8 @@ and singleton counts for the transparent scene and snapshot redraw passes.
 CPU preparation includes command recording and excludes
 queue submission and presentation. The render timer starts after compute.
 `gpu_cull_time` measures the culling pass separately on devices with timestamp
-support.
+support. `opaque_pipeline_binds` counts the Vulkan graphics pipeline bind
+commands recorded for opaque and masked draws in the sampled frame.
 
 ## Using vkengine
 

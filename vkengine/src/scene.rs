@@ -814,7 +814,9 @@ impl SceneRenderer {
         };
         let gpu_opaque = self.opaque_renderer.render(engine, scene_target, meshes, opaque, lighting)?;
         let opaque_command_buffers = usize::from(gpu_opaque.is_some());
-        let (indirect_draws, indirect_batches, singleton_batches) = gpu_opaque.as_ref().map_or((0, 0, 0), |opaque| opaque.counts);
+        let (opaque_indirect_counts, opaque_pipeline_binds) = gpu_opaque
+            .as_ref()
+            .map_or(((0, 0, 0), 0), |opaque| (opaque.counts, opaque.pipeline_bind_count));
         let frame_number = engine.get_current_frame();
         let mut opaque_compute = None;
         let mut presented = None;
@@ -924,10 +926,9 @@ impl SceneRenderer {
                 });
                 self.log_frame_performance(
                     frame.scene,
-                    indirect_draws,
-                    indirect_batches,
-                    singleton_batches,
+                    opaque_indirect_counts,
                     opaque_command_buffers,
+                    opaque_pipeline_binds,
                     scene_blend_counts,
                     snapshot_blend_counts,
                     transparent_prepare_time,
@@ -940,9 +941,10 @@ impl SceneRenderer {
     }
 
     fn log_frame_performance(
-        &mut self, scene: SceneId, indirect_draws: usize, indirect_batches: usize, singleton_batches: usize, opaque_command_buffers: usize,
-        scene_blend_counts: Option<(usize, usize, usize)>, snapshot_blend_counts: Option<(usize, usize, usize)>,
-        transparent_prepare_time: Option<Duration>, transparent_record_time: Option<Duration>,
+        &mut self, scene: SceneId, (indirect_draws, indirect_batches, singleton_batches): (usize, usize, usize),
+        opaque_command_buffers: usize, opaque_pipeline_binds: usize, scene_blend_counts: Option<(usize, usize, usize)>,
+        snapshot_blend_counts: Option<(usize, usize, usize)>, transparent_prepare_time: Option<Duration>,
+        transparent_record_time: Option<Duration>,
     ) {
         if !tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE) {
             self.frame_performance_window = None;
@@ -985,6 +987,7 @@ impl SceneRenderer {
             indirect_batches,
             singleton_batches,
             opaque_command_buffers,
+            opaque_pipeline_binds,
             transparent_prepare_time = transparent_prepare_time.map(tracing::field::debug),
             transparent_record_time = transparent_record_time.map(tracing::field::debug),
             transparent_draws = scene_blend_counts.map(|counts| counts.0),

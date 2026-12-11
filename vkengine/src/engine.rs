@@ -1144,6 +1144,8 @@ impl CmdBufferRing {
             swapchain_generation: engine.swapchain_generation,
             target,
             bound_pipeline: None,
+            #[cfg(feature = "scene")]
+            pipeline_bind_count: 0,
             resources: Vec::new(),
         })
     }
@@ -1326,6 +1328,8 @@ pub struct RecordingDrawCommands<'ring> {
     swapchain_generation: u64,
     target: GraphicsPipelineTarget,
     bound_pipeline: Option<Arc<Pipeline>>,
+    #[cfg(feature = "scene")]
+    pipeline_bind_count: usize,
     resources: Vec<Arc<dyn Send + Sync>>,
 }
 
@@ -1366,7 +1370,16 @@ impl RecordingDrawCommands<'_> {
         // SAFETY: The guard exclusively owns the active graphics recording. The pipeline
         // has the correct device and bind point, and the payload will retain it and its layout.
         unsafe { pipeline.handle().cmd_bind(self.slot.buffer, vk::PipelineBindPoint::GRAPHICS) };
+        #[cfg(feature = "scene")]
+        {
+            self.pipeline_bind_count += 1;
+        }
         Ok(())
+    }
+
+    #[cfg(feature = "scene")]
+    pub(crate) fn pipeline_bind_count(&self) -> usize {
+        self.pipeline_bind_count
     }
 
     /// Binds descriptor sets using the layout of the last pipeline bound through this recorder.

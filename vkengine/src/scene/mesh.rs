@@ -299,7 +299,6 @@ impl OpaqueScene {
         let mut blended_meshes = Vec::new();
         let mut instances = Vec::new();
         let mut binding_groups = HashMap::new();
-        let mut batch_order = HashMap::new();
         let mut representatives = Vec::new();
         let mut draws = Vec::new();
         for (mesh_index, mesh) in meshes.iter().enumerate() {
@@ -321,12 +320,7 @@ impl OpaqueScene {
                 group
             });
             for primitive in &mesh.mesh.opaque {
-                let draw = primitive.draw;
-                let next_batch = batch_order.len();
-                let order = *batch_order
-                    .entry((group, draw.pipeline_key(), draw.cull_mode, instance.front_face))
-                    .or_insert(next_batch);
-                draws.push((group, order, instance.front_face, primitive, transform_offset));
+                draws.push((group, instance.front_face, primitive, transform_offset));
             }
             instances.push(instance);
         }
@@ -335,22 +329,36 @@ impl OpaqueScene {
             None
         } else {
             let mut indirect = IndirectDraws::default();
-            // Stable sort preserves scene and primitive order within batches.
-            draws.sort_by_key(|&(group, order, _, _, _)| (group, order));
+            // Keep each pipeline contiguous within a binding group. Preserve scene order when all state matches.
+            draws.sort_by_key(|&(group, front_face, primitive, _)| {
+                let variant = primitive.draw.pipeline_key();
+                (
+                    group,
+                    (
+                        variant.topology.as_raw(),
+                        variant.shading as u32,
+                        variant.alpha_mode as u32,
+                        variant.blend_enabled,
+                        variant.vertex_pbr,
+                    ),
+                    primitive.draw.cull_mode.as_raw(),
+                    front_face.as_raw(),
+                )
+            });
             let candidates: Vec<_> = draws
                 .iter()
-                .map(|&(_, _, _, primitive, offset)| CullCandidate::new(primitive.draw, primitive.bounds, offset))
+                .map(|&(_, _, primitive, offset)| CullCandidate::new(primitive.draw, primitive.bounds, offset))
                 .collect();
             let candidates = CullCandidate::upload(engine, &candidates)?;
             let draw_records: Vec<_> = draws
                 .iter()
-                .map(|&(_, _, _, primitive, offset)| (primitive.draw.record_index, offset))
+                .map(|&(_, _, primitive, offset)| (primitive.draw.record_index, offset))
                 .collect();
             indirect.build(
                 draws
                     .iter()
                     .enumerate()
-                    .map(|(index, &(group, _, front_face, primitive, _))| IndirectDraw {
+                    .map(|(index, &(group, front_face, primitive, _))| IndirectDraw {
                         draw: primitive.draw,
                         frame_index: index as u32,
                         group,
@@ -423,6 +431,7 @@ pub(super) struct OpaqueFrame {
     pub(super) compute: ComputePayload,
     pub(super) visibility: CullReadback,
     pub(super) counts: (usize, usize, usize),
+    pub(super) pipeline_bind_count: usize,
 }
 
 /// Records opaque and masked draws across the instances that share model resources.
@@ -526,6 +535,7 @@ impl SceneOpaqueRenderer {
         recording.keep_alive(culled.indirect);
         drop(label);
         Ok(Some(OpaqueFrame {
+            pipeline_bind_count: recording.pipeline_bind_count(),
             draw: recording.finish()?,
             compute: culled.pass,
             visibility: culled.readback,
