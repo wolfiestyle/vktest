@@ -305,10 +305,18 @@ mod compositor {
     use crate::device::ImageParams;
     use crate::engine::downsample::BlurMipDownsampler;
     use crate::engine::{HDR_SCENE_FORMAT, QUEUE_DEPTH};
+    use crate::tonemap::ToneMapParams;
     use crate::{CmdBufferRing, FormatInfo, Pipeline, PipelineMode, SamplerOptions, Shader, VkError, VulkanResult};
     use gpu_allocator::MemoryLocation;
     use inline_spirv::include_spirv;
     use std::slice;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct PresentationParams {
+        tone_mapping: ToneMapParams,
+        headroom: f32,
+    }
 
     const HDR_OUTPUT_USAGE: vk::ImageUsageFlags =
         vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw());
@@ -635,7 +643,7 @@ mod compositor {
             Ok(slot.clone())
         }
 
-        pub(crate) fn record(&mut self, engine: &VulkanEngine) -> VulkanResult<CompositeFrame> {
+        pub(crate) fn record(&mut self, engine: &VulkanEngine, hdr_headroom: f32) -> VulkanResult<CompositeFrame> {
             let slot = &mut self.targets[(engine.get_current_frame() % QUEUE_DEPTH as u64) as usize];
             let extent = engine.swapchain.extent;
             let scene_target = GraphicsPipelineTarget::new(
@@ -668,7 +676,7 @@ mod compositor {
                 let push_constants = [vk::PushConstantRange {
                     stage_flags: vk::ShaderStageFlags::FRAGMENT,
                     offset: 0,
-                    size: size_of::<crate::tonemap::ToneMapParams>() as u32,
+                    size: size_of::<PresentationParams>() as u32,
                 }];
                 let builder = Pipeline::builder_graphics(&self.shader)
                     .descriptor_layout(&self.layout)
@@ -697,7 +705,10 @@ mod compositor {
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(slice::from_ref(&image))],
                 )?;
-                draw.push_constant_block(&engine.tone_mapping)?;
+                draw.push_constant_block(&PresentationParams {
+                    tone_mapping: engine.output_tone_mapping(),
+                    headroom: hdr_headroom,
+                })?;
                 engine.device.cmd_draw(cmd, 3, 1, 0, 0);
             }
             Ok(CompositeFrame {

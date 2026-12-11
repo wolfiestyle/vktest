@@ -1,6 +1,6 @@
 #version 450
 
-layout(constant_id = 0) const bool targetIsSrgb = false;
+layout(constant_id = 0) const bool targetExpectsLinear = false;
 layout(binding = 0) uniform sampler2D texSampler;
 
 layout(location = 0) in vec4 fragColor;
@@ -17,6 +17,6 @@ vec3 srgbToLinear(vec3 srgb) {
 void main() {
     // egui supplies gamma-encoded premultiplied colors for both inputs.
     vec4 color = texture(texSampler, fragTexCoord) * fragColor;
-    // Vulkan blends in linear space for sRGB attachments and encodes RGB on write.
-    outColor = vec4(targetIsSrgb ? srgbToLinear(color.rgb) : color.rgb, color.a);
+    // Decode for sRGB attachments and extended-linear HDR targets.
+    outColor = vec4(targetExpectsLinear ? srgbToLinear(color.rgb) : color.rgb, color.a);
 }

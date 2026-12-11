@@ -26,6 +26,7 @@ pub(crate) struct VulkanInstance {
     entry: ash::Entry,
     instance: ash::Instance,
     pub surface_utils: khr::surface::Instance,
+    pub(crate) swapchain_colorspace_enabled: bool,
     #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
     pub(crate) debug_utils_enabled: bool,
     #[cfg(debug_assertions)]
@@ -41,7 +42,8 @@ impl VulkanInstance {
             Self::check_validation_support(&entry)?;
         }
         let engine_name = CString::new(env!("CARGO_PKG_NAME")).unwrap();
-        let (instance, _debug_utils_enabled) = Self::create_instance(&entry, window, &app_name, &engine_name)?;
+        let (instance, _debug_utils_enabled, swapchain_colorspace_enabled) =
+            Self::create_instance(&entry, window, &app_name, &engine_name)?;
         let surface_utils = khr::surface::Instance::new(&entry, &instance);
 
         Ok(Self {
@@ -52,6 +54,7 @@ impl VulkanInstance {
             entry,
             instance,
             surface_utils,
+            swapchain_colorspace_enabled,
         })
     }
 
@@ -71,7 +74,7 @@ impl VulkanInstance {
 
     fn create_instance<W: HasDisplayHandle>(
         entry: &ash::Entry, window: &W, app_name: &CStr, engine_name: &CStr,
-    ) -> VulkanResult<(ash::Instance, bool)> {
+    ) -> VulkanResult<(ash::Instance, bool, bool)> {
         let version = unsafe { entry.try_enumerate_instance_version()?.unwrap_or(vk::API_VERSION_1_0) };
         if version < VULKAN_VERSION {
             tracing::debug!(
@@ -96,6 +99,10 @@ impl VulkanInstance {
         if supports_extension(khr::portability_enumeration::NAME) {
             extension_names.push(khr::portability_enumeration::NAME.as_ptr());
             flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+        }
+        let swapchain_colorspace_enabled = supports_extension(ext::swapchain_colorspace::NAME);
+        if swapchain_colorspace_enabled {
+            extension_names.push(ext::swapchain_colorspace::NAME.as_ptr());
         }
         // Validation can provide the extension itself when enabled.
         let debug_utils_enabled = VALIDATION_ENABLED || (DEBUG_UTILS_REQUESTED && supports_extension(ext::debug_utils::NAME));
@@ -128,7 +135,7 @@ impl VulkanInstance {
         }
 
         let instance = unsafe { entry.create_instance(&instance_ci, None) }.describe_err("Failed to create instance")?;
-        Ok((instance, debug_utils_enabled))
+        Ok((instance, debug_utils_enabled, swapchain_colorspace_enabled))
     }
 
     /// # Safety
@@ -555,12 +562,19 @@ pub(crate) struct SurfaceInfo {
 }
 
 impl SurfaceInfo {
-    pub fn find_surface_format(&self) -> &vk::SurfaceFormatKHR {
+    pub(crate) fn find_sdr_surface_format(&self) -> Option<vk::SurfaceFormatKHR> {
         self.formats
             .iter()
-            .find(|&fmt| fmt.format == vk::Format::B8G8R8A8_SRGB && fmt.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
-            .or_else(|| self.formats.first())
-            .expect("Empty surface formats")
+            .find(|fmt| fmt.format == vk::Format::B8G8R8A8_SRGB && fmt.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .or_else(|| self.formats.iter().find(|fmt| fmt.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR))
+            .copied()
+    }
+
+    pub(crate) fn find_hdr_surface_format(&self) -> Option<vk::SurfaceFormatKHR> {
+        self.formats
+            .iter()
+            .find(|fmt| fmt.format == vk::Format::R16G16B16A16_SFLOAT && fmt.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT)
+            .copied()
     }
 
     pub fn find_present_mode(&self, vsync: bool) -> vk::PresentModeKHR {
@@ -705,17 +719,49 @@ mod tests {
             present_modes: vec![],
         };
 
-        let preferred = surface.find_surface_format();
+        let preferred = surface.find_sdr_surface_format().unwrap();
         assert_eq!(
             (preferred.format, preferred.color_space),
             (Format::B8G8R8A8_SRGB, ColorSpaceKHR::SRGB_NONLINEAR)
         );
 
         surface.formats.pop();
-        let fallback = surface.find_surface_format();
+        let fallback = surface.find_sdr_surface_format().unwrap();
         assert_eq!(
             (fallback.format, fallback.color_space),
             (Format::B8G8R8A8_UNORM, ColorSpaceKHR::SRGB_NONLINEAR)
+        );
+    }
+
+    #[test]
+    fn hdr_presentation_requires_the_float_extended_linear_pair() {
+        use vk::{ColorSpaceKHR, Format, SurfaceFormatKHR};
+        let extended_linear = ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
+        let mut surface = SurfaceInfo {
+            capabilities: vk::SurfaceCapabilitiesKHR::default(),
+            formats: vec![
+                SurfaceFormatKHR {
+                    format: Format::R16G16B16A16_SFLOAT,
+                    color_space: ColorSpaceKHR::SRGB_NONLINEAR,
+                },
+                SurfaceFormatKHR {
+                    format: Format::B8G8R8A8_SRGB,
+                    color_space: extended_linear,
+                },
+            ],
+            present_modes: vec![],
+        };
+        assert!(surface.find_hdr_surface_format().is_none());
+
+        surface.formats.push(SurfaceFormatKHR {
+            format: Format::R16G16B16A16_SFLOAT,
+            color_space: extended_linear,
+        });
+        let hdr = surface.find_hdr_surface_format().unwrap();
+        assert_eq!((hdr.format, hdr.color_space), (Format::R16G16B16A16_SFLOAT, extended_linear));
+        assert_eq!(
+            surface.find_sdr_surface_format().unwrap().color_space,
+            ColorSpaceKHR::SRGB_NONLINEAR
         );
     }
 

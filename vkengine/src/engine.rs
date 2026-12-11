@@ -39,6 +39,8 @@ enum SwapchainRebuildReason {
     WindowResized,
     MsaaChangeRequested,
     VsyncChangeRequested,
+    #[cfg(feature = "scene")]
+    HdrOutputChangeRequested,
     AcquireOutOfDate,
     PresentOutOfDate,
     AcquireSuboptimal,
@@ -98,6 +100,7 @@ pub struct VulkanEngine {
     pub(crate) uploaded_light_count: u32,
     pub(crate) light_buffer: UploadBuffer,
     pub(crate) tone_mapping: ToneMapParams,
+    hdr_output_requested: bool,
 }
 
 impl VulkanEngine {
@@ -219,6 +222,7 @@ impl VulkanEngine {
             uploaded_light_count: 0,
             light_buffer,
             tone_mapping: ToneMapParams::default(),
+            hdr_output_requested: false,
         })
     }
 
@@ -283,6 +287,26 @@ impl VulkanEngine {
         }
     }
 
+    #[cfg(feature = "scene")]
+    pub(crate) fn request_hdr_output(&mut self, requested: bool) -> VulkanResult<()> {
+        if requested != self.hdr_output_requested {
+            let use_hdr = requested && self.swapchain.hdr_output_supported()?;
+            if use_hdr != self.swapchain.hdr_output_enabled() {
+                self.request_swapchain_rebuild(SwapchainRebuildReason::HdrOutputChangeRequested);
+            }
+            self.hdr_output_requested = requested;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn output_tone_mapping(&self) -> ToneMapParams {
+        if self.swapchain.hdr_output_enabled() {
+            self.tone_mapping.extended_linear()
+        } else {
+            self.tone_mapping
+        }
+    }
+
     fn recreate_swapchain(&mut self, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<()> {
         if samples != self.swapchain.samples {
             self.request_swapchain_rebuild(SwapchainRebuildReason::MsaaChangeRequested);
@@ -292,7 +316,8 @@ impl VulkanEngine {
         }
         let old_extent = self.swapchain.extent;
         let started = Instant::now();
-        self.swapchain.recreate(self.window_size, samples, vsync)?;
+        self.swapchain
+            .recreate(self.window_size, samples, vsync, self.hdr_output_requested)?;
         self.swapchain_generation = next_swapchain_generation();
         tracing::debug!(
             reasons = ?self.swapchain_rebuild_reasons,
@@ -302,6 +327,8 @@ impl VulkanEngine {
             width = self.swapchain.extent.width,
             height = self.swapchain.extent.height,
             present_mode = ?self.swapchain.present_mode,
+            color_format = ?self.swapchain.format,
+            color_space = ?self.swapchain.color_space,
             msaa_samples = self.swapchain.samples.as_raw(),
             vsync = self.swapchain.vsync,
             elapsed = ?started.elapsed(),
@@ -485,7 +512,7 @@ impl VulkanEngine {
             }
             if let Some(composite) = &draws.composite {
                 let hdr_clear = clear_color.map(|[r, g, b, a]| {
-                    let [r, g, b] = self.tone_mapping.inverse(glam::Vec3::new(r, g, b)).to_array();
+                    let [r, g, b] = self.output_tone_mapping().inverse(glam::Vec3::new(r, g, b)).to_array();
                     [r, g, b, a]
                 });
                 if let Some(transmission) = &composite.transmission {
@@ -1298,6 +1325,11 @@ impl OverlayContext<'_> {
 
     pub fn target(&self) -> GraphicsPipelineTarget {
         self.target
+    }
+
+    /// Color space of the current presentation target.
+    pub fn color_space(&self) -> vk::ColorSpaceKHR {
+        self.engine.swapchain.color_space
     }
 
     pub fn extent(&self) -> vk::Extent2D {

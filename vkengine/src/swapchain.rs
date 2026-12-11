@@ -20,6 +20,7 @@ pub struct SwapchainState {
     image_views: Vec<VkOwned<vk::ImageView>>,
     render_finished_sems: Vec<VkOwned<vk::Semaphore>>,
     pub format: vk::Format,
+    pub color_space: vk::ColorSpaceKHR,
     pub extent: vk::Extent2D,
     pub(crate) present_mode: vk::PresentModeKHR,
     pub samples: vk::SampleCountFlags,
@@ -44,26 +45,42 @@ impl Swapchain {
         device: &Arc<VulkanDevice>, surface: Surface, win_size: UVec2, image_count: u32, depth_format: vk::Format,
         samples: vk::SampleCountFlags, vsync: bool,
     ) -> VulkanResult<Self> {
-        let mut state = SwapchainState::create(device, &surface, win_size.x, win_size.y, image_count, vsync, None)?;
+        let mut state = SwapchainState::create(device, &surface, win_size, image_count, vsync, false, None)?;
         state.create_msaa_attachment(samples)?;
         state.create_depth_attachment(depth_format)?;
         tracing::debug!(present_mode = ?state.present_mode, width = state.extent.width, height = state.extent.height, "Configured swapchain");
         Ok(Self { state, surface })
     }
 
-    pub(crate) fn recreate(&mut self, win_size: UVec2, samples: vk::SampleCountFlags, vsync: bool) -> VulkanResult<()> {
+    #[cfg(feature = "scene")]
+    pub(crate) fn hdr_output_supported(&self) -> VulkanResult<bool> {
+        let instance = &self.state.device.instance;
+        Ok(instance.swapchain_colorspace_enabled
+            && instance
+                .query_surface_info(self.state.device.dev_info().phys_dev, self.surface.handle())?
+                .find_hdr_surface_format()
+                .is_some())
+    }
+
+    pub(crate) fn recreate(&mut self, win_size: UVec2, samples: vk::SampleCountFlags, vsync: bool, hdr_output: bool) -> VulkanResult<()> {
         let device = Arc::clone(&self.state.device);
         let mut state = SwapchainState::create(
             &device,
             &self.surface,
-            win_size.x,
-            win_size.y,
+            win_size,
             self.state.images.len() as _,
             vsync,
+            hdr_output,
             Some(&mut self.state),
         )?;
-        state.create_msaa_attachment(samples)?;
-        state.create_depth_attachment(self.state.depth_format)?;
+        if state.hdr_output_enabled() {
+            // Scene depth and MSAA live in the compositor. The HDR swapchain is single-sampled.
+            state.samples = samples;
+            state.depth_format = self.state.depth_format;
+        } else {
+            state.create_msaa_attachment(samples)?;
+            state.create_depth_attachment(self.state.depth_format)?;
+        }
         self.state = state;
         Ok(())
     }
@@ -79,9 +96,10 @@ impl std::ops::Deref for Swapchain {
 
 impl SwapchainState {
     fn create(
-        device: &Arc<VulkanDevice>, surface: &Surface, width: u32, height: u32, image_count: u32, vsync: bool,
+        device: &Arc<VulkanDevice>, surface: &Surface, win_size: UVec2, image_count: u32, vsync: bool, hdr_output: bool,
         old_swapchain: Option<&mut Self>,
     ) -> VulkanResult<Self> {
+        let (width, height) = (win_size.x, win_size.y);
         if width == 0 || height == 0 {
             return Err(VkError::SurfaceNotDrawable);
         }
@@ -91,7 +109,17 @@ impl SwapchainState {
         }
         let surface_info = device.instance.query_surface_info(device.dev_info().phys_dev, surface.handle())?;
         let extent = surface_info.calc_extent(width, height).ok_or(VkError::SurfaceNotDrawable)?;
-        let surface_format = surface_info.find_surface_format();
+        let hdr_format = surface_info
+            .find_hdr_surface_format()
+            .filter(|_| hdr_output && device.instance.swapchain_colorspace_enabled);
+        let sdr_format = surface_info.find_sdr_surface_format();
+        let mut surface_format = hdr_format.or(sdr_format).ok_or_else(|| {
+            VkError::invalid_argument(
+                "SwapchainState::create",
+                "surface format",
+                "the surface offers no supported output format",
+            )
+        })?;
         let present_mode = surface_info.find_present_mode(vsync);
         let img_count = surface_info.calc_image_count(image_count);
         let img_sharing_mode = if device.dev_info().unique_families.len() > 1 {
@@ -116,10 +144,25 @@ impl SwapchainState {
             .clipped(true)
             .old_swapchain(old_handle);
 
-        let result = unsafe { device.swapchain_fn().create_swapchain(&swapchain_ci, None) };
+        let mut result = unsafe { device.swapchain_fn().create_swapchain(&swapchain_ci, None) };
         // Vulkan retires the old handle even when creation fails.
         if let Some(old) = old_swapchain {
             old.destroy_handle();
+        }
+        if let Some(sdr) = sdr_format
+            && hdr_format.is_some()
+            && matches!(
+                result,
+                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED | vk::Result::ERROR_INITIALIZATION_FAILED)
+            )
+        {
+            tracing::warn!("HDR swapchain creation failed, using SDR output");
+            surface_format = sdr;
+            let fallback = swapchain_ci
+                .image_format(sdr.format)
+                .image_color_space(sdr.color_space)
+                .old_swapchain(vk::SwapchainKHR::null());
+            result = unsafe { device.swapchain_fn().create_swapchain(&fallback, None) };
         }
         if result == Err(vk::Result::ERROR_INITIALIZATION_FAILED) {
             // The window may have been minimized between the capability query and creation.
@@ -137,6 +180,7 @@ impl SwapchainState {
             image_views: Vec::new(),
             render_finished_sems: Vec::new(),
             format: surface_format.format,
+            color_space: surface_format.color_space,
             extent,
             present_mode,
             samples: vk::SampleCountFlags::TYPE_1,
@@ -241,6 +285,10 @@ impl SwapchainState {
         self.depth_imgview = Some(depth_imgview);
         self.depth_format = depth_format;
         Ok(())
+    }
+
+    pub(crate) fn hdr_output_enabled(&self) -> bool {
+        self.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
     }
 
     #[inline]

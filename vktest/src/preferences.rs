@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use vkengine::CameraController;
-use vkengine::scene::{EXPOSURE_EV_RANGE, RenderSettings, ToneMapper};
+use vkengine::scene::{EXPOSURE_EV_RANGE, HDR_HEADROOM_RANGE, RenderSettings, ToneMapper};
 
 const VERSION: u32 = 1;
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -70,6 +70,8 @@ pub(crate) struct GraphicsPreferences {
     pub tone_mapper: ToneMapper,
     pub exposure_ev: f32,
     pub hdr_compositing: Option<bool>,
+    pub hdr_display_output: bool,
+    pub hdr_headroom: Option<f32>,
 }
 
 impl GraphicsPreferences {
@@ -81,6 +83,8 @@ impl GraphicsPreferences {
             tone_mapper: self.tone_mapper,
             exposure_ev: self.exposure_ev,
             hdr_compositing: self.hdr_compositing,
+            hdr_display_output: self.hdr_display_output,
+            hdr_headroom: self.hdr_headroom.unwrap_or(defaults.hdr_headroom),
         }
     }
 }
@@ -198,6 +202,13 @@ fn read_preferences(path: &Path) -> Result<Preferences, Box<dyn Error>> {
     if !EXPOSURE_EV_RANGE.contains(&preferences.graphics.exposure_ev) {
         return Err("Exposure is out of range".into());
     }
+    if preferences
+        .graphics
+        .hdr_headroom
+        .is_some_and(|peak| !HDR_HEADROOM_RANGE.contains(&peak))
+    {
+        return Err("HDR headroom is out of range".into());
+    }
     Ok(preferences)
 }
 
@@ -259,6 +270,8 @@ mod tests {
         preferences.graphics.tone_mapper = ToneMapper::Reinhard;
         preferences.graphics.exposure_ev = -1.5;
         preferences.graphics.hdr_compositing = Some(false);
+        preferences.graphics.hdr_display_output = true;
+        preferences.graphics.hdr_headroom = Some(6.0);
         store.update(preferences);
         assert!(store.save_at.is_some());
         assert!(!fs::read_to_string(&path).unwrap().contains("mouse_sensitivity"));
@@ -274,6 +287,8 @@ mod tests {
                 tone_mapper: ToneMapper::Reinhard,
                 exposure_ev: -1.5,
                 hdr_compositing: Some(false),
+                hdr_display_output: true,
+                hdr_headroom: 6.0,
             }
         );
     }

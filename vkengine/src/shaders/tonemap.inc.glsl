@@ -2,6 +2,7 @@
 const uint TONEMAP_PBR_NEUTRAL = 1u;
 const uint TONEMAP_UNITY_NEUTRAL = 2u;
 const uint TONEMAP_ACES_HILL = 3u;
+const uint TONEMAP_EXTENDED_LINEAR = 4u;
 const float FP16_MAX = 65504.0;
 
 // Reinhard
@@ -139,10 +140,26 @@ vec3 toneMap(vec3 radiance, uint mode, float gain) {
     return tonemapReinhard(min(exposed, vec3(Lwhite)));
 }
 
+// Keep reference white at 1.0 and compress brighter colors toward the chosen peak.
+vec3 toneMapExtendedLinear(vec3 radiance, float gain, float headroom) {
+    vec3 exposed = clamp(radiance, 0.0, FP16_MAX) * gain;
+    float peak = max(exposed.r, max(exposed.g, exposed.b));
+    if (peak <= 1.0) {
+        return exposed;
+    }
+    float excess = peak - 1.0;
+    float range = headroom - 1.0;
+    float mappedPeak = 1.0 + range * (excess / (range + excess));
+    return exposed * (mappedPeak / peak);
+}
+
 vec3 inverseToneMap(vec3 color, uint mode, float gain) {
     color = clamp(color, 0.0, 1.0);
     vec3 radiance;
     switch (mode) {
+        case TONEMAP_EXTENDED_LINEAR:
+            radiance = color;
+            break;
         case TONEMAP_PBR_NEUTRAL:
             radiance = inverseTonemapNeutral(color, gain);
             break;

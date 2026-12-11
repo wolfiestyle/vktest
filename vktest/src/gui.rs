@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vkengine::scene::{
-    Background, EXPOSURE_EV_RANGE, FrameStats, ModelId, Overlay, RenderSettings, SceneId, SceneRenderer, SkyboxView, ToneMapper,
-    TransmissionPasses,
+    Background, EXPOSURE_EV_RANGE, FrameStats, HDR_HEADROOM_RANGE, ModelId, Overlay, RenderSettings, SceneId, SceneRenderer, SkyboxView,
+    ToneMapper, TransmissionPasses,
 };
 use vkengine::{Camera, CameraProjection, LightData, LightType, VulkanDevice, VulkanResult};
 use vkengine_egui::{EguiOverlay, egui};
@@ -293,6 +293,8 @@ impl Gui {
                 egui::Window::new("Settings")
                     .open(settings_open)
                     .default_pos([350.0, 24.0])
+                    .frame(egui::Frame::window(ui.style()).fill(egui::Color32::from_black_alpha(225)))
+                    .auto_sized()
                     .show(ctx, |ui| {
                         show_settings(ui, renderer, settings, preferences, preferences_message, graphics_message);
                     });
@@ -351,23 +353,26 @@ fn show_settings(
                     "Preferred VSync is off"
                 });
             }
-            egui::ComboBox::from_label("Tone mapping")
-                .selected_text(tone_mapper_label(settings.tone_mapper))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        ToneMapper::KhronosPbrNeutral,
-                        ToneMapper::Reinhard,
-                        ToneMapper::UnityNeutral,
-                        ToneMapper::AcesHill,
-                    ] {
-                        if ui
-                            .selectable_value(&mut settings.tone_mapper, mode, tone_mapper_label(mode))
-                            .changed()
-                        {
-                            preferences.graphics.tone_mapper = mode;
+            let hdr_output_active = renderer.hdr_display_output_enabled();
+            ui.add_enabled_ui(!hdr_output_active, |ui| {
+                egui::ComboBox::from_label("Tone mapping")
+                    .selected_text(tone_mapper_label(settings.tone_mapper))
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            ToneMapper::KhronosPbrNeutral,
+                            ToneMapper::Reinhard,
+                            ToneMapper::UnityNeutral,
+                            ToneMapper::AcesHill,
+                        ] {
+                            if ui
+                                .selectable_value(&mut settings.tone_mapper, mode, tone_mapper_label(mode))
+                                .changed()
+                            {
+                                preferences.graphics.tone_mapper = mode;
+                            }
                         }
-                    }
-                });
+                    });
+            });
             if ui
                 .add(
                     egui::Slider::new(&mut settings.exposure_ev, EXPOSURE_EV_RANGE)
@@ -387,6 +392,34 @@ fn show_settings(
             {
                 settings.hdr_compositing = Some(hdr_enabled);
                 preferences.graphics.hdr_compositing = Some(hdr_enabled);
+            }
+            if ui
+                .checkbox(&mut settings.hdr_display_output, "HDR display output")
+                .on_hover_text("Use extended-linear output when Vulkan supports it and HDR compositing is enabled.")
+                .changed()
+            {
+                preferences.graphics.hdr_display_output = settings.hdr_display_output;
+            }
+            if settings.hdr_display_output {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut settings.hdr_headroom, HDR_HEADROOM_RANGE)
+                            .step_by(0.1)
+                            .suffix("×")
+                            .text("HDR headroom"),
+                    )
+                    .on_hover_text("Set the peak brightness relative to reference white on your display.")
+                    .changed()
+                {
+                    preferences.graphics.hdr_headroom = Some(settings.hdr_headroom);
+                }
+                if hdr_output_active {
+                    ui.small("HDR output active");
+                } else if !hdr_enabled {
+                    ui.small("SDR output active. Enable HDR compositing to use HDR output.");
+                } else {
+                    ui.small("SDR output active");
+                }
             }
             if let Some(message) = graphics_message {
                 ui.label(message);

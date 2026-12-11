@@ -30,6 +30,8 @@ use crate::{
 use crate::baker::PanoramaProjection;
 use crate::tonemap::ToneMapParams;
 pub use crate::{ComputeContext, EXPOSURE_EV_RANGE, OverlayContext, ToneMapper};
+
+pub const HDR_HEADROOM_RANGE: std::ops::RangeInclusive<f32> = 1.0..=16.0;
 pub use environment::EnvironmentData;
 use environment::UploadedEnvironment;
 pub(crate) use mesh::UploadedMesh;
@@ -113,6 +115,10 @@ pub struct RenderSettings {
     pub exposure_ev: f32,
     /// Use HDR where supported by default. An explicit request for HDR requires support.
     pub hdr_compositing: Option<bool>,
+    /// Request extended-linear display output when the surface and scene compositor support it.
+    pub hdr_display_output: bool,
+    /// Manual peak brightness relative to reference white.
+    pub hdr_headroom: f32,
 }
 
 impl RenderSettings {
@@ -122,6 +128,13 @@ impl RenderSettings {
                 "RenderSettings",
                 "exposure_ev",
                 "Exposure must be between -8 and +8 EV",
+            ));
+        }
+        if !HDR_HEADROOM_RANGE.contains(&self.hdr_headroom) {
+            return Err(VkError::invalid_argument(
+                "RenderSettings",
+                "hdr_headroom",
+                "HDR headroom must be between 1× and 16×",
             ));
         }
         Ok(ToneMapParams::new(self.tone_mapper, self.exposure_ev))
@@ -136,6 +149,8 @@ impl Default for RenderSettings {
             tone_mapper: ToneMapper::default(),
             exposure_ev: 0.0,
             hdr_compositing: None,
+            hdr_display_output: false,
+            hdr_headroom: 4.0,
         }
     }
 }
@@ -660,6 +675,11 @@ impl SceneRenderer {
         self.hdr_compositor.is_some()
     }
 
+    /// Whether the current swapchain is using extended-linear HDR presentation.
+    pub fn hdr_display_output_enabled(&self) -> bool {
+        self.engine.swapchain.hdr_output_enabled()
+    }
+
     pub fn supported_msaa_samples(&self) -> impl Iterator<Item = u32> + use<> {
         let device_samples = self.engine.device().dev_info().msaa_support;
         let mask = self
@@ -752,6 +772,8 @@ impl SceneRenderer {
             }
         };
         let samples = vk::SampleCountFlags::from_raw(self.settings.msaa_samples);
+        self.engine
+            .request_hdr_output(self.settings.hdr_display_output && self.hdr_compositor.is_some())?;
         if !self.engine.prepare_frame_with_settings(samples, self.settings.vsync)? {
             return Ok(FrameOutcome::Skipped);
         }
@@ -760,7 +782,7 @@ impl SceneRenderer {
         let mut composite = self
             .hdr_compositor
             .as_mut()
-            .map(|compositor| compositor.record(engine))
+            .map(|compositor| compositor.record(engine, self.settings.hdr_headroom))
             .transpose()?;
         let swapchain_target = GraphicsPipelineTarget::from_engine(engine);
         let scene_target = composite.as_ref().map_or(swapchain_target, |frame| frame.scene.target);

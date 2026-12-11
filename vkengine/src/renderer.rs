@@ -1384,7 +1384,7 @@ impl FrameUniforms {
             num_lights: engine.uploaded_light_count,
             perspective,
             draw_base,
-            tone_mapping: engine.tone_mapping,
+            tone_mapping: engine.output_tone_mapping(),
         }
     }
 }

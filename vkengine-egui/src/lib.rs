@@ -37,7 +37,7 @@ pub struct EguiOverlay {
     textures: HashMap<TextureId, Texture>,
     textures_to_free: HashSet<TextureId>,
     shader: Shader,
-    pipeline: Option<(GraphicsPipelineTarget, Arc<Pipeline>)>,
+    pipeline: Option<((GraphicsPipelineTarget, vk::ColorSpaceKHR), Arc<Pipeline>)>,
     set_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
     buffers: UploadBuffer,
@@ -260,7 +260,7 @@ impl EguiOverlay {
                 "UI renderer belongs to another device",
             ));
         }
-        let target = context.target();
+        let target = (context.target(), context.color_space());
         if self.pipeline.as_ref().is_none_or(|(current, _)| *current != target) {
             let pipeline = Self::create_pipeline(context, &self.shader, &self.set_layout, &self.push_constants)?;
             self.pipeline = Some((target, Arc::new(pipeline)));
@@ -271,7 +271,9 @@ impl EguiOverlay {
     fn create_pipeline(
         context: &OverlayContext<'_>, shader: &Shader, set_layout: &vk::DescriptorSetLayout, push_constants: &vk::PushConstantRange,
     ) -> VulkanResult<Pipeline> {
-        let target_is_srgb = vk::Bool32::from(FormatInfo::is_srgb(context.target().color_format()));
+        let target_expects_linear = vk::Bool32::from(
+            FormatInfo::is_srgb(context.target().color_format()) || context.color_space() == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+        );
         let specialization = vk::SpecializationMapEntry {
             constant_id: 0,
             offset: 0,
@@ -282,7 +284,7 @@ impl EguiOverlay {
             .descriptor_layout(set_layout)
             .push_constants(slice::from_ref(push_constants))
             .mode(PipelineMode::Overlay)
-            .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_is_srgb));
+            .spec_constants(slice::from_ref(&specialization), bytemuck::bytes_of(&target_expects_linear));
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         unsafe { context.build_pipeline(builder) }
     }

@@ -12,6 +12,9 @@ pub enum ToneMapper {
     AcesHill = 3,
 }
 
+// Match TONEMAP_EXTENDED_LINEAR in tonemap.inc.glsl. This mode is selected by the output, not the tone mapper preference.
+const EXTENDED_LINEAR_MODE: u32 = 4;
+
 pub const EXPOSURE_EV_RANGE: std::ops::RangeInclusive<f32> = -8.0..=8.0;
 
 #[repr(C)]
@@ -29,9 +32,17 @@ impl ToneMapParams {
         }
     }
 
+    pub(crate) fn extended_linear(self) -> Self {
+        Self {
+            mode: EXTENDED_LINEAR_MODE,
+            ..self
+        }
+    }
+
     pub(crate) fn inverse(self, color: Vec3) -> Vec3 {
         let color = color.clamp(Vec3::ZERO, Vec3::ONE);
         let radiance = match self.mode {
+            EXTENDED_LINEAR_MODE => color,
             mode if mode == ToneMapper::KhronosPbrNeutral as u32 => inverse_neutral(color, self.gain),
             mode if mode == ToneMapper::UnityNeutral as u32 => inverse_unity_neutral(color),
             mode if mode == ToneMapper::AcesHill as u32 => inverse_aces_hill(color, self.gain),
@@ -247,6 +258,15 @@ mod tests {
                 let hdr = params.inverse(color);
                 assert!(hdr.is_finite() && hdr.min_element() >= 0.0 && hdr.max_element() <= FP16_MAX);
             }
+        }
+    }
+
+    #[test]
+    fn extended_linear_inverse_only_compensates_exposure_for_authored_colors() {
+        let color = Vec3::new(0.18, 0.5, 1.0);
+        for ev in [-8.0, 0.0, 8.0] {
+            let params = ToneMapParams::new(ToneMapper::KhronosPbrNeutral, ev).extended_linear();
+            assert_eq!(params.inverse(color) * params.gain, color);
         }
     }
 
