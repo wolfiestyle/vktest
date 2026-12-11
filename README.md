@@ -101,7 +101,11 @@ The scene renderer culls opaque and masked geometry on the GPU. Each batch has
 one indirect slot per candidate. Culled slots have an instance count of zero,
 so `indirect_draws` counts candidates while `visible_primitives` reports the
 latest completed visibility sample. Blended and transmission visibility is
-computed on the CPU. CPU preparation includes command recording and excludes
+computed on the CPU. Transparent draws are batched in compositing order. Use
+`--direct-transparency` to compare against direct draws. Frame performance
+traces report transparent preparation and recording times, plus draw, batch,
+and singleton counts for the transparent scene and snapshot redraw passes.
+CPU preparation includes command recording and excludes
 queue submission and presentation. The render timer starts after compute.
 `gpu_cull_time` measures the culling pass separately on devices with timestamp
 support.

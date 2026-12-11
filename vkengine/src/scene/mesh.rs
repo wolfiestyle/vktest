@@ -357,6 +357,7 @@ impl OpaqueScene {
                         front_face,
                     }),
                 engine.device().dev_info().indirect_draw_limit()?,
+                false,
             );
             let records = OpaqueLayout::upload_records(engine, &instances, &draw_records)?;
             Some(OpaqueLayout {
@@ -517,6 +518,7 @@ impl SceneOpaqueRenderer {
                     lighting,
                     mesh.mesh.materials.bindless_draw(),
                     &frame,
+                    None,
                     &mut state,
                 )
             }?;
@@ -534,22 +536,57 @@ impl SceneOpaqueRenderer {
 
 /// Records blended draws across mesh instances in back-to-front order.
 pub struct BlendRenderer {
-    cmd_buffers: CmdBufferRing,
-    snapshot_cmd_buffers: Option<CmdBufferRing>,
+    scene_pass: BlendPassRecorder,
+    snapshot_pass: Option<BlendPassRecorder>,
+    pipelines: MeshPipelines,
+    target: Option<GraphicsPipelineTarget>,
+    indirect_draws: bool,
+}
+
+struct BlendPassRecorder {
+    commands: CmdBufferRing,
+    indirect: IndirectDraws,
+}
+
+#[derive(Clone, Copy)]
+struct BlendDraw<'a> {
+    depth: f32,
+    mesh: &'a SceneMesh,
+    draw: &'a MeshRenderData,
+    frame: &'a MeshFrame,
+    frame_index: u32,
+}
+
+impl BlendDraw<'_> {
+    fn shares_bindings(&self, other: &Self) -> bool {
+        self.frame.shares_bindings(other.frame)
+            && Arc::ptr_eq(&self.mesh.mesh.geometry, &other.mesh.mesh.geometry)
+            && Arc::ptr_eq(&self.mesh.mesh.materials, &other.mesh.mesh.materials)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct BlendPasses {
     pub(super) scene: Option<DrawPayload>,
     pub(super) snapshot: Option<DrawPayload>,
+    pub(super) scene_counts: Option<(usize, usize, usize)>,
+    pub(super) snapshot_counts: Option<(usize, usize, usize)>,
 }
 
 impl BlendRenderer {
     pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
         Ok(Self {
-            cmd_buffers: CmdBufferRing::new(engine.device())?,
-            snapshot_cmd_buffers: None,
+            scene_pass: BlendPassRecorder::new(engine)?,
+            snapshot_pass: None,
+            pipelines: MeshPipelines::new(),
+            target: None,
+            indirect_draws: true,
         })
+    }
+
+    /// Select indirect batching or direct recording for subsequent blended passes.
+    pub fn set_indirect_draws(&mut self, enabled: bool) {
+        self.indirect_draws = enabled;
     }
 
     /// Record the blended pass for visible meshes whose `SceneMesh::render` succeeded this frame.
@@ -564,13 +601,14 @@ impl BlendRenderer {
             meshes,
             [irrmap, prefmap, brdf_lut],
             None,
+            false,
         )
         .map(|passes| passes.scene)
     }
 
     pub(super) fn render_for_target<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: impl IntoIterator<Item = &'a SceneMesh>,
-        lighting: [&Texture; 3], snapshot: Option<&Arc<OpaqueSnapshot>>,
+        lighting: [&Texture; 3], snapshot: Option<&Arc<OpaqueSnapshot>>, collect_counts: bool,
     ) -> VulkanResult<BlendPasses> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
@@ -594,7 +632,13 @@ impl BlendRenderer {
                     .as_ref()
                     .map_or(Vec3::ZERO, |bounds| bounds.min * 0.5 + bounds.max * 0.5);
                 let depth = -model_view.transform_point3(center).z;
-                (depth, mesh, &primitive.draw, prepared.draw_base + i as u32)
+                BlendDraw {
+                    depth,
+                    mesh,
+                    draw: &primitive.draw,
+                    frame: &prepared.shader_frame,
+                    frame_index: prepared.draw_base + i as u32,
+                }
             }));
         }
         if draws.is_empty() {
@@ -604,34 +648,62 @@ impl BlendRenderer {
         // Stable sorting preserves scene and primitive order for equal depths.
         let writes_depth =
             |draw: &MeshRenderData| snapshot.is_some() && draw.uses_scene_transmission() && draw.alpha_mode != MeshAlphaMode::Blend;
-        draws.sort_by(|a, b| writes_depth(b.2).cmp(&writes_depth(a.2)).then_with(|| b.0.total_cmp(&a.0)));
+        draws.sort_by(|a, b| {
+            writes_depth(b.draw)
+                .cmp(&writes_depth(a.draw))
+                .then_with(|| b.depth.total_cmp(&a.depth))
+        });
 
+        if self.target != Some(target) {
+            self.pipelines.clear();
+            self.target = Some(target);
+        }
+        let mut pipelines = self.indirect_draws.then_some(&mut self.pipelines);
+        let count_indirect = self.indirect_draws && collect_counts;
+        let mut snapshot_counts = None;
         let snapshot_draw = if snapshot.is_some_and(|snapshot| snapshot.can_capture_blends(target.samples())) {
-            let background_draws: Vec<_> = draws.iter().copied().filter(|entry| !entry.2.uses_scene_transmission()).collect();
+            let background_draws: Vec<_> = draws
+                .iter()
+                .copied()
+                .filter(|entry| !entry.draw.uses_scene_transmission())
+                .collect();
             if background_draws.is_empty() {
                 None
             } else {
-                let commands = match &mut self.snapshot_cmd_buffers {
-                    Some(commands) => commands,
-                    None => self.snapshot_cmd_buffers.insert(CmdBufferRing::new(engine.device())?),
+                let pass = match &mut self.snapshot_pass {
+                    Some(pass) => pass,
+                    None => self.snapshot_pass.insert(BlendPassRecorder::new(engine)?),
                 };
-                Some(Self::record_pass(commands, engine, target, lighting, &background_draws, None)?)
+                let payload = pass.record(engine, target, lighting, &background_draws, None, pipelines.as_deref_mut())?;
+                snapshot_counts = count_indirect.then(|| pass.indirect.counts());
+                Some(payload)
             }
         } else {
             None
         };
-        let scene = Self::record_pass(&mut self.cmd_buffers, engine, target, lighting, &draws, snapshot)?;
+        let scene = self.scene_pass.record(engine, target, lighting, &draws, snapshot, pipelines)?;
         Ok(BlendPasses {
             scene: Some(scene),
             snapshot: snapshot_draw,
+            scene_counts: count_indirect.then(|| self.scene_pass.indirect.counts()),
+            snapshot_counts,
+        })
+    }
+}
+
+impl BlendPassRecorder {
+    fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
+        Ok(Self {
+            commands: CmdBufferRing::new(engine.device())?,
+            indirect: IndirectDraws::default(),
         })
     }
 
-    fn record_pass(
-        commands: &mut CmdBufferRing, engine: &VulkanEngine, target: GraphicsPipelineTarget, lighting: [&Texture; 3],
-        draws: &[(f32, &SceneMesh, &MeshRenderData, u32)], snapshot: Option<&Arc<OpaqueSnapshot>>,
+    fn record(
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, lighting: [&Texture; 3], draws: &[BlendDraw<'_>],
+        snapshot: Option<&Arc<OpaqueSnapshot>>, pipelines: Option<&mut MeshPipelines>,
     ) -> VulkanResult<DrawPayload> {
-        let mut recording = commands.begin_draw_for_target(engine, target)?;
+        let mut recording = self.commands.begin_draw_for_target(engine, target)?;
         if let Some(snapshot) = snapshot {
             recording.keep_alive(snapshot.clone());
         }
@@ -641,23 +713,71 @@ impl BlendRenderer {
                 .device()
                 .command_label(cmd_buffer, c"Transparent geometry", [0.7, 0.45, 0.2, 1.0]);
             let mut state = MeshDrawState::default();
-            for run in draws.chunk_by(|a, b| std::ptr::eq(a.1, b.1)) {
-                recording.keep_alive(run[0].1.mesh.clone());
-                // SAFETY: These draws were validated at upload and each mesh passed the source
-                // and frame preparation checks. The guard retains the materials and is
-                // recording on this engine.
-                unsafe {
-                    run[0].1.renderer.record_draws(
-                        engine,
-                        &mut recording,
-                        run.iter().map(|entry| (entry.2, entry.3)),
-                        lighting,
-                        snapshot.map(Arc::as_ref),
-                        run[0].1.mesh.materials.bindless_draw(),
-                        &run[0].1.prepared_blend.as_ref().unwrap().shader_frame,
-                        &mut state,
-                    )
-                }?;
+            if let Some(pipelines) = pipelines {
+                let mut representatives = Vec::new();
+                self.indirect.build(
+                    draws.chunk_by(BlendDraw::shares_bindings).enumerate().flat_map(|(group, run)| {
+                        representatives.push(run[0]);
+                        run.iter().map(move |entry| IndirectDraw {
+                            draw: *entry.draw,
+                            frame_index: entry.frame_index,
+                            group,
+                            front_face: entry.mesh.renderer.front_face(),
+                        })
+                    }),
+                    engine.device().dev_info().indirect_draw_limit()?,
+                    snapshot.is_some(),
+                );
+                let buffer = self.indirect.upload(engine)?;
+                recording.keep_alive(buffer.clone());
+                {
+                    let mut cache = None;
+                    for batch in &self.indirect.batches {
+                        if let std::collections::hash_map::Entry::Vacant(entry) = pipelines.entry(batch.pipeline) {
+                            let cache = cache.get_or_insert_with(|| engine.mesh_pipelines.lock().unwrap());
+                            entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false)?);
+                        }
+                    }
+                }
+                for batches in self.indirect.batches.chunk_by(|a, b| a.group == b.group) {
+                    let entry = representatives[batches[0].group];
+                    recording.keep_alive(entry.mesh.mesh.clone());
+                    // SAFETY: The ordered run shares geometry, materials, and frame records.
+                    // Each command keeps the frame index from its validated draw.
+                    unsafe {
+                        entry.mesh.renderer.record_indirect_group(
+                            engine,
+                            &mut recording,
+                            target,
+                            pipelines,
+                            batches,
+                            &buffer,
+                            lighting,
+                            entry.mesh.mesh.materials.bindless_draw(),
+                            entry.frame,
+                            snapshot.map(Arc::as_ref),
+                            &mut state,
+                        )
+                    }?;
+                }
+            } else {
+                for run in draws.chunk_by(|a, b| std::ptr::eq(a.mesh, b.mesh)) {
+                    let entry = run[0];
+                    recording.keep_alive(entry.mesh.mesh.clone());
+                    // SAFETY: Each mesh passed the source and frame preparation checks.
+                    unsafe {
+                        entry.mesh.renderer.record_draws(
+                            engine,
+                            &mut recording,
+                            run.iter().map(|entry| (entry.draw, entry.frame_index)),
+                            lighting,
+                            snapshot.map(Arc::as_ref),
+                            entry.mesh.mesh.materials.bindless_draw(),
+                            entry.frame,
+                            &mut state,
+                        )
+                    }?;
+                }
             }
         }
         recording.finish()

@@ -126,6 +126,7 @@ fn initialize_renderer<'a>(
 
     let mut settings = args.render_settings();
     let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), settings)?;
+    renderer.set_transparent_indirect_draws(!args.direct_transparency);
     if args.no_hdr_composite {
         renderer.set_hdr_compositing(false)?;
     } else if args.hdr_composite {

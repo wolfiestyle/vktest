@@ -595,6 +595,11 @@ impl SceneRenderer {
         self.settings
     }
 
+    /// Select indirect batching or direct recording for the scene's transparent passes.
+    pub fn set_transparent_indirect_draws(&mut self, enabled: bool) {
+        self.blend_renderer.set_indirect_draws(enabled);
+    }
+
     /// Queue settings for the next drawable frame.
     pub fn set_settings(&mut self, settings: RenderSettings) -> VulkanResult<()> {
         let samples = self.engine.validate_msaa_samples(settings.msaa_samples)?;
@@ -799,8 +804,11 @@ impl SceneRenderer {
             .iter()
             .zip(&self.mesh_visibility)
             .filter_map(|(&index, &ready)| ready.then_some(index));
+        let trace_performance = tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE);
+        let prepare_start = trace_performance.then(Instant::now);
         self.opaque_renderer
             .prepare_blended(engine, scene_target, meshes, prepared_indices.clone())?;
+        let transparent_prepare_time = prepare_start.map(|start| start.elapsed());
         let prepared = prepared_indices.map(|index| &meshes[index]);
         let visibility = PrimitiveVisibility {
             total: opaque.total_primitives,
@@ -855,9 +863,11 @@ impl SceneRenderer {
             }
             _ => None,
         };
-        let blended =
-            self.blend_renderer
-                .render_for_target(engine, scene_target, prepared, [irradiance, prefiltered, brdf], snapshot.as_ref());
+        let record_start = trace_performance.then(Instant::now);
+        let blended = self
+            .blend_renderer
+            .render_for_target(engine, scene_target, prepared, lighting, snapshot.as_ref(), trace_performance);
+        let transparent_record_time = record_start.map(|start| start.elapsed());
         let mut overlay_draw = overlay_draw;
         let log_draw = |result| match result {
             Ok(draw) => Some(draw),
@@ -890,6 +900,8 @@ impl SceneRenderer {
             None if fallback => TransmissionPasses::AlphaFallback,
             None => TransmissionPasses::Inactive,
         };
+        let scene_blend_counts = blended.scene_counts;
+        let snapshot_blend_counts = blended.snapshot_counts;
         let draws = opaque_draw
             .into_iter()
             .chain(skybox_draw.and_then(log_draw))
@@ -918,6 +930,10 @@ impl SceneRenderer {
                     indirect_batches,
                     singleton_batches,
                     opaque_command_buffers,
+                    scene_blend_counts,
+                    snapshot_blend_counts,
+                    transparent_prepare_time,
+                    transparent_record_time,
                 );
                 Ok(FrameOutcome::Presented)
             }
@@ -927,6 +943,8 @@ impl SceneRenderer {
 
     fn log_frame_performance(
         &mut self, scene: SceneId, indirect_draws: usize, indirect_batches: usize, singleton_batches: usize, opaque_command_buffers: usize,
+        scene_blend_counts: Option<(usize, usize, usize)>, snapshot_blend_counts: Option<(usize, usize, usize)>,
+        transparent_prepare_time: Option<Duration>, transparent_record_time: Option<Duration>,
     ) {
         if !tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE) {
             self.frame_performance_window = None;
@@ -969,6 +987,14 @@ impl SceneRenderer {
             indirect_batches,
             singleton_batches,
             opaque_command_buffers,
+            transparent_prepare_time = transparent_prepare_time.map(tracing::field::debug),
+            transparent_record_time = transparent_record_time.map(tracing::field::debug),
+            transparent_draws = scene_blend_counts.map(|counts| counts.0),
+            transparent_batches = scene_blend_counts.map(|counts| counts.1),
+            transparent_singletons = scene_blend_counts.map(|counts| counts.2),
+            snapshot_blend_draws = snapshot_blend_counts.map(|counts| counts.0),
+            snapshot_blend_batches = snapshot_blend_counts.map(|counts| counts.1),
+            snapshot_blend_singletons = snapshot_blend_counts.map(|counts| counts.2),
             "Frame performance"
         );
     }

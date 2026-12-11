@@ -495,6 +495,15 @@ pub(crate) struct MeshFrame {
 }
 
 #[cfg(feature = "scene")]
+impl MeshFrame {
+    pub(crate) fn shares_bindings(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.uniforms, &other.uniforms)
+            && Arc::ptr_eq(&self.records, &other.records)
+            && self.record_bytes == other.record_bytes
+    }
+}
+
+#[cfg(feature = "scene")]
 #[derive(Debug, Default)]
 pub(crate) struct MeshFrameUpload {
     // Both arrays share one storage binding. Draw entries contain the primitive index
@@ -662,6 +671,7 @@ pub(crate) struct IndirectBatch {
     front_face: vk::FrontFace,
     pub(crate) pipeline: MeshPipelineVariant,
     cull_mode: vk::CullModeFlags,
+    samples_snapshot: bool,
     offset: vk::DeviceSize,
     count: u32,
 }
@@ -697,7 +707,9 @@ const _: () = assert!(INDEXED_INDIRECT_STRIDE as usize == size_of::<vk::DrawInde
 
 #[cfg(feature = "scene")]
 impl IndirectDraws {
-    pub(crate) fn build(&mut self, draws: impl IntoIterator<Item = IndirectDraw>, max_batch_count: std::num::NonZeroU32) {
+    pub(crate) fn build(
+        &mut self, draws: impl IntoIterator<Item = IndirectDraw>, max_batch_count: std::num::NonZeroU32, has_snapshot: bool,
+    ) {
         self.commands.clear();
         self.batches.clear();
         for IndirectDraw {
@@ -709,12 +721,14 @@ impl IndirectDraws {
         {
             let pipeline = draw.pipeline_key();
             let cull_mode = draw.cull_mode;
+            let samples_snapshot = has_snapshot && draw.uses_scene_transmission();
             match self.batches.last_mut() {
                 Some(batch)
                     if batch.group == group
                         && batch.front_face == front_face
                         && batch.pipeline == pipeline
                         && batch.cull_mode == cull_mode
+                        && batch.samples_snapshot == samples_snapshot
                         && batch.count < max_batch_count.get() =>
                 {
                     batch.count += 1;
@@ -724,6 +738,7 @@ impl IndirectDraws {
                     front_face,
                     pipeline,
                     cull_mode,
+                    samples_snapshot,
                     offset: self.commands.len() as vk::DeviceSize * vk::DeviceSize::from(INDEXED_INDIRECT_STRIDE),
                     count: 1,
                 }),
@@ -867,6 +882,7 @@ impl<V: VertexInput> MeshRenderer<V> {
                 front_face,
             }),
             self.device.dev_info().indirect_draw_limit()?,
+            false,
         );
         let indirect_buffer = self.indirect_draws.upload(engine)?;
 
@@ -905,7 +921,7 @@ impl<V: VertexInput> MeshRenderer<V> {
     pub(crate) unsafe fn record_indirect_group(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, target: GraphicsPipelineTarget, pipelines: &MeshPipelines,
         batches: &[IndirectBatch], buffer: &VkBuffer, lighting: [&Texture; 3], bindless: BindlessDraw<'_>, frame: &MeshFrame,
-        state: &mut MeshDrawState,
+        snapshot: Option<&OpaqueSnapshot>, state: &mut MeshDrawState,
     ) -> VulkanResult<()>
     where
         V: 'static,
@@ -916,7 +932,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             geometry: &self.geometry,
             frame,
             target,
-            snapshot: None,
+            snapshot,
             bindless,
         };
         // SAFETY: The caller validated the draw records and retains the indirect and model buffers.
@@ -1083,16 +1099,20 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         let Some(first) = batches.first() else {
             return Ok(());
         };
-        self.bind_draw_resources(engine, recording, lighting, first.pipeline, None, state)?;
+        let batch_pipeline = |batch: &IndirectBatch| (batch.pipeline, self.snapshot.filter(|_| batch.samples_snapshot));
+        let (pipeline, snapshot) = batch_pipeline(first);
+        self.bind_draw_resources(engine, recording, lighting, pipeline, snapshot, state)?;
         let indirect = buffer.handle();
         let cmd_buffer = recording.command_buffer();
-        let mut current_pipeline = first.pipeline;
+        let mut current_pipeline = (pipeline, snapshot.is_some());
         let mut current_cull_mode = None;
         let mut current_front_face = None;
         for batch in batches {
-            if current_pipeline != batch.pipeline {
-                self.bind_draw_pipeline(engine, recording, batch.pipeline, None)?;
-                current_pipeline = batch.pipeline;
+            let (pipeline, snapshot) = batch_pipeline(batch);
+            let key = (pipeline, snapshot.is_some());
+            if current_pipeline != key {
+                self.bind_draw_pipeline(engine, recording, pipeline, snapshot)?;
+                current_pipeline = key;
             }
             unsafe {
                 if current_front_face != Some(batch.front_face) {
@@ -1867,6 +1887,7 @@ mod tests {
                 },
             }),
             limit,
+            false,
         );
         let ranges: Vec<_> = indirect.batches.iter().map(|batch| (batch.offset, batch.count)).collect();
         assert_eq!(ranges, [(0, 2), (40, 1), (60, 1), (80, 2), (120, 1), (140, 1), (160, 1)]);
@@ -1879,9 +1900,57 @@ mod tests {
             assert_eq!(bytemuck::cast::<_, [u32; 5]>(*command), [3, 1, 12, 6, draw.record_index + 1]);
         }
 
-        indirect.build([], limit);
+        indirect.build([], limit, false);
         assert!(indirect.commands.is_empty());
         assert!(indirect.batches.is_empty());
+    }
+
+    #[cfg(feature = "scene")]
+    #[test]
+    fn blended_indirect_batches_split_when_snapshot_sampling_changes() {
+        let blend = MeshRenderData {
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            shading: MeshShading::Pbr,
+            alpha_mode: MeshAlphaMode::Blend,
+            cull_mode: vk::CullModeFlags::BACK,
+            index_count: 3,
+            index_offset: 0,
+            vertex_offset: 0,
+            has_vertex_pbr: false,
+            has_transmission: false,
+            record_index: 0,
+        };
+        let transmission = MeshRenderData {
+            has_transmission: true,
+            ..blend
+        };
+        assert_eq!(blend.pipeline_key(), transmission.pipeline_key());
+        let frame_indices = [6, 2, 9, 1];
+        let ordered = || {
+            [blend, transmission, transmission, blend]
+                .into_iter()
+                .zip(frame_indices)
+                .map(|(draw, frame_index)| IndirectDraw {
+                    draw,
+                    frame_index,
+                    group: 0,
+                    front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+                })
+        };
+        let mut indirect = IndirectDraws::default();
+        let limit = std::num::NonZeroU32::new(4).unwrap();
+        indirect.build(ordered(), limit, true);
+        let batches: Vec<_> = indirect
+            .batches
+            .iter()
+            .map(|batch| (batch.offset, batch.count, batch.samples_snapshot))
+            .collect();
+        assert_eq!(batches, [(0, 1, false), (20, 2, true), (60, 1, false)]);
+        assert!(indirect.commands.iter().map(|command| command.first_instance).eq(frame_indices));
+
+        indirect.build(ordered(), limit, false);
+        assert_eq!(indirect.counts(), (4, 1, 0));
+        assert!(!indirect.batches[0].samples_snapshot);
     }
 
     #[test]
