@@ -57,9 +57,7 @@ impl AssetLoads {
         }
     }
 
-    pub(crate) fn poll(
-        &mut self, image_policy: GltfImagePolicy, allow_environment: bool, show_indicator: bool,
-    ) -> Option<(PathBuf, Result<DecodedAsset, String>)> {
+    pub(crate) fn poll(&mut self, image_policy: GltfImagePolicy, show_indicator: bool) -> Option<(PathBuf, Result<DecodedAsset, String>)> {
         if let Some(load) = &self.active {
             // Present the indicator before uploading, even if decoding finishes in one frame.
             if load.indicator != LoadingIndicator::Presented || !load.worker.is_finished() {
@@ -75,9 +73,6 @@ impl AssetLoads {
 
         let path = self.queue.pop_front()?;
         let kind = match AssetKind::from_path(&path) {
-            Some(AssetKind::Environment) if !allow_environment => {
-                return Some((path, Err("Environment lighting is disabled by --no-environment.".to_owned())));
-            }
             Some(kind) => kind,
             None => return Some((path, Err("Choose a .gltf, .glb, .exr, or .hdr file.".to_owned()))),
         };
@@ -162,16 +157,16 @@ mod tests {
         let invalid_model = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/invalid-index.gltf");
         loads.enqueue(invalid_model.clone());
         let policy = GltfImagePolicy::Fallback;
-        assert!(loads.poll(policy, true, true).is_none());
+        assert!(loads.poll(policy, true).is_none());
         while !loads.active.as_ref().unwrap().worker.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         loads.frame_presented();
-        assert!(loads.poll(policy, true, true).is_none());
+        assert!(loads.poll(policy, true).is_none());
         loads.indicator_built();
-        assert!(loads.poll(policy, true, true).is_none());
+        assert!(loads.poll(policy, true).is_none());
         loads.frame_presented();
-        let (path, result) = loads.poll(policy, true, true).unwrap();
+        let (path, result) = loads.poll(policy, true).unwrap();
         assert_eq!(path, invalid_model);
         assert!(result.is_err());
         assert!(loads.loading_path().is_none());

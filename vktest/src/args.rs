@@ -18,10 +18,16 @@ pub(crate) struct Arguments {
     pub skybox: Option<PathBuf>,
     #[arg(long, help = "Max skybox size for IBL (default: 1024, 0 = unlimited)")]
     pub skybox_size: Option<u32>,
-    #[arg(long, conflicts_with_all = ["skybox", "skybox_size"], help = "Render without HDR environment lighting")]
-    pub no_environment: bool,
-    #[arg(long, help = "Start with a solid background")]
-    pub solid_background: bool,
+    #[arg(
+        long,
+        value_name = "RRGGBB",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "808080",
+        value_parser = parse_srgb,
+        help = "Use a solid sRGB background (default 808080) and matching lighting unless a skybox is supplied"
+    )]
+    pub solid_background: Option<[u8; 3]>,
     #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_window_size, help = "Initial window size in physical pixels")]
     pub window_size: Option<PhysicalSize<u32>>,
     #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa, help = "MSAA samples (1 disables multisampling)")]
@@ -156,6 +162,16 @@ fn parse_msaa(value: &str) -> Result<u32, &'static str> {
         return Err(ERROR);
     }
     Ok(samples)
+}
+
+fn parse_srgb(value: &str) -> Result<[u8; 3], &'static str> {
+    const ERROR: &str = "expected six hexadecimal RGB digits, for example 708090";
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return Err(ERROR);
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).map_err(|_| ERROR)?.to_be_bytes();
+    Ok([r, g, b])
 }
 
 fn parse_vec3(value: &str) -> Result<Vec3, &'static str> {

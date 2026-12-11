@@ -21,16 +21,14 @@ impl FilePicker {
         }
     }
 
-    pub(crate) fn open(&mut self, window: &Window, allow_environment: bool) {
+    pub(crate) fn open(&mut self, window: &Window) {
         if self.dialog.is_some() {
             return;
         }
-        let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open scene assets");
-        let dialog = if allow_environment {
-            dialog.add_filter("Models and skyboxes", &["gltf", "glb", "exr", "hdr", "GLTF", "GLB", "EXR", "HDR"])
-        } else {
-            dialog.add_filter("Models", &["gltf", "glb", "GLTF", "GLB"])
-        };
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .set_title("Open scene assets")
+            .add_filter("Models and skyboxes", &["gltf", "glb", "exr", "hdr", "GLTF", "GLB", "EXR", "HDR"]);
         self.dialog = Some(Box::pin(dialog.pick_files()));
         self.waker.wake_by_ref();
     }

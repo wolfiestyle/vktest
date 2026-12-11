@@ -220,14 +220,10 @@ fn initialize_renderer<'a>(
     if let Some(size) = args.skybox_size {
         environment_options.max_size = (size != 0).then_some(size);
     }
-    let mut environment = args
-        .skybox
-        .as_deref()
-        .map(|path| renderer.load_environment(path, environment_options))
-        .transpose()?;
-    if environment.is_none() && !args.no_environment {
-        environment = create_default_environment(&mut renderer, environment_options);
-    }
+    let mut environment = match args.skybox.as_deref() {
+        Some(path) => Some(renderer.load_environment(path, environment_options)?),
+        None => create_default_environment(&mut renderer, environment_options, args.solid_background),
+    };
     let mut gui = (!args.no_gui)
         .then(|| Gui::new(&window, renderer.device(), camera.projection, camera_index, lights.len()))
         .transpose()?;
@@ -341,7 +337,7 @@ fn initialize_renderer<'a>(
                 return;
             }
 
-            if let Some((path, decoded)) = asset_loads.poll(image_policy, !args.no_environment, gui.is_some()) {
+            if let Some((path, decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
                 let result = match decoded {
                     Ok(DecodedAsset::Model(data)) => match upload_loaded_model(&mut renderer, &data) {
                         Ok(loaded) => {
@@ -356,8 +352,8 @@ fn initialize_renderer<'a>(
                             cur_scene = loaded.scene;
                             camera = loaded.camera;
                             lights = loaded.lights;
-                            if environment.is_none() && !args.no_environment {
-                                environment = create_default_environment(&mut renderer, environment_options);
+                            if environment.is_none() {
+                                environment = create_default_environment(&mut renderer, environment_options, args.solid_background);
                             }
                             let scene = renderer.scene(cur_scene).unwrap();
                             let bounds = scene.visible_bounds();
@@ -432,7 +428,7 @@ fn initialize_renderer<'a>(
             );
             should_exit |= output.should_exit;
             if output.open_files {
-                file_picker.open(&window, !args.no_environment);
+                file_picker.open(&window);
             }
             if output.loading_indicator_visible {
                 asset_loads.indicator_built();
@@ -470,13 +466,21 @@ fn upload_loaded_model(renderer: &mut SceneRenderer, data: &ModelData) -> Vulkan
     })
 }
 
-fn create_default_environment(renderer: &mut SceneRenderer, options: EnvironmentOptions) -> Option<EnvironmentId> {
+fn create_default_environment(
+    renderer: &mut SceneRenderer, options: EnvironmentOptions, solid_color: Option<[u8; 3]>,
+) -> Option<EnvironmentId> {
     const DEFAULT_FACE_SIZE: u32 = 256;
-    let face_size = options.max_size.unwrap_or(DEFAULT_FACE_SIZE).min(DEFAULT_FACE_SIZE);
-    match renderer.create_procedural_environment(face_size, ProceduralSky::default()) {
+    let result = match solid_color {
+        Some(srgb) => renderer.create_uniform_environment(srgb),
+        None => {
+            let face_size = options.max_size.unwrap_or(DEFAULT_FACE_SIZE).min(DEFAULT_FACE_SIZE);
+            renderer.create_procedural_environment(face_size, ProceduralSky::default())
+        }
+    };
+    match result {
         Ok(environment) => Some(environment),
         Err(error) => {
-            tracing::warn!(%error, "Could not generate the default sky");
+            tracing::warn!(%error, "Could not generate the default environment");
             None
         }
     }
@@ -495,22 +499,30 @@ mod tests {
         assert_eq!(args.model, None);
         assert_eq!(args.skybox, None);
         assert_eq!(args.skybox_size, None);
-        assert!(!args.no_environment);
-        assert!(!args.solid_background);
+        assert_eq!(args.solid_background, None);
     }
 
     #[test]
-    fn solid_background_can_use_hdr_lighting_or_run_without_it() {
-        let lit = Arguments::try_parse_from(["vktest", "--solid-background", "--skybox", "studio.exr"]).unwrap();
-        assert!(lit.solid_background);
-        assert!(!lit.no_environment);
+    fn solid_background_accepts_a_default_or_explicit_color_alongside_a_skybox() {
+        for (flag, expected) in [
+            ("--solid-background", [0x80; 3]),
+            ("--solid-background=708090", [0x70, 0x80, 0x90]),
+            ("--solid-background=#F0a023", [0xf0, 0xa0, 0x23]),
+            ("--solid-background=000000", [0; 3]),
+        ] {
+            let args = Arguments::try_parse_from(["vktest", flag, "--skybox", "studio.exr"]).unwrap();
+            assert_eq!(args.solid_background, Some(expected));
+            assert_eq!(args.skybox.as_deref(), Some(Path::new("studio.exr")));
+        }
+    }
 
-        let unlit_environment = Arguments::try_parse_from(["vktest", "--no-environment"]).unwrap();
-        assert!(unlit_environment.no_environment);
-        let conflict = Arguments::try_parse_from(["vktest", "--no-environment", "--skybox", "studio.exr"])
-            .err()
-            .unwrap();
-        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
+    #[test]
+    fn rejects_invalid_solid_background_colors() {
+        for color in ["", "abc", "12345678", "12345g", "+12345", "１２３", "0.1,0.2,1.0"] {
+            let option = format!("--solid-background={color}");
+            let error = Arguments::try_parse_from(["vktest", &option]).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{option}");
+        }
     }
 
     #[test]

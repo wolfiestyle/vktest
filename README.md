@@ -13,9 +13,11 @@ for opaque and masked geometry.
 
 Run `cargo run -p vktest` to open an empty scene with a generated daylight sky.
 Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR
-skybox. Either option can be used on its own. Use the Background controls or
-`--solid-background` to keep the environment lighting with a solid background. Use
-`--no-environment` to use only the scene's own lights.
+skybox. Either option can be used on its own. Use `--solid-background` for a
+neutral gray backdrop and matching uniform lighting, or set a six-digit sRGB
+color with `--solid-background=708090`. An explicit `--skybox` supplies the
+lighting when used with a solid backdrop. The Background controls in the GUI
+change the backdrop while keeping the current environment lighting.
 
 On macOS, Windows, and Linux/X11, drop a `.gltf` or `.glb` file anywhere in
 the window to replace the model, or drop an `.exr` or `.hdr` file to replace the
@@ -67,7 +69,7 @@ cargo run -p vktest -- -m /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.
 ```
 
 Use `--skybox` to pin the HDR file and `--skybox-size` to fix its maximum IBL
-resolution. `--no-environment` disables HDR lighting. Add `--frame-limit 600`
+resolution. Add `--frame-limit 600`
 to exit after 600 successful presentations. See `vktest --help` for all options.
 
 Failed glTF images are reported once per image during model loading. A failed
@@ -89,7 +91,7 @@ RUST_LOG=info,vkengine::frame_performance=trace \
   cargo run -p vktest --profile release-prof -- \
   -m /tmp/mesh-batches.gltf --camera-position=0,0,4 --camera-target=0,0,0 \
   --camera-fov 50 --lock-camera --window-size 640x400 --msaa 1 --vsync off \
-  --no-gui --no-environment --solid-background --no-hdr-composite --frame-limit 3000
+  --no-gui --solid-background --no-hdr-composite --frame-limit 3000
 ```
 
 Run both files with the same settings and compare CPU preparation time, GPU

@@ -521,6 +521,14 @@ impl SceneRenderer {
         self.create_environment_from_cubemap(cubemap)
     }
 
+    /// Create a uniform environment from an sRGB color and bake its lighting maps.
+    pub fn create_uniform_environment(&mut self, srgb: [u8; 3]) -> VulkanResult<EnvironmentId> {
+        let [r, g, b] = srgb;
+        let texel = [r, g, b, 255];
+        let cubemap = self.engine.create_cubemap(1, 1, CubeData::from_array([&texel; 6]))?;
+        self.create_environment_from_cubemap(cubemap)
+    }
+
     /// Use an uploaded cubemap as the skybox and bake its lighting maps.
     ///
     /// The cubemap must belong to this renderer's device and be in a shader-readable

@@ -425,10 +425,10 @@ pub(crate) struct BackgroundControls {
 }
 
 impl BackgroundControls {
-    pub(crate) fn new(solid_background: bool) -> Self {
+    pub(crate) fn new(solid_color: Option<[u8; 3]>) -> Self {
         Self {
-            solid_background,
-            clear_rgb: [0.02; 3],
+            solid_background: solid_color.is_some(),
+            clear_rgb: solid_color.map_or([0.02; 3], |rgb| rgb.map(egui::ecolor::linear_f32_from_gamma_u8)),
             debug_mode: DebugMode::None,
             skybox_lod: 0.0,
         }
