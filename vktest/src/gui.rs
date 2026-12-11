@@ -1,5 +1,6 @@
 use crate::axis_gizmo;
 use crate::navigation::{CameraMode, Navigation};
+use crate::preferences::{GraphicsPreferences, InputPreferences, MOUSE_SENSITIVITY_RANGE, Preferences, supported_msaa};
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ const TOAST_FADE: Duration = Duration::from_millis(750);
 pub(crate) struct Gui {
     overlay: EguiOverlay,
     open: bool,
+    settings_open: bool,
     camera_index: usize,
     clip_planes: ClipPlaneInputs,
     num_lights: usize,
@@ -28,6 +30,8 @@ pub(crate) struct GuiFrame<'a> {
     pub model: Option<ModelId>,
     pub cur_scene: &'a mut SceneId,
     pub settings: &'a mut RenderSettings,
+    pub preferences: &'a mut Preferences,
+    pub preferences_message: Option<&'a str>,
     pub camera: &'a mut Camera,
     pub navigation: &'a mut Navigation,
     pub lock_camera: bool,
@@ -51,6 +55,7 @@ impl Gui {
         Ok(Self {
             overlay: EguiOverlay::new(window, device)?,
             open: true,
+            settings_open: false,
             camera_index,
             clip_planes: ClipPlaneInputs::new(projection),
             num_lights,
@@ -110,6 +115,8 @@ impl Gui {
             model,
             cur_scene,
             settings,
+            preferences,
+            preferences_message,
             camera,
             navigation,
             lock_camera,
@@ -128,6 +135,7 @@ impl Gui {
         let Self {
             overlay,
             open,
+            settings_open,
             camera_index,
             clip_planes,
             num_lights,
@@ -153,15 +161,6 @@ impl Gui {
                 .vscroll(true)
                 .show(ui.ctx(), |ui| {
                     show_stats(ui, renderer, *cur_scene, timings);
-                    ui.add_space(10.0);
-                    egui::ComboBox::from_label("MSAA")
-                        .selected_text(format!("{}x", settings.msaa_samples))
-                        .show_ui(ui, |ui| {
-                            for samples in renderer.supported_msaa_samples() {
-                                ui.selectable_value(&mut settings.msaa_samples, samples, format!("{samples}x"));
-                            }
-                        });
-                    ui.checkbox(&mut settings.vsync, "VSync");
                     ui.add_space(10.0);
                     if let Some(model) = model {
                         let previous_scene = *cur_scene;
@@ -279,12 +278,82 @@ impl Gui {
                     background.show(ui, has_environment);
                     ui.horizontal(|ui| {
                         output.open_files |= ui.button("Open files…").clicked();
+                        if ui.button("Settings…").clicked() {
+                            *settings_open = true;
+                        }
                         output.should_exit |= ui.button("Exit").clicked();
                     });
                 });
+            if *open && *settings_open {
+                egui::Window::new("Settings")
+                    .open(settings_open)
+                    .default_pos([350.0, 24.0])
+                    .show(ctx, |ui| {
+                        show_settings(ui, renderer, settings, preferences, preferences_message);
+                    });
+            }
             axis_gizmo::show(ctx, camera, navigation, *open, lock_camera);
         });
         output
+    }
+}
+
+fn show_settings(
+    ui: &mut egui::Ui, renderer: &SceneRenderer, settings: &mut RenderSettings, preferences: &mut Preferences, message: Option<&str>,
+) {
+    ui.set_min_width(260.0);
+    ui.group(|ui| {
+        ui.heading("Input");
+        ui.add(
+            egui::Slider::new(&mut preferences.input.mouse_sensitivity, MOUSE_SENSITIVITY_RANGE)
+                .logarithmic(true)
+                .max_decimals(3)
+                .text("Mouse sensitivity"),
+        )
+        .on_hover_text("Degrees of rotation per unit of mouse motion");
+        if ui.button("Restore defaults").clicked() {
+            preferences.input = InputPreferences::default();
+        }
+    });
+    ui.add_space(8.0);
+    ui.push_id("graphics", |ui| {
+        ui.group(|ui| {
+            ui.heading("Graphics");
+            egui::ComboBox::from_label("MSAA")
+                .selected_text(format!("{}×", settings.msaa_samples))
+                .show_ui(ui, |ui| {
+                    for samples in renderer.supported_msaa_samples() {
+                        if ui
+                            .selectable_label(settings.msaa_samples == samples, format!("{samples}×"))
+                            .clicked()
+                        {
+                            settings.msaa_samples = samples;
+                            preferences.graphics.msaa_samples = Some(samples);
+                        }
+                    }
+                });
+            let preferred = preferences.graphics.render_settings();
+            if settings.msaa_samples != preferred.msaa_samples {
+                ui.small(format!("Preferred MSAA is {}×", preferred.msaa_samples));
+            }
+            if ui.checkbox(&mut settings.vsync, "VSync").changed() {
+                preferences.graphics.vsync = Some(settings.vsync);
+            } else if settings.vsync != preferred.vsync {
+                ui.small(if preferred.vsync {
+                    "Preferred VSync is on"
+                } else {
+                    "Preferred VSync is off"
+                });
+            }
+            if ui.button("Restore defaults").clicked() {
+                preferences.graphics = GraphicsPreferences::default();
+                *settings = preferences.graphics.render_settings();
+                settings.msaa_samples = supported_msaa(settings.msaa_samples, renderer.supported_msaa_samples());
+            }
+        });
+    });
+    if let Some(message) = message {
+        ui.label(message);
     }
 }
 

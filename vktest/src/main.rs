@@ -5,6 +5,7 @@ mod file_picker;
 mod gui;
 mod logging;
 mod navigation;
+mod preferences;
 
 use args::{Arguments, Placement};
 use asset_loading::{AssetLoads, DecodedAsset, load_model};
@@ -13,6 +14,7 @@ use file_picker::FilePicker;
 use glam::Affine3A;
 use gui::{BackgroundControls, Gui, GuiFrame};
 use navigation::Navigation;
+use preferences::{PreferenceStore, supported_msaa};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -101,6 +103,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         Event::LoopExiting => {
+            if let Some(handle_event) = &mut handle_event {
+                handle_event(Event::LoopExiting, elwt, &mut error);
+            }
             // Drop the renderer and window while winit can still handle AppKit events.
             handle_event = None;
         }
@@ -127,13 +132,26 @@ fn initialize_renderer<'a>(
         )?,
     );
 
-    let mut settings = args.render_settings();
-    let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), settings)?;
+    let mut preferences = PreferenceStore::load();
+    let mut settings = args.render_settings(preferences.preferences().graphics.render_settings());
+    // Explicit CLI sample counts keep the renderer's strict validation. For saved
+    // preferences and defaults, query the active render path before choosing samples.
+    let mut startup_settings = settings;
+    startup_settings.msaa_samples = args.msaa.unwrap_or(1);
+    let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), startup_settings)?;
     renderer.set_transparent_indirect_draws(!args.direct_transparency);
     if args.no_hdr_composite {
         renderer.set_hdr_compositing(false)?;
     } else if args.hdr_composite {
         renderer.set_hdr_compositing(true)?;
+    }
+    if args.msaa.is_none() {
+        let samples = supported_msaa(settings.msaa_samples, renderer.supported_msaa_samples());
+        if samples != settings.msaa_samples {
+            tracing::info!(requested = settings.msaa_samples, samples, "Using a supported MSAA sample count");
+            settings.msaa_samples = samples;
+        }
+        renderer.set_settings(settings)?;
     }
     let (mut model, mut cur_scene, backing_model) = if let Some((path, data)) = primary_model {
         let model = renderer.upload_model(&data).map_err(|source| ModelFileError {
@@ -188,6 +206,7 @@ fn initialize_renderer<'a>(
     let mut camera = args.configure_camera(initial_camera)?;
     let bounds = scene.visible_bounds();
     let mut navigation = Navigation::default();
+    navigation.set_mouse_sensitivity(preferences.preferences().input.mouse_sensitivity);
     navigation.load_view(&camera, bounds);
     if scene.cameras.is_empty()
         && !args.has_camera_pose()
@@ -306,7 +325,9 @@ fn initialize_renderer<'a>(
             }
         }
         Event::DeviceEvent { event, .. } if !args.lock_camera => navigation.handle_device_event(&event),
+        Event::LoopExiting => preferences.flush(),
         Event::AboutToWait => {
+            preferences.save_if_due();
             if should_exit {
                 elwt.exit();
                 return;
@@ -390,6 +411,7 @@ fn initialize_renderer<'a>(
                 return;
             };
 
+            let mut edited_preferences = preferences.preferences();
             let output = gui.run(
                 &window,
                 GuiFrame {
@@ -397,6 +419,8 @@ fn initialize_renderer<'a>(
                     model,
                     cur_scene: &mut cur_scene,
                     settings: &mut settings,
+                    preferences: &mut edited_preferences,
+                    preferences_message: preferences.message(),
                     camera: &mut camera,
                     navigation: &mut navigation,
                     lock_camera: args.lock_camera,
@@ -418,6 +442,8 @@ fn initialize_renderer<'a>(
                 elwt.exit();
                 return;
             }
+            navigation.set_mouse_sensitivity(edited_preferences.input.mouse_sensitivity);
+            preferences.update(edited_preferences);
 
             window.request_redraw();
         }

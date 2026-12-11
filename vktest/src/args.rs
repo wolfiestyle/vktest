@@ -25,7 +25,7 @@ pub(crate) struct Arguments {
     #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_window_size, help = "Initial window size in physical pixels")]
     pub window_size: Option<PhysicalSize<u32>>,
     #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa, help = "MSAA samples (1 disables multisampling)")]
-    msaa: Option<u32>,
+    pub msaa: Option<u32>,
     #[arg(long, value_enum, help = "Set VSync at startup")]
     vsync: Option<Toggle>,
     #[arg(long, help = "Disable the egui overlay for the run")]
@@ -87,8 +87,7 @@ impl Arguments {
             .collect()
     }
 
-    pub fn render_settings(&self) -> RenderSettings {
-        let mut settings = RenderSettings::default();
+    pub fn render_settings(&self, mut settings: RenderSettings) -> RenderSettings {
         if let Some(msaa) = self.msaa {
             settings.msaa_samples = msaa;
         }
@@ -268,7 +267,10 @@ mod tests {
 
         assert_eq!(args.window_size, Some(PhysicalSize::new(1920, 1080)));
         assert_eq!(
-            args.render_settings(),
+            args.render_settings(RenderSettings {
+                msaa_samples: 8,
+                vsync: true
+            }),
             RenderSettings {
                 msaa_samples: 1,
                 vsync: false

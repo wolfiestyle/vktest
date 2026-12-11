@@ -84,6 +84,10 @@ impl Navigation {
         }
     }
 
+    pub(crate) fn set_mouse_sensitivity(&mut self, sensitivity: f32) {
+        self.controller.sensitivity = sensitivity;
+    }
+
     /// Adopt the selected camera's pose and projection exactly.
     pub(crate) fn load_view(&mut self, camera: &Camera, bounds: Option<Aabb>) {
         self.seed_pivot(camera, bounds);
@@ -331,8 +335,10 @@ impl Navigation {
 
     fn clear_input(&mut self) {
         let speed = self.controller.speed;
+        let sensitivity = self.controller.sensitivity;
         self.controller = CameraController::default();
         self.controller.speed = speed;
+        self.controller.sensitivity = sensitivity;
         self.input = CameraInput::default();
         self.panning = false;
         self.look = Vec2::ZERO;
@@ -416,6 +422,27 @@ mod tests {
             },
             true,
         );
+    }
+
+    #[test]
+    fn mouse_sensitivity_applies_in_all_modes_after_input_resets() {
+        let mut navigation = Navigation::default();
+        navigation.set_mouse_sensitivity(0.25);
+        for mode in CameraMode::ALL {
+            let mut camera = Camera {
+                rotation: Quat::IDENTITY,
+                ..Camera::default()
+            };
+            navigation.load_view(&camera, None);
+            navigation.switch_mode(&mut camera, mode, None, VIEWPORT);
+            navigation.handle_window_event(&WindowEvent::Focused(false), false);
+            drag(&mut navigation, MouseButton::Left, (120.0, 0.0));
+            navigation.update(&mut camera, 0.0, VIEWPORT);
+            assert!(
+                camera.rotation.dot(Quat::from_rotation_y(-30.0_f32.to_radians())).abs() > 0.99999,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

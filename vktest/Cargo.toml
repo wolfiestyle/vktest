@@ -14,8 +14,12 @@ vkengine = { path = "../vkengine", features = ["winit", "gltf"] }
 vkengine-egui = { path = "../vkengine-egui" }
 winit = { workspace = true, features = ["rwh_06"] }
 clap = { workspace = true, features = ["derive"] }
+dirs = "5.0.1"
 glam = { workspace = true }
 rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3.23.0"
 thiserror = { workspace = true }
+toml = "0.8.23"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
