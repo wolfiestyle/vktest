@@ -69,15 +69,7 @@ impl Camera {
     }
 
     pub fn fly_up(&mut self, dist: f32) {
-        self.position += Vec3::Y * dist;
-    }
-
-    pub fn walk_forward(&mut self, dist: f32, ground: Vec3) {
-        self.position += (self.rotation * Vec3::X).cross(ground).normalize() * dist;
-    }
-
-    pub fn walk_right(&mut self, dist: f32) {
-        self.position += self.rotation * Vec3::X * dist;
+        self.position += self.rotation * Vec3::Y * dist;
     }
 
     pub fn set_rotation(&mut self, pitch: f32, yaw: f32, roll: f32) {
@@ -154,121 +146,74 @@ impl Default for Camera {
     }
 }
 
-//FIXME: needs to account for simultaneous opposite movements and order of actions
+/// Controls a camera using its local axes for rotation and translation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraController {
     pub speed: f32,
-    pub flying: bool,
     pub forward_speed: f32,
     pub right_speed: f32,
     pub up_speed: f32,
     pub mouse_look: bool,
+    /// Degrees of rotation per unit of mouse motion.
     pub sensitivity: f32,
-    pub yaw: f32,
-    pub pitch: f32,
-    pub roll: f32,
+    /// Degrees of roll per second while a roll key is held.
+    pub roll_speed: f32,
+    roll_direction: f32,
+    pending_rotation: Quat,
 }
 
-impl CameraController {
-    pub fn new(camera: &Camera) -> Self {
-        let (y, x, z) = camera.rotation.to_euler(EulerRot::YXZ);
+impl Default for CameraController {
+    fn default() -> Self {
         Self {
             speed: 1.0,
-            flying: false,
             forward_speed: 0.0,
             right_speed: 0.0,
             up_speed: 0.0,
             mouse_look: false,
             sensitivity: 0.1,
-            yaw: y.to_degrees(),
-            pitch: x.to_degrees(),
-            roll: z.to_degrees(),
+            roll_speed: 90.0,
+            roll_direction: 0.0,
+            pending_rotation: Quat::IDENTITY,
+        }
+    }
+}
+
+impl CameraController {
+    /// Queue a relative roll in degrees around the camera's local Z axis.
+    pub fn roll_by(&mut self, degrees: f32) {
+        self.pending_rotation *= Quat::from_rotation_z(degrees.to_radians());
+    }
+
+    /// Queue a one-time roll that aligns the view with the horizon when it is defined.
+    pub fn reset_roll(&mut self, camera: &Camera) {
+        let rotation = camera.rotation * self.pending_rotation;
+        let up = rotation.conjugate() * Vec3::Y;
+        // World up projects to a point when the camera looks straight up or down.
+        if up.truncate().length_squared() > 1e-8 {
+            let correction = (-up.x).atan2(up.y);
+            self.pending_rotation *= Quat::from_rotation_z(correction);
         }
     }
 
-    pub fn update_camera(&self, camera: &mut Camera, dt: f32) {
-        if self.forward_speed != 0.0 {
-            if self.flying {
-                camera.fly_forward(self.forward_speed * dt);
-            } else {
-                camera.walk_forward(self.forward_speed * dt, Vec3::Y);
-            }
+    pub fn update_camera(&mut self, camera: &mut Camera, dt: f32) {
+        self.roll_by(self.roll_direction * self.roll_speed * dt);
+        let rotation = std::mem::replace(&mut self.pending_rotation, Quat::IDENTITY);
+        if rotation != Quat::IDENTITY {
+            camera.rotation = (camera.rotation * rotation).normalize();
         }
-        if self.right_speed != 0.0 {
-            camera.walk_right(self.right_speed * dt);
-        }
-        if self.up_speed != 0.0 {
-            camera.fly_up(self.up_speed * dt);
-        }
-        camera.set_rotation(self.pitch.to_radians(), self.yaw.to_radians(), self.roll.to_radians());
-    }
-
-    #[cfg(feature = "winit")]
-    #[rustfmt::skip]
-    pub fn update_from_window_event(&mut self, event: &WindowEvent) {
-        use winit::event::{ElementState::*, KeyEvent, MouseButton::*};
-        use winit::keyboard::{PhysicalKey, KeyCode::*};
-
-        match event {
-            WindowEvent::KeyboardInput { event: KeyEvent { state, physical_key: PhysicalKey::Code(keycode), .. }, .. } => match (state, keycode) {
-                (Pressed, KeyW) => {
-                    self.forward_speed = -self.speed;
-                }
-                (Pressed, KeyS) => {
-                    self.forward_speed = self.speed;
-                }
-                (Released, KeyW | KeyS) => {
-                    self.forward_speed = 0.0;
-                }
-                (Pressed, KeyA) => {
-                    self.right_speed = -self.speed;
-                }
-                (Pressed, KeyD) => {
-                    self.right_speed = self.speed;
-                }
-                (Released, KeyA | KeyD) => {
-                    self.right_speed = 0.0;
-                }
-                (Pressed, Space) => {
-                    self.up_speed = self.speed;
-                }
-                (Pressed, KeyC) => {
-                    self.up_speed = -self.speed;
-                }
-                (Released, Space | KeyC) => {
-                    self.up_speed = 0.0;
-                }
-                (Released, KeyF) => {
-                    self.flying = !self.flying;
-                }
-                _ => (),
-            }
-            WindowEvent::MouseInput { state: Pressed, button: Left, .. } => {
-                self.mouse_look = true;
-            }
-            WindowEvent::MouseInput { state: Released, button: Left, .. } => {
-                self.mouse_look = false;
-            }
-            WindowEvent::Focused(false) => {
-                self.forward_speed = 0.0;
-                self.right_speed = 0.0;
-                self.up_speed = 0.0;
-                self.mouse_look = false;
-            }
-            _ => (),
-        }
+        let velocity = Vec3::new(self.right_speed, self.up_speed, self.forward_speed);
+        camera.position += camera.rotation * (velocity * dt);
     }
 
     #[cfg(feature = "winit")]
     pub fn update_from_device_event(&mut self, event: &DeviceEvent) {
-        match event {
-            &DeviceEvent::MouseMotion { delta: (dx, dy) } if self.mouse_look => {
-                let yaw = self.yaw - dx as f32 * self.sensitivity;
-                let pitch = self.pitch - dy as f32 * self.sensitivity;
-                self.yaw = yaw % 360.0;
-                self.pitch = pitch.clamp(-89.0, 89.0);
-            }
-            _ => (),
+        if let &DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.mouse_look
+        {
+            let pitch = (-dy as f32 * self.sensitivity).to_radians();
+            let yaw = (-dx as f32 * self.sensitivity).to_radians();
+            // Compose in input order, with each turn relative to the preceding one.
+            self.pending_rotation *= Quat::from_scaled_axis(Vec3::new(pitch, yaw, 0.0));
         }
     }
 }
@@ -297,30 +242,44 @@ impl CameraInput {
                 is_synthetic: false,
                 ..
             } => {
-                if self.route_key(*key, *state, *repeat, consumed) {
-                    controller.update_from_window_event(event);
-                }
+                self.handle_key(controller, *key, *state, *repeat, consumed);
             }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } if !consumed || *state == ElementState::Released => {
-                controller.update_from_window_event(event);
+                controller.mouse_look = *state == ElementState::Pressed;
             }
             WindowEvent::Focused(false) => {
                 self.held_keys.clear();
-                controller.update_from_window_event(event);
+                self.update_key_controls(controller);
+                controller.mouse_look = false;
+                controller.pending_rotation = Quat::IDENTITY;
             }
             _ => (),
         }
     }
 
-    fn route_key(&mut self, key: KeyCode, state: ElementState, repeat: bool, consumed: bool) -> bool {
-        match state {
+    fn update_key_controls(&self, controller: &mut CameraController) {
+        use KeyCode::*;
+
+        let held = |key| f32::from(u8::from(self.held_keys.contains(&key)));
+        let axis = |positive, negative| held(positive) - held(negative);
+        controller.forward_speed = axis(KeyS, KeyW) * controller.speed;
+        controller.right_speed = axis(KeyD, KeyA) * controller.speed;
+        controller.up_speed = axis(Space, KeyC) * controller.speed;
+        controller.roll_direction = axis(KeyQ, KeyE);
+    }
+
+    fn handle_key(&mut self, controller: &mut CameraController, key: KeyCode, state: ElementState, repeat: bool, consumed: bool) {
+        let changed = match state {
             ElementState::Pressed => !consumed && !repeat && self.held_keys.insert(key),
             // egui can take keyboard focus while a camera key is held.
             ElementState::Released => self.held_keys.remove(&key),
+        };
+        if changed {
+            self.update_key_controls(controller);
         }
     }
 }
@@ -496,108 +455,184 @@ mod tests {
     }
 
     #[test]
-    fn walking_stays_level_while_flying_follows_the_camera_pitch() {
-        let start = Vec3::new(0.0, 3.0, 0.0);
-        let mut walking = Camera {
-            position: start,
+    fn translation_uses_all_three_local_axes() {
+        let mut camera = Camera {
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
             ..Camera::default()
         };
-        walking.set_rotation(30.0_f32.to_radians(), 0.0, 0.0);
-        let mut flying = walking;
-        let mut controller = CameraController::new(&walking);
+        let mut controller = CameraController::default();
         controller.forward_speed = -4.0;
+        controller.right_speed = 6.0;
+        controller.up_speed = 8.0;
+        controller.update_camera(&mut camera, 0.5);
+        assert!(camera.position.abs_diff_eq(Vec3::new(-4.0, 3.0, -2.0), EPSILON));
 
-        controller.update_camera(&mut walking, 0.5);
-        assert!(walking.position.abs_diff_eq(start + Vec3::new(0.0, 0.0, -2.0), EPSILON));
+        camera.rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        controller.update_camera(&mut camera, 0.5);
+        assert!(camera.position.abs_diff_eq(Vec3::new(-1.0, 5.0, 2.0), EPSILON));
+    }
 
-        controller.flying = true;
-        controller.update_camera(&mut flying, 0.5);
-        assert!(flying.position.abs_diff_eq(start + Vec3::new(0.0, 1.0, -3.0_f32.sqrt()), EPSILON));
+    #[test]
+    fn relative_roll_applies_once_to_the_current_pose() {
+        let initial = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let mut camera = Camera {
+            rotation: initial,
+            ..Camera::default()
+        };
+        let mut controller = CameraController::default();
+        controller.roll_by(90.0);
+        controller.update_camera(&mut camera, 0.0);
+        assert!((camera.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::Y, EPSILON));
+        assert!((camera.rotation * Vec3::Y).abs_diff_eq(Vec3::NEG_X, EPSILON));
+
+        let rolled = camera.rotation;
+        controller.update_camera(&mut camera, 1.0);
+        assert_eq!(camera.rotation, rolled);
+    }
+
+    #[test]
+    fn reset_roll_levels_the_view_without_changing_its_direction() {
+        let level = Quat::from_rotation_y(0.6) * Quat::from_rotation_x(-0.4);
+        let mut camera = Camera {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            rotation: level * Quat::from_rotation_z(2.0),
+            ..Camera::default()
+        };
+        let mut controller = CameraController::default();
+        let before = camera;
+        controller.roll_by(15.0);
+        controller.reset_roll(&camera);
+        controller.update_camera(&mut camera, 1.0);
+        assert!(camera.rotation.abs_diff_eq(level, EPSILON));
+        assert_eq!(camera.position, before.position);
+        assert!((camera.rotation * Vec3::NEG_Z).abs_diff_eq(before.rotation * Vec3::NEG_Z, EPSILON));
+    }
+
+    #[test]
+    fn reset_roll_leaves_vertical_views_alone() {
+        for pitch in [std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+            let mut camera = Camera {
+                rotation: Quat::from_rotation_x(pitch) * Quat::from_rotation_z(1.0),
+                ..Camera::default()
+            };
+            let mut controller = CameraController::default();
+            let before = camera.rotation;
+            controller.reset_roll(&camera);
+            controller.update_camera(&mut camera, 0.0);
+            assert_eq!(camera.rotation, before);
+        }
     }
 
     #[cfg(feature = "winit")]
     #[test]
-    fn camera_receives_only_releases_for_keys_it_accepted() {
+    fn camera_respects_key_capture_and_opposing_controls() {
         use ElementState::{Pressed, Released};
+        use KeyCode::{KeyE, KeyQ, KeyS, KeyW};
 
         let mut input = CameraInput::default();
-        assert!(input.route_key(KeyCode::KeyW, Pressed, false, false));
-        assert!(!input.route_key(KeyCode::KeyS, Pressed, false, true));
-        assert!(!input.route_key(KeyCode::KeyS, Pressed, true, false));
-        assert!(!input.route_key(KeyCode::KeyS, Released, false, false));
-        assert!(input.route_key(KeyCode::KeyW, Released, false, true));
-        assert!(!input.route_key(KeyCode::KeyW, Released, false, false));
+        let mut controller = CameraController::default();
+        input.handle_key(&mut controller, KeyW, Pressed, false, true);
+        input.handle_key(&mut controller, KeyW, Pressed, true, false);
+        assert_eq!(controller.forward_speed, 0.0);
+
+        input.handle_key(&mut controller, KeyW, Pressed, false, false);
+        assert_eq!(controller.forward_speed, -controller.speed);
+        input.handle_key(&mut controller, KeyS, Pressed, false, false);
+        assert_eq!(controller.forward_speed, 0.0);
+        input.handle_key(&mut controller, KeyW, Released, false, true);
+        assert_eq!(controller.forward_speed, controller.speed);
+
+        let mut camera = Camera::default();
+        input.handle_key(&mut controller, KeyQ, Pressed, false, false);
+        input.handle_key(&mut controller, KeyE, Pressed, false, false);
+        controller.update_camera(&mut camera, 0.5);
+        assert_eq!(camera.rotation, Quat::IDENTITY);
+        input.handle_key(&mut controller, KeyE, Released, false, true);
+        controller.update_camera(&mut camera, 0.5);
+        let expected = Quat::from_rotation_z(45.0_f32.to_radians());
+        assert!(camera.rotation.abs_diff_eq(expected, EPSILON));
     }
 
     #[cfg(feature = "winit")]
     #[test]
-    fn camera_mouse_look_ends_on_a_consumed_release() {
+    fn mouse_look_uses_only_an_accepted_drag_and_composes_motion_in_order() {
         use winit::event::DeviceId;
 
         let mut input = CameraInput::default();
-        let mut controller = CameraController::new(&Camera::default());
-        let left_button = |state| WindowEvent::MouseInput {
+        let mut controller = CameraController::default();
+        controller.sensitivity = 1.0;
+        let mut camera = Camera::default();
+        let button = |state| WindowEvent::MouseInput {
             device_id: DeviceId::dummy(),
             state,
             button: MouseButton::Left,
         };
+        let pitch = DeviceEvent::MouseMotion { delta: (0.0, -90.0) };
+        let yaw = DeviceEvent::MouseMotion { delta: (-30.0, 0.0) };
 
-        input.handle_window_event(&mut controller, &left_button(ElementState::Pressed), true);
-        assert!(!controller.mouse_look);
-        input.handle_window_event(&mut controller, &left_button(ElementState::Pressed), false);
-        assert!(controller.mouse_look);
-        input.handle_window_event(&mut controller, &left_button(ElementState::Released), true);
-        assert!(!controller.mouse_look);
+        input.handle_window_event(&mut controller, &button(ElementState::Pressed), true);
+        controller.update_from_device_event(&pitch);
+        controller.update_camera(&mut camera, 0.0);
+        assert_eq!(camera.rotation, Quat::IDENTITY);
+
+        input.handle_window_event(&mut controller, &button(ElementState::Pressed), false);
+        controller.update_from_device_event(&pitch);
+        controller.update_from_device_event(&yaw);
+        input.handle_window_event(&mut controller, &button(ElementState::Released), true);
+        controller.update_from_device_event(&pitch);
+        controller.update_camera(&mut camera, 0.0);
+        let expected = Quat::from_rotation_x(90.0_f32.to_radians()) * Quat::from_rotation_y(30.0_f32.to_radians());
+        assert!(camera.rotation.abs_diff_eq(expected, EPSILON));
     }
 
     #[cfg(feature = "winit")]
     #[test]
-    fn camera_clears_held_input_on_window_focus_loss() {
+    fn focus_loss_clears_movement_roll_and_pending_mouse_input() {
         let mut input = CameraInput::default();
-        let mut controller = CameraController::new(&Camera::default());
-        controller.forward_speed = 1.0;
-        controller.right_speed = 2.0;
-        controller.up_speed = 3.0;
+        let mut controller = CameraController::default();
+        let mut camera = Camera::default();
+        for key in [KeyCode::KeyW, KeyCode::KeyD, KeyCode::Space, KeyCode::KeyQ] {
+            input.handle_key(&mut controller, key, ElementState::Pressed, false, false);
+        }
         controller.mouse_look = true;
-        assert!(input.route_key(KeyCode::KeyF, ElementState::Pressed, false, false));
+        controller.update_from_device_event(&DeviceEvent::MouseMotion { delta: (-20.0, 10.0) });
 
         input.handle_window_event(&mut controller, &WindowEvent::Focused(false), true);
+        controller.update_camera(&mut camera, 1.0);
 
-        assert_eq!(
-            (controller.forward_speed, controller.right_speed, controller.up_speed),
-            (0.0, 0.0, 0.0)
-        );
+        assert_eq!(camera, Camera::default());
         assert!(!controller.mouse_look);
-        assert!(!input.route_key(KeyCode::KeyF, ElementState::Released, false, false));
+        assert!(input.held_keys.is_empty());
     }
 
     #[cfg(feature = "winit")]
     #[test]
-    fn mouse_look_responds_while_held_and_clamps_pitch() {
-        use winit::event::{DeviceId, ElementState, MouseButton};
+    fn steady_mouse_input_completes_full_loops_through_both_poles() {
+        for (bank, local_axis, delta) in [
+            (180.0_f32, Vec3::X, (0.0, -5.0)),
+            (90.0, Vec3::Y, (-5.0, 0.0)),
+            (90.0, Vec3::Y, (5.0, 0.0)),
+        ] {
+            let initial = Quat::from_rotation_z(bank.to_radians());
+            let mut camera = Camera {
+                rotation: initial,
+                ..Camera::default()
+            };
+            let mut controller = CameraController::default();
+            controller.mouse_look = true;
+            controller.sensitivity = 1.0;
+            let world_axis = initial * local_axis;
+            let step = (-(delta.0 + delta.1) as f32).to_radians();
 
-        let mut controller = CameraController::new(&Camera::default());
-        controller.sensitivity = 0.5;
-        let motion = DeviceEvent::MouseMotion { delta: (-30.0, -20.0) };
-        let left_button = |state| WindowEvent::MouseInput {
-            device_id: DeviceId::dummy(),
-            state,
-            button: MouseButton::Left,
-        };
-
-        controller.update_from_device_event(&motion);
-        assert_eq!((controller.yaw, controller.pitch), (0.0, 0.0));
-
-        controller.update_from_window_event(&left_button(ElementState::Pressed));
-        controller.update_from_device_event(&motion);
-        assert_eq!((controller.yaw, controller.pitch), (15.0, 10.0));
-        controller.update_from_device_event(&DeviceEvent::MouseMotion { delta: (0.0, -400.0) });
-        assert_eq!(controller.pitch, 89.0);
-        controller.update_from_device_event(&DeviceEvent::MouseMotion { delta: (0.0, 400.0) });
-        assert_eq!(controller.pitch, -89.0);
-
-        controller.update_from_window_event(&left_button(ElementState::Released));
-        controller.update_from_device_event(&motion);
-        assert_eq!((controller.yaw, controller.pitch), (15.0, -89.0));
+            for count in 1..=72 {
+                controller.update_from_device_event(&DeviceEvent::MouseMotion { delta });
+                controller.update_camera(&mut camera, 0.0);
+                let expected = initial * Quat::from_axis_angle(local_axis, step * count as f32);
+                assert!((camera.rotation * local_axis).abs_diff_eq(world_axis, EPSILON));
+                assert!((camera.rotation * Vec3::NEG_Z).abs_diff_eq(expected * Vec3::NEG_Z, EPSILON));
+                assert!(camera.rotation.is_normalized());
+            }
+            assert!((camera.rotation * Vec3::Y).abs_diff_eq(initial * Vec3::Y, EPSILON));
+        }
     }
 }

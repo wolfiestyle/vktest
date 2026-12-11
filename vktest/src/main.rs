@@ -183,7 +183,7 @@ fn initialize_renderer<'a>(
         initial_camera.set_rotation(0.0, 0.0, 0.0);
     }
     let mut camera = args.configure_camera(initial_camera)?;
-    let mut controller = CameraController::new(&camera);
+    let mut controller = CameraController::default();
     let mut lights = scene.lights.clone();
 
     let mut environment_options = EnvironmentOptions::default();
@@ -328,10 +328,7 @@ fn initialize_renderer<'a>(
                             if environment.is_none() && !args.no_environment {
                                 environment = create_default_environment(&mut renderer, environment_options);
                             }
-                            controller = CameraController {
-                                flying: controller.flying,
-                                ..CameraController::new(&camera)
-                            };
+                            controller = CameraController::default();
                             camera_input = CameraInput::default();
                             if let Some(gui) = &mut gui {
                                 gui.reset_scene_controls(&camera, lights.len());

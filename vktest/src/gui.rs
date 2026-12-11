@@ -190,10 +190,7 @@ impl Gui {
                                 .copied()
                                 .unwrap_or_else(|| renderer.initial_camera(*cur_scene).unwrap());
                             *clip_planes = ClipPlaneInputs::new(camera.projection);
-                            *controller = CameraController {
-                                flying: controller.flying,
-                                ..CameraController::new(camera)
-                            };
+                            *controller = CameraController::default();
                             *camera_input = CameraInput::default();
                         }
                     }
@@ -489,11 +486,13 @@ fn camera_controls(ui: &mut egui::Ui, camera: &mut Camera, controller: &mut Came
             ui.add(egui::DragValue::new(coord).speed(0.1).range(-10000.0..=10000.0));
         }
     });
-    ui.horizontal(|ui| {
-        ui.label("Roll");
-        ui.add(egui::DragValue::new(&mut controller.roll).range(-360.0..=360.0));
-        ui.checkbox(&mut controller.flying, "Flying");
-    });
+    if ui
+        .button("Reset roll")
+        .on_hover_text("Align the view with the horizon. Use Q/E to roll.")
+        .clicked()
+    {
+        controller.reset_roll(camera);
+    }
     match &mut camera.projection {
         CameraProjection::Perspective { fov, .. } => {
             ui.horizontal(|ui| {
