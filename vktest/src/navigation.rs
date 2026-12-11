@@ -1,4 +1,4 @@
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use vkengine::model::Aabb;
 use vkengine::{Camera, CameraController, CameraInput, CameraProjection};
 use winit::dpi::PhysicalSize;
@@ -30,7 +30,7 @@ impl CameraMode {
             Self::Orbit => "Left-drag to orbit, middle-drag to pan, scroll to zoom.",
             Self::FirstPerson => "Left-drag to look, WASD to move, Space/C to move vertically.",
             Self::FreeFlight => "Left-drag to look, WASD and Space/C to move, Q/E to roll.",
-            Self::Orthographic => "Left-drag to orbit, middle-drag to pan, scroll to zoom. Use the buttons to snap rotation.",
+            Self::Orthographic => "Left-drag to orbit, middle-drag to pan, scroll to zoom. Right-click an axis label for 45° steps.",
         }
     }
 }
@@ -177,13 +177,22 @@ impl Navigation {
         camera.position = center + camera.rotation * Vec3::Z * self.distance;
     }
 
-    pub(crate) fn rotate_orthographic(&self, camera: &mut Camera, rotation: Quat) {
-        let pivot = self.pivot(camera);
-        camera.rotation = rotation;
-        camera.position = pivot + rotation * Vec3::Z * self.distance;
+    /// Look from a cardinal world direction toward the orbit pivot or along the matching sightline.
+    pub(crate) fn snap_to_axis(&self, camera: &mut Camera, direction: Vec3) {
+        let up = if direction.y == 0.0 { Vec3::Y } else { -Vec3::Z * direction.y };
+        let rotation = Quat::from_mat3(&Mat3::from_cols(up.cross(direction), up, direction));
+        self.apply_view_rotation(camera, rotation);
     }
 
-    pub(crate) fn step_orthographic(&self, camera: &mut Camera, axis: Vec3, direction: f32) {
+    fn apply_view_rotation(&self, camera: &mut Camera, rotation: Quat) {
+        if matches!(self.mode, CameraMode::Orbit | CameraMode::Orthographic) {
+            let pivot = self.pivot(camera);
+            camera.position = pivot + rotation * Vec3::Z * self.distance;
+        }
+        camera.rotation = rotation;
+    }
+
+    pub(crate) fn step_axis(&self, camera: &mut Camera, axis: Vec3, direction: f32) {
         use std::f32::consts::FRAC_PI_4;
 
         // Measure a camera basis direction in the plane perpendicular to the selected world axis.
@@ -208,7 +217,7 @@ impl Navigation {
             steps.floor()
         };
         let step = Quat::from_axis_angle(axis, target * FRAC_PI_4 - angle);
-        self.rotate_orthographic(camera, (step * camera.rotation).normalize());
+        self.apply_view_rotation(camera, (step * camera.rotation).normalize());
     }
 
     pub(crate) fn reset_roll(&mut self, camera: &Camera) {
@@ -643,20 +652,45 @@ mod tests {
 
         let pivot = navigation.pivot(&camera);
         let projection = camera.projection;
-        navigation.rotate_orthographic(&mut camera, Quat::IDENTITY);
+        navigation.snap_to_axis(&mut camera, Vec3::Z);
         let front_position = camera.position;
         for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
             for _ in 0..8 {
-                navigation.step_orthographic(&mut camera, axis, 1.0);
+                navigation.step_axis(&mut camera, axis, 1.0);
                 assert!(navigation.pivot(&camera).abs_diff_eq(pivot, EPSILON));
                 assert_eq!(camera.projection, projection);
             }
             assert!(camera.position.abs_diff_eq(front_position, EPSILON));
             assert!(camera.rotation.dot(Quat::IDENTITY).abs() > 1.0 - EPSILON);
         }
-        navigation.rotate_orthographic(&mut camera, Quat::IDENTITY);
+        navigation.snap_to_axis(&mut camera, Vec3::Z);
         assert!(navigation.pivot(&camera).abs_diff_eq(pivot, EPSILON));
         assert_eq!(camera.rotation, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn cardinal_snaps_preserve_the_orbit_pivot_or_the_camera_position() {
+        for mode in CameraMode::ALL {
+            let mut navigation = Navigation::default();
+            let mut camera = authored_camera(Camera::default().projection);
+            navigation.switch_mode(&mut camera, mode, None, VIEWPORT);
+            let position = camera.position;
+            let pivot = navigation.pivot(&camera);
+            let projection = camera.projection;
+            for direction in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+                navigation.snap_to_axis(&mut camera, direction);
+                assert!((camera.rotation * Vec3::Z).abs_diff_eq(direction, EPSILON));
+                let up = if direction.y == 0.0 { Vec3::Y } else { -Vec3::Z * direction.y };
+                assert!((camera.rotation * Vec3::Y).abs_diff_eq(up, EPSILON));
+                assert_eq!(camera.projection, projection);
+                assert_eq!(navigation.mode(), mode);
+                if matches!(mode, CameraMode::Orbit | CameraMode::Orthographic) {
+                    assert!(navigation.pivot(&camera).abs_diff_eq(pivot, EPSILON));
+                } else {
+                    assert_eq!(camera.position, position);
+                }
+            }
+        }
     }
 
     #[test]
@@ -671,7 +705,7 @@ mod tests {
                 };
                 navigation.load_view(&camera, None);
                 let pivot = navigation.pivot(&camera);
-                navigation.step_orthographic(&mut camera, axis, direction);
+                navigation.step_axis(&mut camera, axis, direction);
                 assert!(
                     camera
                         .rotation
@@ -688,7 +722,7 @@ mod tests {
             ..Camera::default()
         };
         navigation.load_view(&camera, None);
-        navigation.step_orthographic(&mut camera, Vec3::X, 1.0);
+        navigation.step_axis(&mut camera, Vec3::X, 1.0);
         let expected = Quat::from_rotation_x(std::f32::consts::FRAC_PI_4) * side;
         assert!(camera.rotation.abs_diff_eq(expected, EPSILON));
     }

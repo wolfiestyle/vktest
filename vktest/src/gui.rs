@@ -1,5 +1,5 @@
+use crate::axis_gizmo;
 use crate::navigation::{CameraMode, Navigation};
-use glam::{Quat, Vec3};
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
@@ -236,18 +236,13 @@ impl Gui {
                         {
                             navigation.frame_scene(camera, bounds, window.inner_size());
                         }
-                        match navigation.mode() {
-                            CameraMode::Orthographic => orthographic_controls(ui, camera, navigation),
-                            CameraMode::FreeFlight => {
-                                if ui
-                                    .button("Reset roll")
-                                    .on_hover_text("Align the view with the horizon. Use Q/E to roll.")
-                                    .clicked()
-                                {
-                                    navigation.reset_roll(camera);
-                                }
-                            }
-                            CameraMode::Orbit | CameraMode::FirstPerson => (),
+                        if navigation.mode() == CameraMode::FreeFlight
+                            && ui
+                                .button("Reset roll")
+                                .on_hover_text("Align the view with the horizon. Use Q/E to roll.")
+                                .clicked()
+                        {
+                            navigation.reset_roll(camera);
                         }
                     });
                     if camera.projection != projection_before_navigation {
@@ -287,6 +282,7 @@ impl Gui {
                         output.should_exit |= ui.button("Exit").clicked();
                     });
                 });
+            axis_gizmo::show(ctx, camera, navigation, *open, lock_camera);
         });
         output
     }
@@ -532,37 +528,6 @@ fn camera_picker(ui: &mut egui::Ui, cameras: &[Camera], index: usize) -> Option<
         })
         .inner
         .flatten()
-}
-
-fn orthographic_controls(ui: &mut egui::Ui, camera: &mut Camera, navigation: &Navigation) {
-    use std::f32::consts::FRAC_PI_2;
-
-    ui.horizontal(|ui| {
-        for (label, rotation) in [
-            ("Front", Quat::IDENTITY),
-            ("Side", Quat::from_rotation_y(FRAC_PI_2)),
-            ("Top", Quat::from_rotation_x(-FRAC_PI_2)),
-        ] {
-            if ui.button(label).clicked() {
-                navigation.rotate_orthographic(camera, rotation);
-            }
-        }
-    });
-    egui::Grid::new("orthographic_rotation").show(ui, |ui| {
-        for (label, axis) in [("World X", Vec3::X), ("World Y", Vec3::Y), ("World Z", Vec3::Z)] {
-            ui.label(label);
-            for (text, direction) in [("−45°", -1.0), ("+45°", 1.0)] {
-                if ui
-                    .button(text)
-                    .on_hover_text("Snap to the next 45° mark in this direction.")
-                    .clicked()
-                {
-                    navigation.step_orthographic(camera, axis, direction);
-                }
-            }
-            ui.end_row();
-        }
-    });
 }
 
 fn camera_controls(ui: &mut egui::Ui, camera: &mut Camera) {

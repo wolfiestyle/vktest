@@ -1,5 +1,6 @@
 mod args;
 mod asset_loading;
+mod axis_gizmo;
 mod file_picker;
 mod gui;
 mod logging;
