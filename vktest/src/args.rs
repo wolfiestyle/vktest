@@ -8,7 +8,7 @@ use winit::dpi::PhysicalSize;
 
 #[derive(Parser)]
 pub(crate) struct Arguments {
-    #[arg(short, long, help = "glTF model file")]
+    #[arg(value_name = "MODEL", help = "glTF model file (.gltf or .glb)")]
     pub model: Option<PathBuf>,
     #[arg(long, help = "Fail to load glTF models with unusable image sources")]
     pub strict_images: bool,
@@ -209,7 +209,6 @@ mod tests {
     fn parses_repeatable_placements_with_signed_translations() {
         let args = Arguments::try_parse_from([
             "vktest",
-            "-m",
             "Sponza.gltf",
             "--place",
             "teapot model.glb",
@@ -264,7 +263,6 @@ mod tests {
             "off",
             "--no-gui",
             "--hdr-composite",
-            "--model",
             "scene.glb",
             "--scene",
             "2",
@@ -345,8 +343,14 @@ mod tests {
         for option in ["--scene=0", "--camera=1"] {
             let error = Arguments::try_parse_from(["vktest", option]).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{option}");
-            assert!(error.to_string().contains("--model"));
+            assert!(error.to_string().contains("<MODEL>"));
         }
+    }
+
+    #[test]
+    fn rejects_a_second_positional_model() {
+        let error = Arguments::try_parse_from(["vktest", "scene.glb", "extra.gltf"]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
     }
 
     #[test]

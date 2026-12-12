@@ -12,10 +12,10 @@ The scene renderer also requires `multiDrawIndirect` and `drawIndirectFirstInsta
 for opaque and masked geometry.
 
 Run `cargo run -p vktest` to open an empty scene with a generated daylight sky.
-Use `-m FILE` to load a glTF model at startup and `-s FILE` to load an HDR
-skybox. Either option can be used on its own. Use `--solid-background` for a
-neutral gray backdrop and matching uniform lighting, or set a six-digit sRGB
-color with `--solid-background=708090`. An explicit `--skybox` supplies the
+Run `cargo run -p vktest -- model.glb` to load a glTF model at startup. Add
+`-s FILE` to load an HDR skybox, with or without a model. Use
+`--solid-background` for a neutral gray backdrop and matching uniform lighting,
+or set a six-digit sRGB color with `--solid-background=708090`. An explicit `--skybox` supplies the
 lighting when used with a solid backdrop. The Background controls in the GUI
 change the backdrop while keeping the current environment lighting.
 
@@ -50,7 +50,7 @@ checkout of [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sa
 
 ```sh
 cargo run -p vktest --profile release-prof -- \
-  -m /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf \
+  /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf \
   --camera-position=-8,1.6,0 --camera-target=8,1.6,0 --lock-camera \
   --window-size 1920x1080 --msaa 1 --vsync off --no-gui
 ```
@@ -62,12 +62,12 @@ that have no authored cameras. The app prints the actual framebuffer size and
 present mode after swapchain creation.
 
 Repeat `--place FILE X,Y,Z` to place additional glTF or GLB files in the initial
-scene selected by `-m` and `--scene`, or in the empty scene if you omit `-m`.
-Each placement adds the source file's default scene, or its first scene, as a
-mesh group. The root scene supplies the cameras and lights.
+scene selected by the primary model and `--scene`, or in the empty scene if you
+omit the primary model. Each placement adds the source file's default scene,
+or its first scene, as a mesh group. The root scene supplies the cameras and lights.
 
 ```sh
-cargo run -p vktest -- -m /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf \
+cargo run -p vktest -- /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf \
   --place /path/to/teapot.glb 0,0,0 --place /path/to/another-model.glb 3,0,-2
 ```
 
@@ -93,7 +93,7 @@ python3 tools/mesh_batch_fixture.py /tmp/mesh-batches-packed.gltf --packed
 
 RUST_LOG=info,vkengine::frame_performance=trace \
   cargo run -p vktest --profile release-prof -- \
-  -m /tmp/mesh-batches.gltf --camera-position=0,0,4 --camera-target=0,0,0 \
+  /tmp/mesh-batches.gltf --camera-position=0,0,4 --camera-target=0,0,0 \
   --camera-fov 50 --lock-camera --window-size 640x400 --msaa 1 --vsync off \
   --no-gui --solid-background --no-hdr-composite --frame-limit 3000
 ```

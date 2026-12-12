@@ -8,7 +8,6 @@ fn exits_with_a_model_import_diagnostic_for_an_out_of_range_index() {
         .env_remove("RUST_LOG")
         .env_remove("NO_COLOR")
         .env("CLICOLOR_FORCE", "1")
-        .arg("--model")
         .arg(&model)
         .args(["--no-gui", "--window-size=640x400", "--msaa=1", "--frame-limit=1"])
         .output()
@@ -68,7 +67,6 @@ fn loads_startup_assets_before_counting_frames() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_vktest"))
         .env("RUST_LOG", "info")
-        .arg("--model")
         .arg(&model)
         .arg("--place")
         .arg(&model)

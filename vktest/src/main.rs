@@ -553,18 +553,10 @@ mod tests {
     }
 
     #[test]
-    fn accepts_short_and_long_paths_and_a_zero_skybox_limit() {
-        for (model_flag, skybox_flag, size, expected_size) in [("-m", "-s", "0", 0), ("--model", "--skybox", "512", 512)] {
-            let args = Arguments::try_parse_from([
-                "vktest",
-                model_flag,
-                "example scene.glb",
-                skybox_flag,
-                "panorama.exr",
-                "--skybox-size",
-                size,
-            ])
-            .unwrap();
+    fn accepts_a_positional_model_with_either_skybox_flag() {
+        for (skybox_flag, size, expected_size) in [("-s", "0", 0), ("--skybox", "512", 512)] {
+            let args =
+                Arguments::try_parse_from(["vktest", "example scene.glb", skybox_flag, "panorama.exr", "--skybox-size", size]).unwrap();
 
             assert_eq!(args.model.as_deref(), Some(Path::new("example scene.glb")));
             assert_eq!(args.skybox.as_deref(), Some(Path::new("panorama.exr")));
