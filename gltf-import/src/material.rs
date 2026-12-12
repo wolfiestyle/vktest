@@ -10,6 +10,8 @@ pub struct Material {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
+    /// Multiplier for the authored emissive factor.
+    pub emissive_strength: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
     pub transmission_factor: f32,
@@ -37,6 +39,7 @@ impl Material {
         metallic: 1.0,
         roughness: 1.0,
         emissive: [0.0; 3],
+        emissive_strength: 1.0,
         normal_scale: 1.0,
         occlusion_strength: 1.0,
         transmission_factor: 0.0,
@@ -63,6 +66,16 @@ impl TryFrom<gltf::Material<'_>> for Material {
     type Error = ImportError;
 
     fn try_from(material: gltf::Material) -> ImportResult<Self> {
+        let unlit = material.unlit();
+        // Prefer unlit shading when an asset supplies both extensions.
+        let emissive_strength = if unlit {
+            Self::DEFAULT.emissive_strength
+        } else {
+            material.emissive_strength().unwrap_or(Self::DEFAULT.emissive_strength)
+        };
+        if !emissive_strength.is_finite() || emissive_strength < 0.0 {
+            return Err(ImportError::InvalidEmissiveStrength(emissive_strength));
+        }
         let pbr = material.pbr_metallic_roughness();
         let normal_info = material.normal_texture();
         let occl_info = material.occlusion_texture();
@@ -73,6 +86,7 @@ impl TryFrom<gltf::Material<'_>> for Material {
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
             emissive: material.emissive_factor(),
+            emissive_strength,
             normal_scale: normal_info.as_ref().map(NormalTexture::scale).unwrap_or(1.0),
             occlusion_strength: occl_info.as_ref().map(OcclusionTexture::strength).unwrap_or(1.0),
             transmission_factor: transmission.as_ref().map_or(0.0, |ext| ext.transmission_factor()),
@@ -94,7 +108,7 @@ impl TryFrom<gltf::Material<'_>> for Material {
             alpha_mode: material.alpha_mode(),
             alpha_cutoff: material.alpha_cutoff().unwrap_or(0.5),
             double_sided: material.double_sided(),
-            unlit: material.unlit(),
+            unlit,
             name: material.name().map(str::to_string),
         })
     }

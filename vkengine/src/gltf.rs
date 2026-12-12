@@ -360,6 +360,7 @@ fn convert_material(material: &Material, texture_id: impl Fn(usize, bool) -> Tex
         attenuation_distance: material.attenuation_distance,
         attenuation_color: material.attenuation_color.into(),
         emissive: material.emissive.into(),
+        emissive_strength: material.emissive_strength,
         base_color_texture,
         metallic_roughness_texture,
         normal_texture,
@@ -829,6 +830,46 @@ mod tests {
     }
 
     #[test]
+    fn imports_required_emissive_strength_and_applies_it_at_packing() {
+        let document = GltfData::from_memory(
+            br#"{
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_materials_emissive_strength"],
+                "extensionsRequired": ["KHR_materials_emissive_strength"],
+                "materials": [
+                    {"emissiveFactor": [0.25, 0.5, 0.75]},
+                    {"emissiveFactor": [0.25, 0.5, 0.75], "extensions": {"KHR_materials_emissive_strength": {}}},
+                    {"emissiveFactor": [0.25, 0.5, 0.75], "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 0}}},
+                    {"emissiveFactor": [0.25, 0.5, 0.75], "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 4}}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let model = ModelData::from_gltf(&document).unwrap();
+        let authored = Vec3::new(0.25, 0.5, 0.75);
+        let expected = [(1.0, authored), (1.0, authored), (0.0, Vec3::ZERO), (4.0, Vec3::new(1.0, 2.0, 3.0))];
+        assert_eq!(document.materials.len(), expected.len());
+        assert_eq!(model.materials.len(), expected.len());
+        for ((imported, material), (strength, packed)) in document.materials.iter().zip(&model.materials).zip(expected) {
+            assert_eq!(imported.emissive, authored.to_array());
+            assert_eq!(imported.emissive_strength, strength);
+            assert_eq!(material.emissive, authored);
+            assert_eq!(material.emissive_strength, strength);
+            assert_eq!(MaterialFactors::from(material).emissive, packed);
+            assert_eq!(
+                MaterialData::from_gltf(imported, TextureUvSets::default()).unwrap().emissive,
+                packed
+            );
+        }
+
+        let native = MaterialDesc {
+            emissive: authored,
+            ..MaterialDesc::default()
+        };
+        assert_eq!(MaterialFactors::from(&native).emissive, authored);
+    }
+
+    #[test]
     fn imports_transmission_and_volume_textures_and_preserves_coverage() {
         let document = GltfData::from_memory(
             br#"{
@@ -1048,10 +1089,13 @@ mod tests {
         let document = GltfData::from_memory(
             br#"{
                 "asset": { "version": "2.0" },
-                "extensionsUsed": ["KHR_materials_unlit"],
+                "extensionsUsed": ["KHR_materials_unlit", "KHR_materials_emissive_strength"],
                 "extensionsRequired": ["KHR_materials_unlit"],
                 "materials": [{
-                    "extensions": { "KHR_materials_unlit": {} },
+                    "extensions": {
+                        "KHR_materials_unlit": {},
+                        "KHR_materials_emissive_strength": {"emissiveStrength": 4}
+                    },
                     "emissiveFactor": [1, 0, 0]
                 }]
             }"#,
@@ -1059,6 +1103,7 @@ mod tests {
         .unwrap();
         let material = &document.materials[0];
         assert!(material.unlit);
+        assert_eq!(material.emissive_strength, 1.0);
 
         for (mode, topology) in [
             (PrimitiveMode::Points, vk::PrimitiveTopology::POINT_LIST),

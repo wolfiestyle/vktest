@@ -4,6 +4,18 @@ use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use std::{io::Cursor, path::Path};
 
 #[test]
+fn rejects_invalid_emissive_strength() {
+    for strength in ["-1", "1e39"] {
+        let model = format!(
+            r#"{{"asset": {{"version": "2.0"}}, "extensionsUsed": ["KHR_materials_emissive_strength"],
+                "materials": [{{"extensions": {{"KHR_materials_emissive_strength": {{"emissiveStrength": {strength}}}}}}}]}}"#
+        );
+        let error = GltfData::from_memory(model.as_bytes()).unwrap_err();
+        assert!(matches!(error, ImportError::InvalidEmissiveStrength(_)), "{error}");
+    }
+}
+
+#[test]
 fn reports_unrelated_viewless_accessors_when_draco_is_required() {
     let model = br#"{
         "asset": {"version": "2.0"},

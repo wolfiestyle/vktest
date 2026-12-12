@@ -1446,7 +1446,7 @@ impl From<&crate::model::MaterialDesc> for MaterialFactors {
                 material.normal_scale,
             ),
             volume_attenuation: material.attenuation_color.extend(material.attenuation_distance),
-            emissive: material.emissive,
+            emissive: material.emissive * material.emissive_strength,
             alpha_cutoff: material.alpha_cutoff,
             transmission_factor: material.transmission_factor,
             ior: material.ior,

@@ -262,6 +262,8 @@ pub struct MaterialDesc {
     pub attenuation_color: Vec3,
     /// Linear RGB emissive factor.
     pub emissive: Vec3,
+    /// Multiplier applied to the emissive factor during CPU material packing.
+    pub emissive_strength: f32,
     /// Color texture bindings use sRGB for encoded color and linear alpha.
     pub base_color_texture: Option<TextureBinding>,
     pub emissive_texture: Option<TextureBinding>,
@@ -307,6 +309,7 @@ impl Default for MaterialDesc {
             attenuation_distance: f32::INFINITY,
             attenuation_color: Vec3::ONE,
             emissive: Vec3::ZERO,
+            emissive_strength: 1.0,
             base_color_texture: None,
             emissive_texture: None,
             metallic_roughness_texture: None,
