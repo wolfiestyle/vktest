@@ -44,8 +44,6 @@ pub(crate) struct Arguments {
     pub hdr_composite: bool,
     #[arg(long, help = "Render directly to the swapchain without HDR compositing")]
     pub no_hdr_composite: bool,
-    #[arg(long, help = "Record direct draws for transparency instead of indirect batches")]
-    pub direct_transparency: bool,
     #[arg(long, requires = "model", help = "Initial glTF scene index (zero-based)")]
     pub scene: Option<usize>,
     #[arg(long, requires = "model", value_parser = value_parser!(u32).range(1..), help = "Initial camera number in the selected scene (one-based)")]

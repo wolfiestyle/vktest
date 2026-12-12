@@ -641,11 +641,6 @@ impl SceneRenderer {
         self.settings
     }
 
-    /// Select indirect batching or direct recording for the scene's transparent passes.
-    pub fn set_transparent_indirect_draws(&mut self, enabled: bool) {
-        self.blend_renderer.set_indirect_draws(enabled);
-    }
-
     /// Queue settings for the next drawable frame.
     pub fn set_settings(&mut self, settings: RenderSettings) -> VulkanResult<()> {
         let tone_mapping = settings.tone_mapping()?;

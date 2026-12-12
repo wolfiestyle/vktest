@@ -14,7 +14,7 @@ use winit::{event_loop::EventLoop, window::Window};
 #[test]
 #[ignore = "requires a Vulkan device with HDR compositing, validation layers and a window system"]
 #[allow(deprecated)]
-fn direct_and_indirect_transparency_submit_the_same_passes() -> Result<(), Box<dyn std::error::Error>> {
+fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_max_level(tracing::Level::WARN)
@@ -83,19 +83,15 @@ fn direct_and_indirect_transparency_submit_the_same_passes() -> Result<(), Box<d
             msaa_samples,
             ..renderer.settings()
         })?;
-        renderer.set_transparent_indirect_draws(false);
         assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
-        let direct = renderer.transmission_passes(scene).unwrap();
+        let passes = renderer.transmission_passes(scene).unwrap();
         assert!(
-            matches!(direct, TransmissionPasses::Snapshot { msaa_resolve, .. } if msaa_resolve == (msaa_samples > 1)),
-            "expected a snapshot at {msaa_samples} samples, got {direct:?}"
+            matches!(passes, TransmissionPasses::Snapshot { msaa_resolve, .. } if msaa_resolve == (msaa_samples > 1)),
+            "expected a snapshot at {msaa_samples} samples, got {passes:?}"
         );
         if msaa_samples == 1 {
-            assert!(matches!(direct, TransmissionPasses::Snapshot { blend_redraw: true, .. }));
+            assert!(matches!(passes, TransmissionPasses::Snapshot { blend_redraw: true, .. }));
         }
-        renderer.set_transparent_indirect_draws(true);
-        assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
-        assert_eq!(renderer.transmission_passes(scene), Some(direct));
     }
 
     renderer.set_hdr_compositing(false)?;

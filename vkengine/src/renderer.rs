@@ -937,32 +937,6 @@ impl<V: VertexInput> MeshRenderer<V> {
         // SAFETY: The caller validated the draw records and retains the indirect and model buffers.
         unsafe { resources.record_indirect(engine, recording, batches, buffer, lighting, state) }
     }
-
-    /// # Safety
-    /// Draw ranges and record indices must address the supplied geometry and shader buffers.
-    /// This renderer's object uniforms and pipelines must be prepared for the current frame.
-    /// The guard must be recording on this engine and retain the model resources before submission.
-    #[cfg(feature = "scene")]
-    pub(crate) unsafe fn record_draws<'a>(
-        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>,
-        submeshes: impl IntoIterator<Item = (&'a MeshRenderData, u32)>, lighting: [&Texture; 3], snapshot: Option<&OpaqueSnapshot>,
-        bindless: BindlessDraw<'_>, frame: &MeshFrame, state: &mut MeshDrawState,
-    ) -> VulkanResult<()>
-    where
-        V: 'static,
-    {
-        let resources = MeshDrawResources {
-            device: &self.device,
-            pipelines: &self.pipelines,
-            geometry: &self.geometry,
-            frame,
-            target: self.pipeline_target,
-            snapshot,
-            bindless,
-        };
-        // SAFETY: The caller validates the draws, prepared resources, and recording context.
-        unsafe { resources.record_blended(engine, recording, submeshes, lighting, self.front_face(), state) }
-    }
 }
 
 #[cfg(feature = "scene")]
@@ -1124,49 +1098,6 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                 }
                 self.device
                     .cmd_draw_indexed_indirect(cmd_buffer, indirect, batch.offset, batch.count, INDEXED_INDIRECT_STRIDE);
-            }
-        }
-        Ok(())
-    }
-
-    /// # Safety
-    /// Draws must reference valid geometry and shader records, with resources prepared for this recording.
-    unsafe fn record_blended<'a>(
-        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>,
-        draws: impl IntoIterator<Item = (&'a MeshRenderData, u32)>, lighting: [&Texture; 3], front_face: vk::FrontFace,
-        state: &mut MeshDrawState,
-    ) -> VulkanResult<()> {
-        let mut draws = draws.into_iter().peekable();
-        let Some((first, _)) = draws.peek() else {
-            return Ok(());
-        };
-        let snapshot_for_draw = |draw: &MeshRenderData| self.snapshot.filter(|_| draw.uses_scene_transmission());
-        let mut current_pipeline = (first.pipeline_key(), snapshot_for_draw(first).is_some());
-        self.bind_draw_resources(engine, recording, lighting, current_pipeline.0, snapshot_for_draw(first), state)?;
-        let cmd_buffer = recording.command_buffer();
-        let mut current_cull_mode = None;
-        // SAFETY: The recorder is active and the pipeline declares dynamic front face.
-        unsafe { self.device.cmd_set_front_face(cmd_buffer, front_face) };
-        for (draw, frame_index) in draws {
-            let snapshot = snapshot_for_draw(draw);
-            let key = (draw.pipeline_key(), snapshot.is_some());
-            if current_pipeline != key {
-                self.bind_draw_pipeline(engine, recording, key.0, snapshot)?;
-                current_pipeline = key;
-            }
-            unsafe {
-                if current_cull_mode != Some(draw.cull_mode) {
-                    self.device.cmd_set_cull_mode(cmd_buffer, draw.cull_mode);
-                    current_cull_mode = Some(draw.cull_mode);
-                }
-                self.device.cmd_draw_indexed(
-                    cmd_buffer,
-                    draw.index_count,
-                    1,
-                    draw.index_offset,
-                    draw.vertex_offset as i32,
-                    frame_index,
-                );
             }
         }
         Ok(())
