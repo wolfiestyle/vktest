@@ -77,8 +77,8 @@ impl Gui {
         self.open = !self.open;
     }
 
-    pub(crate) fn reset_scene_controls(&mut self, camera: &Camera, num_lights: usize) {
-        self.camera_index = 0;
+    pub(crate) fn reset_scene_controls(&mut self, camera: &Camera, camera_index: usize, num_lights: usize) {
+        self.camera_index = camera_index;
         self.clip_planes = ClipPlaneInputs::new(camera.projection);
         self.num_lights = num_lights;
     }

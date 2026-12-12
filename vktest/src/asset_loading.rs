@@ -1,4 +1,6 @@
+use glam::Vec3;
 use std::collections::VecDeque;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -8,20 +10,46 @@ use vkengine::model::ModelData;
 use vkengine::scene::EnvironmentData;
 use vkengine::{VkError, VulkanResult};
 
+// Count decoded models waiting for upload against the limit as well.
+const MAX_STARTUP_MODEL_DECODES: usize = 2;
+
+type DecodeWorker = JoinHandle<VulkanResult<DecodedAsset>>;
+type AssetResult = Result<DecodedAsset, Box<dyn Error>>;
+
 #[derive(Default)]
 pub(crate) struct AssetLoads {
-    queue: VecDeque<PathBuf>,
-    active: Option<AssetLoad>,
-}
-
-struct AssetLoad {
-    path: PathBuf,
-    worker: JoinHandle<VulkanResult<DecodedAsset>>,
+    queue: VecDeque<AssetLoad>,
     indicator: LoadingIndicator,
 }
 
-#[derive(PartialEq, Eq)]
+struct AssetLoad {
+    request: AssetRequest,
+    decode: Option<Result<DecodeWorker, Box<dyn Error>>>,
+}
+
+pub(crate) struct AssetRequest {
+    pub path: PathBuf,
+    pub source: AssetSource,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AssetSource {
+    PrimaryModel,
+    Placement(Vec3),
+    Skybox,
+    Interactive,
+}
+
+impl AssetSource {
+    pub(crate) fn is_startup(self) -> bool {
+        !matches!(self, Self::Interactive)
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
 enum LoadingIndicator {
+    #[default]
+    Idle,
     Pending,
     Built,
     Presented,
@@ -33,70 +61,116 @@ pub(crate) enum DecodedAsset {
 }
 
 impl AssetLoads {
-    pub(crate) fn enqueue(&mut self, path: PathBuf) {
-        self.queue.push_back(path);
+    pub(crate) fn enqueue(&mut self, path: PathBuf, source: AssetSource) {
+        self.queue.push_back(AssetLoad {
+            request: AssetRequest { path, source },
+            decode: None,
+        });
+    }
+
+    pub(crate) fn startup_pending(&self) -> bool {
+        // Startup requests are queued before the event loop accepts interactive requests.
+        self.queue.front().is_some_and(|load| load.request.source.is_startup())
     }
 
     pub(crate) fn loading_path(&self) -> Option<&Path> {
-        self.active.as_ref().map(|load| load.path.as_path())
+        self.queue.front().map(|load| load.request.path.as_path())
     }
 
     pub(crate) fn indicator_built(&mut self) {
-        if let Some(load) = &mut self.active {
-            if load.indicator == LoadingIndicator::Pending {
-                load.indicator = LoadingIndicator::Built;
-            }
+        if self.indicator == LoadingIndicator::Pending {
+            self.indicator = LoadingIndicator::Built;
         }
     }
 
     pub(crate) fn frame_presented(&mut self) {
-        if let Some(load) = &mut self.active {
-            if load.indicator == LoadingIndicator::Built {
-                load.indicator = LoadingIndicator::Presented;
-            }
+        if self.indicator == LoadingIndicator::Built {
+            self.indicator = LoadingIndicator::Presented;
         }
     }
 
-    pub(crate) fn poll(&mut self, image_policy: GltfImagePolicy, show_indicator: bool) -> Option<(PathBuf, Result<DecodedAsset, String>)> {
-        if let Some(load) = &self.active {
-            // Present the indicator before uploading, even if decoding finishes in one frame.
-            if load.indicator != LoadingIndicator::Presented || !load.worker.is_finished() {
-                return None;
+    pub(crate) fn poll(&mut self, image_policy: GltfImagePolicy, show_indicator: bool) -> Option<(AssetRequest, AssetResult)> {
+        let startup = self.queue.front()?.request.source.is_startup();
+        if self.indicator == LoadingIndicator::Idle {
+            if startup {
+                self.start_startup_decodes(image_policy);
+            } else {
+                self.queue.front_mut().unwrap().start_decode(image_policy);
             }
-            let load = self.active.take().unwrap();
-            let result = match load.worker.join() {
-                Ok(result) => result.map_err(|error| error.to_string()),
-                Err(_) => Err("The asset loader stopped unexpectedly.".to_owned()),
+            self.indicator = if show_indicator {
+                LoadingIndicator::Pending
+            } else if startup {
+                // Startup still presents the empty scene when the GUI is disabled.
+                LoadingIndicator::Built
+            } else {
+                LoadingIndicator::Presented
             };
-            return Some((load.path, result));
         }
 
-        let path = self.queue.pop_front()?;
-        let kind = match AssetKind::from_path(&path) {
-            Some(kind) => kind,
-            None => return Some((path, Err("Choose a .gltf, .glb, .exr, or .hdr file.".to_owned()))),
+        let decode = self.queue.front()?.decode.as_ref()?;
+        // Apply results in request order, after a frame has shown the indicator.
+        if decode
+            .as_ref()
+            .is_ok_and(|worker| self.indicator != LoadingIndicator::Presented || !worker.is_finished())
+        {
+            return None;
+        }
+        let load = self.queue.pop_front().unwrap();
+        self.indicator = LoadingIndicator::Idle;
+        let result = load.decode.unwrap().and_then(|worker| match worker.join() {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Err("The asset loader stopped unexpectedly.".into()),
+        });
+        Some((load.request, result))
+    }
+
+    fn start_startup_decodes(&mut self, image_policy: GltfImagePolicy) {
+        let startup = self.queue.iter_mut().take_while(|load| load.request.source.is_startup());
+        for load in startup
+            .filter(|load| !matches!(load.request.source, AssetSource::Skybox))
+            .take(MAX_STARTUP_MODEL_DECODES)
+        {
+            load.start_decode(image_policy);
+        }
+        // The skybox can decode while any number of placements are still queued.
+        if let Some(skybox) = self
+            .queue
+            .iter_mut()
+            .find(|load| matches!(load.request.source, AssetSource::Skybox))
+        {
+            skybox.start_decode(image_policy);
+        }
+    }
+}
+
+impl AssetLoad {
+    fn start_decode(&mut self, image_policy: GltfImagePolicy) {
+        self.decode.get_or_insert_with(|| self.request.spawn_worker(image_policy));
+    }
+}
+
+impl AssetRequest {
+    fn spawn_worker(&self, image_policy: GltfImagePolicy) -> Result<DecodeWorker, Box<dyn Error>> {
+        let kind = match self.source {
+            AssetSource::PrimaryModel => AssetKind::Model("primary"),
+            AssetSource::Placement(_) => AssetKind::Model("placement"),
+            AssetSource::Skybox => AssetKind::Environment,
+            AssetSource::Interactive => AssetKind::from_path(&self.path).ok_or("Choose a .gltf, .glb, .exr, or .hdr file.")?,
         };
-        let worker_path = path.clone();
-        let worker = match thread::Builder::new().name("asset loader".to_owned()).spawn(move || match kind {
-            AssetKind::Model => load_model(&worker_path, "interactive", image_policy).map(DecodedAsset::Model),
-            AssetKind::Environment => EnvironmentData::from_file(&worker_path).map(DecodedAsset::Environment),
-        }) {
-            Ok(worker) => worker,
-            Err(error) => return Some((path, Err(format!("Could not start the asset loader. {error}")))),
-        };
-        let indicator = if show_indicator {
-            LoadingIndicator::Pending
-        } else {
-            LoadingIndicator::Presented
-        };
-        self.active = Some(AssetLoad { path, worker, indicator });
-        None
+        let path = self.path.clone();
+        thread::Builder::new()
+            .name("asset loader".to_owned())
+            .spawn(move || match kind {
+                AssetKind::Model(role) => load_model(&path, role, image_policy).map(DecodedAsset::Model),
+                AssetKind::Environment => EnvironmentData::from_file(&path).map(DecodedAsset::Environment),
+            })
+            .map_err(|error| format!("Could not start the asset loader. {error}").into())
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum AssetKind {
-    Model,
+    Model(&'static str),
     Environment,
 }
 
@@ -104,7 +178,7 @@ impl AssetKind {
     fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?;
         if extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb") {
-            Some(Self::Model)
+            Some(Self::Model("interactive"))
         } else if extension.eq_ignore_ascii_case("exr") || extension.eq_ignore_ascii_case("hdr") {
             Some(Self::Environment)
         } else {
@@ -113,7 +187,7 @@ impl AssetKind {
     }
 }
 
-pub(crate) fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
+fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
     let started = Instant::now();
     let gltf = GltfData::from_file(path)?;
     if gltf.scenes.is_empty() {
@@ -135,13 +209,13 @@ pub(crate) fn load_model(path: &Path, model_role: &str, image_policy: GltfImageP
 
 #[cfg(test)]
 mod tests {
-    use super::{AssetKind, AssetLoads, GltfImagePolicy};
+    use super::{AssetKind, AssetLoads, AssetSource, GltfImagePolicy};
     use std::path::Path;
 
     #[test]
     fn routes_dropped_assets_by_case_insensitive_extension() {
         for path in ["scene.gltf", "Scene.GLB"] {
-            assert_eq!(AssetKind::from_path(Path::new(path)), Some(AssetKind::Model));
+            assert_eq!(AssetKind::from_path(Path::new(path)), Some(AssetKind::Model("interactive")));
         }
         for path in ["studio.EXR", "studio.hdr", "studio.HDR"] {
             assert_eq!(AssetKind::from_path(Path::new(path)), Some(AssetKind::Environment));
@@ -152,23 +226,63 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_a_presented_indicator_before_finishing_a_load() {
-        let mut loads = AssetLoads::default();
+    fn waits_for_a_presented_frame_before_finishing_a_startup_load() {
         let invalid_model = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/invalid-index.gltf");
-        loads.enqueue(invalid_model.clone());
         let policy = GltfImagePolicy::Fallback;
-        assert!(loads.poll(policy, true).is_none());
-        while !loads.active.as_ref().unwrap().worker.is_finished() {
+        for show_indicator in [true, false] {
+            let mut loads = AssetLoads::default();
+            loads.enqueue(invalid_model.clone(), AssetSource::PrimaryModel);
+            assert!(loads.startup_pending());
+            assert!(loads.poll(policy, show_indicator).is_none());
+            let worker = loads.queue.front().unwrap().decode.as_ref().unwrap().as_ref().unwrap();
+            while !worker.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(loads.poll(policy, show_indicator).is_none());
+            if show_indicator {
+                loads.frame_presented();
+                assert!(loads.poll(policy, show_indicator).is_none());
+                loads.indicator_built();
+                assert!(loads.poll(policy, show_indicator).is_none());
+            }
+            loads.frame_presented();
+            let (request, result) = loads.poll(policy, show_indicator).unwrap();
+            assert_eq!(request.path, invalid_model);
+            assert!(result.is_err());
+            assert!(loads.loading_path().is_none());
+            assert!(!loads.startup_pending());
+        }
+    }
+
+    #[test]
+    fn decodes_startup_assets_ahead_of_ordered_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.gltf");
+        let skybox = dir.path().join("sky.hdr");
+        let mut loads = AssetLoads::default();
+        loads.enqueue(primary.clone(), AssetSource::PrimaryModel);
+        loads.enqueue(dir.path().join("first.gltf"), AssetSource::Placement(glam::Vec3::ZERO));
+        loads.enqueue(dir.path().join("second.gltf"), AssetSource::Placement(glam::Vec3::ZERO));
+        loads.enqueue(skybox, AssetSource::Skybox);
+        loads.enqueue(dir.path().join("dropped.gltf"), AssetSource::Interactive);
+
+        let policy = GltfImagePolicy::Fallback;
+        assert!(loads.poll(policy, false).is_none());
+        assert!(matches!(loads.queue[0].decode, Some(Ok(_))));
+        assert!(matches!(loads.queue[1].decode, Some(Ok(_))));
+        assert!(loads.queue[2].decode.is_none());
+        assert!(matches!(loads.queue[3].decode, Some(Ok(_))));
+        assert!(loads.queue[4].decode.is_none());
+
+        let worker = loads.queue[0].decode.as_ref().unwrap().as_ref().unwrap();
+        while !worker.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         loads.frame_presented();
-        assert!(loads.poll(policy, true).is_none());
-        loads.indicator_built();
-        assert!(loads.poll(policy, true).is_none());
-        loads.frame_presented();
-        let (path, result) = loads.poll(policy, true).unwrap();
-        assert_eq!(path, invalid_model);
-        assert!(result.is_err());
-        assert!(loads.loading_path().is_none());
+        let (request, _) = loads.poll(policy, false).unwrap();
+        assert_eq!(request.path, primary);
+        assert!(loads.poll(policy, false).is_none());
+        assert!(matches!(loads.queue[1].decode, Some(Ok(_))));
+        assert!(loads.queue[3].decode.is_none());
     }
 }

@@ -19,6 +19,9 @@ color with `--solid-background=708090`. An explicit `--skybox` supplies the
 lighting when used with a solid backdrop. The Background controls in the GUI
 change the backdrop while keeping the current environment lighting.
 
+The window opens with an empty scene and shows a spinner while command-line
+assets load. Startup files can decode in parallel before upload.
+
 On macOS, Windows, and Linux/X11, drop a `.gltf` or `.glb` file anywhere in
 the window to replace the model, or drop an `.exr` or `.hdr` file to replace the
 skybox. A failed load leaves the current asset in place. Choose **Open files…**
@@ -70,7 +73,8 @@ cargo run -p vktest -- -m /path/to/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.
 
 Use `--skybox` to pin the HDR file and `--skybox-size` to fix its maximum IBL
 resolution. Add `--frame-limit 600`
-to exit after 600 successful presentations. See `vktest --help` for all options.
+to exit after 600 successful presentations once command-line assets are ready.
+See `vktest --help` for all options.
 
 Failed glTF images are reported once per image during model loading. A failed
 base-color image is replaced by a magenta checkerboard that uses the material's

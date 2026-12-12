@@ -8,7 +8,7 @@ mod navigation;
 mod preferences;
 
 use args::{Arguments, Placement};
-use asset_loading::{AssetLoads, DecodedAsset, load_model};
+use asset_loading::{AssetLoads, AssetRequest, AssetSource, DecodedAsset};
 use clap::Parser;
 use file_picker::FilePicker;
 use glam::Affine3A;
@@ -16,13 +16,13 @@ use gui::{BackgroundControls, Gui, GuiFrame};
 use navigation::Navigation;
 use preferences::{PreferenceStore, supported_msaa};
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::model::{ModelData, SceneData};
 use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, SceneId, SceneRenderer};
-use vkengine::{Camera, LightData, ProceduralSky, VkError, VulkanResult};
+use vkengine::{Camera, ProceduralSky, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -56,7 +56,7 @@ struct ModelFileError {
     operation: &'static str,
     path: PathBuf,
     #[source]
-    source: VkError,
+    source: Box<dyn Error>,
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -68,24 +68,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         GltfImagePolicy::Fallback
     };
-    let primary_model = args
-        .model
-        .as_deref()
-        .map(|path| {
-            load_model(path, "primary", image_policy)
-                .map(|data| (path, data))
-                .map_err(|source| ModelFileError {
-                    operation: "load model",
-                    path: path.to_owned(),
-                    source,
-                })
-        })
-        .transpose()?;
-
     let event_loop = EventLoop::new()?;
     let file_picker = FilePicker::new(event_loop.create_proxy());
-    let mut initialize =
-        Some(|elwt: &ActiveEventLoop| initialize_renderer(elwt, &args, placements, image_policy, primary_model, file_picker));
+    let mut initialize = Some(|elwt: &ActiveEventLoop| initialize_renderer(elwt, &args, placements, image_policy, file_picker));
     let mut handle_event = None;
     let mut error = None;
 
@@ -121,7 +106,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 fn initialize_renderer<'a>(
     event_loop: &ActiveEventLoop, args: &'a Arguments, placements: Vec<Placement<'_>>, image_policy: GltfImagePolicy,
-    primary_model: Option<(&Path, ModelData)>, mut file_picker: FilePicker,
+    mut file_picker: FilePicker,
 ) -> Result<impl FnMut(Event<()>, &ActiveEventLoop, &mut Option<Box<dyn Error>>) + use<'a>, Box<dyn Error>> {
     let window = Arc::new(
         event_loop.create_window(
@@ -156,79 +141,31 @@ fn initialize_renderer<'a>(
         }
     }
     renderer.set_settings(settings)?;
-    let (mut model, mut cur_scene, backing_model) = if let Some((path, data)) = primary_model {
-        let model = renderer.upload_model(&data).map_err(|source| ModelFileError {
-            operation: "upload model",
-            path: path.to_owned(),
-            source,
-        })?;
-        let scene = match args.scene {
-            Some(index) => renderer.scene_id(model, index)?,
-            None => renderer.default_scene(model)?,
-        };
-        (Some(model), scene, model)
-    } else {
-        let empty = renderer.upload_model(&ModelData {
-            scenes: vec![SceneData::default()],
-            ..ModelData::default()
-        })?;
-        (None, renderer.default_scene(empty)?, empty)
-    };
-    let mut scene_models = vec![backing_model];
-    for placement in placements {
-        load_model(placement.path, "placement", image_policy)
-            .and_then(|data| renderer.upload_model(&data))
-            .and_then(|model| {
-                let source = renderer.default_scene(model)?;
-                renderer.place_scene(cur_scene, source, Affine3A::from_translation(placement.translation))?;
-                scene_models.push(model);
-                Ok(())
-            })
-            .map_err(|source| ModelFileError {
-                operation: "place model",
-                path: placement.path.to_owned(),
-                source,
-            })?;
+    let empty = renderer.upload_model(&ModelData {
+        scenes: vec![SceneData::default()],
+        ..ModelData::default()
+    })?;
+    let mut model = None;
+    let mut cur_scene = renderer.default_scene(empty)?;
+    let mut startup_scene = cur_scene;
+    let mut scene_models = vec![empty];
+    let mut camera = renderer.initial_camera(cur_scene)?;
+    camera.set_rotation(0.0, 0.0, 0.0);
+    if args.model.is_none() && placements.is_empty() {
+        camera = args.configure_camera(camera)?;
     }
-    tracing::info!(variants = renderer.cached_mesh_pipeline_count(), "Cached mesh pipeline variants");
-
-    let scene = renderer.scene(cur_scene)?;
-    let camera_index = args.camera.map_or(0, |number| (number - 1) as usize);
-    let mut initial_camera = if args.camera.is_some() {
-        scene.cameras.get(camera_index).copied().ok_or(VkError::invalid_argument(
-            "camera selection",
-            "--camera",
-            "does not identify a camera in the selected scene",
-        ))?
-    } else {
-        renderer.initial_camera(cur_scene)?
-    };
-    if model.is_none() && scene.meshes.is_empty() {
-        initial_camera.set_rotation(0.0, 0.0, 0.0);
-    }
-    let mut camera = args.configure_camera(initial_camera)?;
-    let bounds = scene.visible_bounds();
     let mut navigation = Navigation::default();
     navigation.set_mouse_sensitivity(preferences.preferences().input.mouse_sensitivity);
-    navigation.load_view(&camera, bounds);
-    if scene.cameras.is_empty()
-        && !args.has_camera_pose()
-        && let Some(bounds) = bounds
-    {
-        navigation.frame_scene(&mut camera, bounds, window.inner_size());
-    }
-    let mut lights = scene.lights.clone();
+    navigation.load_view(&camera, None);
+    let mut lights = Vec::new();
 
     let mut environment_options = EnvironmentOptions::default();
     if let Some(size) = args.skybox_size {
         environment_options.max_size = (size != 0).then_some(size);
     }
-    let mut environment = match args.skybox.as_deref() {
-        Some(path) => Some(renderer.load_environment(path, environment_options)?),
-        None => create_default_environment(&mut renderer, environment_options, args.solid_background),
-    };
+    let mut environment = create_default_environment(&mut renderer, environment_options, args.solid_background);
     let mut gui = (!args.no_gui)
-        .then(|| Gui::new(&window, renderer.device(), camera.projection, camera_index, lights.len()))
+        .then(|| Gui::new(&window, renderer.device(), camera.projection, 0, lights.len()))
         .transpose()?;
 
     let mut fullscreen = false;
@@ -236,9 +173,18 @@ fn initialize_renderer<'a>(
     let mut background = BackgroundControls::new(args.solid_background);
     let mut should_exit = false;
     let mut asset_loads = AssetLoads::default();
+    if let Some(path) = &args.model {
+        asset_loads.enqueue(path.clone(), AssetSource::PrimaryModel);
+    }
+    for placement in placements {
+        asset_loads.enqueue(placement.path.to_owned(), AssetSource::Placement(placement.translation));
+    }
+    if let Some(path) = &args.skybox {
+        asset_loads.enqueue(path.clone(), AssetSource::Skybox);
+    }
 
-    // Vulkan needs a window handle during setup. Show the window once loading
-    // is complete, before trying to present to its surface.
+    // Vulkan needs a window handle during setup. Show the empty scene before
+    // the event loop starts loading the requested assets.
     window.set_visible(true);
     window.request_redraw();
 
@@ -250,7 +196,7 @@ fn initialize_renderer<'a>(
             }
             let consumed = gui.as_mut().is_some_and(|gui| gui.handle_event(&window, &event));
             if let WindowEvent::DroppedFile(path) = event {
-                asset_loads.enqueue(path);
+                asset_loads.enqueue(path, AssetSource::Interactive);
                 return;
             }
             if !args.lock_camera {
@@ -300,7 +246,9 @@ fn initialize_renderer<'a>(
                     match renderer.render(frame) {
                         Ok(FrameOutcome::Presented) => {
                             asset_loads.frame_presented();
-                            if let Some(remaining) = &mut remaining_frames {
+                            if !asset_loads.startup_pending()
+                                && let Some(remaining) = &mut remaining_frames
+                            {
                                 *remaining -= 1;
                                 if *remaining == 0 {
                                     elwt.exit();
@@ -333,47 +281,58 @@ fn initialize_renderer<'a>(
             }
             if let Some(paths) = file_picker.poll() {
                 for path in paths {
-                    asset_loads.enqueue(path);
+                    asset_loads.enqueue(path, AssetSource::Interactive);
                 }
             }
             if renderer.is_window_hidden() {
                 return;
             }
 
-            if let Some((path, decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
-                let result = match decoded {
-                    Ok(DecodedAsset::Model(data)) => match upload_loaded_model(&mut renderer, &data) {
-                        Ok(loaded) => {
-                            if let Err(err) = renderer.unload_models(&scene_models) {
-                                *error = Some(err.into());
-                                elwt.exit();
-                                return;
-                            }
-                            scene_models.clear();
-                            scene_models.push(loaded.model);
-                            model = Some(loaded.model);
-                            cur_scene = loaded.scene;
-                            camera = loaded.camera;
-                            lights = loaded.lights;
-                            if environment.is_none() {
-                                environment = create_default_environment(&mut renderer, environment_options, args.solid_background);
-                            }
-                            let scene = renderer.scene(cur_scene).unwrap();
-                            let bounds = scene.visible_bounds();
-                            navigation.load_view(&camera, bounds);
-                            if scene.cameras.is_empty()
-                                && let Some(bounds) = bounds
-                            {
-                                navigation.frame_scene(&mut camera, bounds, window.inner_size());
-                            }
-                            if let Some(gui) = &mut gui {
-                                gui.reset_scene_controls(&camera, lights.len());
-                            }
-                            Ok(())
+            if let Some((AssetRequest { path, source }, decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
+                let mut operation = if matches!(source, AssetSource::Placement(_)) {
+                    "place model"
+                } else {
+                    "load model"
+                };
+                let mut new_view = None;
+                let result: Result<(), Box<dyn Error>> = match (source, decoded) {
+                    (AssetSource::Placement(translation), Ok(DecodedAsset::Model(data))) => (|| {
+                        let placed = renderer.upload_model(&data)?;
+                        let scene = renderer.default_scene(placed)?;
+                        renderer.place_scene(startup_scene, scene, Affine3A::from_translation(translation))?;
+                        scene_models.push(placed);
+                        if cur_scene == startup_scene {
+                            new_view = Some(startup_camera(&renderer, startup_scene, args, model.is_none())?);
                         }
-                        Err(err) => Err(err.to_string()),
-                    },
-                    Ok(DecodedAsset::Environment(data)) => match renderer.create_environment_from_data(data, environment_options) {
+                        Ok(())
+                    })(),
+                    (_, Ok(DecodedAsset::Model(data))) => {
+                        operation = "upload model";
+                        let startup = source.is_startup().then_some(args);
+                        match upload_loaded_model(&mut renderer, &data, startup) {
+                            Ok(loaded) => {
+                                if let Err(err) = renderer.unload_models(&scene_models) {
+                                    *error = Some(err.into());
+                                    elwt.exit();
+                                    return;
+                                }
+                                scene_models.clear();
+                                scene_models.push(loaded.model);
+                                model = Some(loaded.model);
+                                cur_scene = loaded.scene;
+                                if source.is_startup() {
+                                    startup_scene = cur_scene;
+                                }
+                                new_view = Some((loaded.camera, loaded.camera_index));
+                                if environment.is_none() && !source.is_startup() {
+                                    environment = create_default_environment(&mut renderer, environment_options, args.solid_background);
+                                }
+                                Ok(())
+                            }
+                            Err(err) => Err(err.into()),
+                        }
+                    }
+                    (_, Ok(DecodedAsset::Environment(data))) => match renderer.create_environment_from_data(data, environment_options) {
                         Ok(loaded) => {
                             if let Some(previous) = environment {
                                 if let Err(err) = renderer.unload_environment(previous) {
@@ -385,16 +344,50 @@ fn initialize_renderer<'a>(
                             environment = Some(loaded);
                             Ok(())
                         }
-                        Err(err) => Err(err.to_string()),
+                        Err(err) => Err(err.into()),
                     },
-                    Err(err) => Err(err),
+                    (_, Err(err)) => Err(err),
                 };
                 match result {
-                    Ok(()) => tracing::info!(path = %path.display(), "Loaded asset"),
+                    Ok(()) => {
+                        if let Some((loaded_camera, camera_index)) = new_view {
+                            let scene = renderer.scene(cur_scene).unwrap();
+                            camera = loaded_camera;
+                            lights.clone_from(&scene.lights);
+                            let bounds = scene.visible_bounds();
+                            navigation.load_view(&camera, bounds);
+                            if scene.cameras.is_empty()
+                                && !(source.is_startup() && args.has_camera_pose())
+                                && let Some(bounds) = bounds
+                            {
+                                navigation.frame_scene(&mut camera, bounds, window.inner_size());
+                            }
+                            if let Some(gui) = &mut gui {
+                                gui.reset_scene_controls(&camera, camera_index, lights.len());
+                            }
+                        }
+                        if source.is_startup() && !asset_loads.startup_pending() {
+                            tracing::info!(variants = renderer.cached_mesh_pipeline_count(), "Cached mesh pipeline variants");
+                        }
+                        tracing::info!(path = %path.display(), "Loaded asset");
+                    }
+                    Err(err) if source.is_startup() => {
+                        *error = Some(match source {
+                            AssetSource::PrimaryModel | AssetSource::Placement(_) => ModelFileError {
+                                operation,
+                                path,
+                                source: err,
+                            }
+                            .into(),
+                            _ => err,
+                        });
+                        elwt.exit();
+                        return;
+                    }
                     Err(err) => {
                         tracing::warn!(path = %path.display(), error = %err, "Failed to load asset");
                         if let Some(gui) = &mut gui {
-                            gui.report_load_error(&path, &err);
+                            gui.report_load_error(&path, &err.to_string());
                         }
                     }
                 }
@@ -461,18 +454,43 @@ struct LoadedModel {
     model: ModelId,
     scene: SceneId,
     camera: Camera,
-    lights: Vec<LightData>,
+    camera_index: usize,
 }
 
-fn upload_loaded_model(renderer: &mut SceneRenderer, data: &ModelData) -> VulkanResult<LoadedModel> {
+fn upload_loaded_model(renderer: &mut SceneRenderer, data: &ModelData, startup: Option<&Arguments>) -> VulkanResult<LoadedModel> {
     let model = renderer.upload_model(data)?;
-    let scene = renderer.default_scene(model)?;
+    let scene = match startup.and_then(|args| args.scene) {
+        Some(index) => renderer.scene_id(model, index)?,
+        None => renderer.default_scene(model)?,
+    };
+    let (camera, camera_index) = match startup {
+        Some(args) => startup_camera(renderer, scene, args, false)?,
+        None => (renderer.initial_camera(scene)?, 0),
+    };
     Ok(LoadedModel {
         model,
         scene,
-        camera: renderer.initial_camera(scene)?,
-        lights: renderer.scene(scene)?.lights.clone(),
+        camera,
+        camera_index,
     })
+}
+
+fn startup_camera(renderer: &SceneRenderer, scene: SceneId, args: &Arguments, empty_root: bool) -> VulkanResult<(Camera, usize)> {
+    let scene_data = renderer.scene(scene)?;
+    let index = args.camera.map_or(0, |number| (number - 1) as usize);
+    let mut camera = if args.camera.is_some() {
+        scene_data.cameras.get(index).copied().ok_or(VkError::invalid_argument(
+            "camera selection",
+            "--camera",
+            "does not identify a camera in the selected scene",
+        ))?
+    } else {
+        renderer.initial_camera(scene)?
+    };
+    if empty_root && scene_data.meshes.is_empty() {
+        camera.set_rotation(0.0, 0.0, 0.0);
+    }
+    Ok((args.configure_camera(camera)?, index))
 }
 
 fn create_default_environment(

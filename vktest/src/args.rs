@@ -58,7 +58,7 @@ pub(crate) struct Arguments {
     camera_fov: Option<f32>,
     #[arg(long, help = "Ignore keyboard camera movement and mouse look")]
     pub lock_camera: bool,
-    #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Exit after this many successfully presented frames")]
+    #[arg(long, value_parser = value_parser!(u64).range(1..), help = "Exit after presenting this many frames once startup assets are ready")]
     pub frame_limit: Option<u64>,
 }
 
