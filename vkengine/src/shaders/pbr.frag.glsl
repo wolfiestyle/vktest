@@ -71,6 +71,40 @@ float volumePathLength(vec3 rayDirection, float thickness) {
     float meshUnitsPerWorldUnit = length(rayDirection * meshNormalMatrix(frag.transform_offset));
     return meshUnitsPerWorldUnit > 0.0 ? thickness / meshUnitsPerWorldUnit : 0.0;
 }
+
+vec3 sampleTransmissionMip(vec2 uv, int mip) {
+    vec2 size = vec2(textureSize(opaqueScene, mip));
+    vec2 f = fract(uv * size - 0.5);
+    vec2 invF = 1.0 - f;
+
+    // Pair adjacent cubic B-spline weights so each 2x2 group needs one fetch.
+    vec2 outerLow = invF * invF * invF / 6.0;
+    vec2 outerHigh = f * f * f / 6.0;
+    vec2 innerLow = (4.0 + f * f * (3.0 * f - 6.0)) / 6.0;
+    vec2 weightLow = outerLow + innerLow;
+    vec2 weightHigh = 1.0 - weightLow;
+
+    // Keep the base mip bilinear so clear transmission stays sharp.
+    vec2 scale = min(float(mip), 1.0) / size;
+    vec2 low = uv + (-f - outerLow / weightLow) * scale;
+    vec2 high = uv + (invF + outerHigh / weightHigh) * scale;
+
+    float lod = float(mip);
+    vec3 top = mix(textureLod(opaqueScene, low, lod).rgb,
+                   textureLod(opaqueScene, vec2(high.x, low.y), lod).rgb, weightHigh.x);
+    vec3 bottom = mix(textureLod(opaqueScene, vec2(low.x, high.y), lod).rgb,
+                      textureLod(opaqueScene, high, lod).rgb, weightHigh.x);
+    return mix(top, bottom, weightHigh.y);
+}
+
+vec3 sampleTransmission(vec2 uv, float lod, int maxMip) {
+    int lowerMip = int(lod);
+    int upperMip = min(lowerMip + 1, maxMip);
+    // Reconstruct each mip on its own texel grid to avoid seams at fractional LODs.
+    vec3 lower = sampleTransmissionMip(uv, lowerMip);
+    vec3 upper = sampleTransmissionMip(uv, upperMip);
+    return mix(lower, upper, fract(lod));
+}
 #endif
 
 vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, float transmission) {
@@ -179,9 +213,11 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
             }
         }
         vec2 uv = snapshotPixel / vec2(textureSize(opaqueScene, 0));
-        float mip = roughness * transmissionRoughnessScale * float(textureQueryLevels(opaqueScene) - 1);
-        mip += transmission_pass.lod_bias * smoothstep(0.0, 1.0, mip);
-        vec3 background = textureLod(opaqueScene, uv, mip).rgb;
+        int maxMip = textureQueryLevels(opaqueScene) - 1;
+        float mip = roughness * transmissionRoughnessScale * float(maxMip);
+        // Ramp over enough of the mip range to keep the biased LOD increasing with roughness.
+        mip += transmission_pass.lod_bias * smoothstep(0.0, 1.5, mip);
+        vec3 background = sampleTransmission(uv, clamp(mip, 0.0, float(maxMip)), maxMip);
         ambient += background * volumeTransmittance * albedo * max(Edss, vec3(0.0)) * transmission;
     }
 #endif

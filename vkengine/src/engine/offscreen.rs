@@ -77,8 +77,8 @@ impl OpaqueSnapshot {
     pub(crate) fn lod_bias(&self) -> f32 {
         #[cfg(feature = "scene")]
         if self.filtered_mips.is_some() {
-            // The binomial kernel produces a wider footprint than box downsampling.
-            return -0.4;
+            // Use finer mips to compensate for the wider binomial footprint.
+            return -0.75;
         }
         0.0
     }

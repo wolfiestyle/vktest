@@ -12,13 +12,22 @@ void main() {
     }
 
     vec2 uv = (vec2(coord) + 0.5) / vec2(size);
-    // At a 2x reduction each bilinear fetch pairs the outer and inner taps of
-    // [1, 3, 3, 1] / 8 in each axis. Adjacent output footprints overlap.
-    vec2 offset = 0.75 / vec2(textureSize(sourceMip, 0));
-    vec4 color =
+    // At a 2x reduction, pair adjacent taps of [1, 5, 10, 10, 5, 1] / 32.
+    vec2 offset = (5.0 / 3.0) / vec2(textureSize(sourceMip, 0));
+    const float outerWeight = 3.0 / 16.0;
+    const float innerWeight = 10.0 / 16.0;
+    vec4 corners =
         textureLod(sourceMip, uv + vec2(-offset.x, -offset.y), 0.0) +
         textureLod(sourceMip, uv + vec2( offset.x, -offset.y), 0.0) +
         textureLod(sourceMip, uv + vec2(-offset.x,  offset.y), 0.0) +
         textureLod(sourceMip, uv + vec2( offset.x,  offset.y), 0.0);
-    imageStore(targetMip, coord, 0.25 * color);
+    vec4 sides =
+        textureLod(sourceMip, uv - vec2(offset.x, 0.0), 0.0) +
+        textureLod(sourceMip, uv + vec2(offset.x, 0.0), 0.0) +
+        textureLod(sourceMip, uv - vec2(0.0, offset.y), 0.0) +
+        textureLod(sourceMip, uv + vec2(0.0, offset.y), 0.0);
+    vec4 center = textureLod(sourceMip, uv, 0.0);
+    imageStore(targetMip, coord, corners * (outerWeight * outerWeight)
+                               + sides * (outerWeight * innerWeight)
+                               + center * (innerWeight * innerWeight));
 }

@@ -6,7 +6,7 @@ use ash::vk;
 use inline_spirv::include_spirv;
 use std::{slice, sync::Arc};
 
-/// A separable 4-tap binomial downsample, evaluated in one dispatch per RGBA16F mip.
+/// A separable 6-tap binomial downsample, evaluated in one dispatch per RGBA16F mip.
 pub(super) struct BlurMipDownsampler {
     pipeline: Pipeline,
     _descriptor_layout: VkOwned<vk::DescriptorSetLayout>,
