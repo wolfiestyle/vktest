@@ -1,6 +1,7 @@
 #version 450
-
 layout(local_size_x = 64) in;
+
+const float Epsilon = 1.1920928955078125e-7;
 
 // Matches CullCandidate in scene/culling.rs. The fourth min component marks valid bounds.
 struct Candidate {
@@ -53,7 +54,7 @@ bool intersectsFrustum(Candidate candidate) {
     vec4 lo = vec4(candidate.bounds_min.xyz, 1.0);
     vec4 hi = vec4(candidate.bounds_max.xyz, 1.0);
     // Match the CPU frustum's Vulkan clip planes and conservative roundoff margin.
-    vec4 roundoff = (abs(rows[0]) + abs(rows[1]) + abs(rows[2]) + abs(rows[3])) * (8.0 * 1.1920928955078125e-7);
+    vec4 roundoff = (abs(rows[0]) + abs(rows[1]) + abs(rows[2]) + abs(rows[3])) * (8.0 * Epsilon);
     float tolerance = dot(roundoff, max(abs(lo), abs(hi)));
     vec4 planes[6] = vec4[6](rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1], rows[3] - rows[1],
                             rows[2], rows[3] - rows[2]);

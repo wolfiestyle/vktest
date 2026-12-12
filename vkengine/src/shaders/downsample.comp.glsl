@@ -1,6 +1,6 @@
 #version 450
-
 layout(local_size_x = 8, local_size_y = 8) in;
+
 layout(binding = 0) uniform sampler2D sourceMip;
 layout(rgba16f, binding = 1) uniform writeonly image2D targetMip;
 

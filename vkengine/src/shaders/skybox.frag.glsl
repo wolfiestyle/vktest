@@ -1,5 +1,6 @@
 #version 450
 #include "presentation.inc.glsl"
+
 layout(constant_id = 0) const bool targetIsSrgb = true;
 layout(constant_id = 2) const bool linearHdr = false;
 layout(push_constant) uniform PushConstants {

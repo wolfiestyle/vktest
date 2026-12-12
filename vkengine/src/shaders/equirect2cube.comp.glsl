@@ -9,6 +9,24 @@ layout(push_constant) uniform Projection {
     uint openExrLatlong;
 };
 
+vec2 cubemapDirToEquirect(vec3 dir) {
+    // Odd-sized faces can sample directly at a pole, where longitude is arbitrary.
+    float longitude = all(equal(dir.xz, vec2(0.0))) ? 0.0 : atan(dir.z, dir.x);
+    return vec2(
+        0.5 + longitude / TwoPI,
+        acos(dir.y) / PI
+    );
+}
+
+vec2 cubemapDirToOpenExr(vec3 dir) {
+    // OpenEXR puts +Z at longitude zero and its poles and seam at texel centers.
+    float longitude = dir.z == 0.0 ? sign(dir.x) * (PI * 0.5) : atan(dir.x, dir.z);
+    return vec2(
+        0.5 - longitude / TwoPI,
+        acos(dir.y) / PI
+    );
+}
+
 void main() {
     ivec2 size = imageSize(outputTex);
     if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(size)))) {
@@ -18,9 +36,7 @@ void main() {
     vec3 dir = getCubemapDir(gl_GlobalInvocationID, size);
     vec2 uv;
     if (openExrLatlong != 0) {
-        // OpenEXR puts +Z at longitude zero and its poles and seam at texel centers.
-        float longitude = dir.z == 0.0 ? sign(dir.x) * (PI * 0.5) : atan(dir.x, dir.z);
-        uv = vec2(0.5 - longitude / TwoPI, acos(dir.y) / PI);
+        uv = cubemapDirToOpenExr(dir);
         vec2 inputSize = vec2(textureSize(inputTex, 0));
         uv = (uv * (inputSize - 1.0) + 0.5) / inputSize;
     } else {
