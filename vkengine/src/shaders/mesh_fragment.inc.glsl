@@ -39,8 +39,10 @@ float meshTransmission(vec2 transmissionUV) {
 vec4 meshOutputColor(vec3 color, float baseAlpha, float metallic, vec2 transmissionUV) {
     float alpha = meshCoverage(baseAlpha);
     if (material.transmission_factor > 0.0) {
-        // Approximate optical transmission with the existing premultiplied blend pass.
-        alpha *= 1.0 - meshTransmission(transmissionUV) * (1.0 - clamp(metallic, 0.0, 1.0));
+        // Retain some shaded surface color when alpha blending stands in for optical transmission.
+        const float fullyTransmissiveOpacity = 0.15;
+        float transmission = meshTransmission(transmissionUV) * (1.0 - clamp(metallic, 0.0, 1.0));
+        alpha *= mix(1.0, fullyTransmissiveOpacity, transmission);
     }
     return vec4(color * alpha, alpha);
 }
