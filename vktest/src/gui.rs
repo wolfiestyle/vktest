@@ -636,12 +636,13 @@ fn light_controls(ui: &mut egui::Ui, lights: &mut Vec<LightData>, num_lights: &m
                 });
             }
             ui.horizontal(|ui| {
+                // Imported glTF intensities can exceed 100 even for a single channel.
                 ui.label("R");
-                ui.add(egui::DragValue::new(&mut light.color.x).speed(0.1).range(0.0..=100.0));
+                ui.add(egui::DragValue::new(&mut light.color.x).speed(0.1).range(0.0..=f32::MAX));
                 ui.label("G");
-                ui.add(egui::DragValue::new(&mut light.color.y).speed(0.1).range(0.0..=100.0));
+                ui.add(egui::DragValue::new(&mut light.color.y).speed(0.1).range(0.0..=f32::MAX));
                 ui.label("B");
-                ui.add(egui::DragValue::new(&mut light.color.z).speed(0.1).range(0.0..=100.0));
+                ui.add(egui::DragValue::new(&mut light.color.z).speed(0.1).range(0.0..=f32::MAX));
             });
             ui.horizontal(|ui| {
                 if ui.radio(is_dir, "Dir").clicked() {

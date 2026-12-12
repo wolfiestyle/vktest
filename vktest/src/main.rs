@@ -288,7 +288,12 @@ fn initialize_renderer<'a>(
                 return;
             }
 
-            if let Some((AssetRequest { path, source }, decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
+            if let Some((AssetRequest { path, source }, mut decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
+                if let (Some(scale), Ok(DecodedAsset::Model(data))) = (args.gltf_light_scale, &mut decoded) {
+                    for light in data.scenes.iter_mut().flat_map(|scene| &mut scene.lights) {
+                        light.color *= scale;
+                    }
+                }
                 let mut operation = if matches!(source, AssetSource::Placement(_)) {
                     "place model"
                 } else {

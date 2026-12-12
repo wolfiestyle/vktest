@@ -584,7 +584,7 @@ impl LightData {
     pub fn from_gltf(light: &gltf_import::Light, node: &gltf_import::Node) -> Self {
         let pos = Vec3::from(node.transform.translation);
         let direction = node.transform.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
-        let color = Vec3::from(light.color);
+        let color = Vec3::from(light.color) * light.intensity;
         use gltf_import::LightType;
 
         match light.type_ {
@@ -592,19 +592,17 @@ impl LightData {
                 pos,
                 type_: 0.0,
                 direction,
-                color: color * (light.intensity / 683.0), //FIXME: need physical units (blender sets a light with intensity 1 to this value)
+                color,
                 ..Default::default()
             },
             LightType::Point => LightData {
                 pos,
                 type_: 1.0,
                 direction,
-                color: color * light.intensity,
+                color,
                 ..Default::default()
             },
-            LightType::Spot { inner_angle, outer_angle } => {
-                LightData::spot(pos, direction, color * light.intensity, inner_angle, outer_angle)
-            }
+            LightType::Spot { inner_angle, outer_angle } => LightData::spot(pos, direction, color, inner_angle, outer_angle),
         }
     }
 }
@@ -745,6 +743,36 @@ mod tests {
             }
         );
         assert_ne!(cameras[2].get_projection(2.0, true), cameras[2].get_projection(1.0, true));
+    }
+
+    #[test]
+    fn imports_punctual_lights_on_a_common_intensity_scale() {
+        let data = GltfData::from_memory(
+            br#"{
+                "asset": {"version": "2.0"},
+                "extensionsUsed": ["KHR_lights_punctual"],
+                "extensions": {"KHR_lights_punctual": {"lights": [
+                    {"type": "directional", "color": [1.0, 0.5, 0.25], "intensity": 2.0},
+                    {"type": "point", "color": [1.0, 0.5, 0.25], "intensity": 2.0},
+                    {"type": "spot", "color": [1.0, 0.5, 0.25], "intensity": 2.0, "spot": {}}
+                ]}},
+                "scenes": [{"nodes": [0, 1, 2]}],
+                "nodes": [
+                    {"extensions": {"KHR_lights_punctual": {"light": 0}}},
+                    {"extensions": {"KHR_lights_punctual": {"light": 1}}},
+                    {"extensions": {"KHR_lights_punctual": {"light": 2}}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let model = ModelData::from_gltf(&data).unwrap();
+        let [directional, point, spot] = model.scenes[0].lights.as_slice() else {
+            panic!("expected three imported lights");
+        };
+        assert!(directional.is_directional() && point.is_point() && spot.is_spot());
+        for light in [directional, point, spot] {
+            assert_eq!(light.color, Vec3::new(2.0, 1.0, 0.5));
+        }
     }
 
     #[test]

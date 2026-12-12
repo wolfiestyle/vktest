@@ -12,6 +12,8 @@ pub(crate) struct Arguments {
     pub model: Option<PathBuf>,
     #[arg(long, help = "Fail to load glTF models with unusable image sources")]
     pub strict_images: bool,
+    #[arg(long, value_name = "FACTOR", value_parser = parse_gltf_light_scale, help = "Scale imported glTF lights independently of the sky and exposure (0 to 1, default: 1)")]
+    pub gltf_light_scale: Option<f32>,
     #[arg(long, num_args = 2, value_names = ["FILE", "X,Y,Z"], allow_hyphen_values = true, help = "Place a glTF model at a translation in the initial scene (repeatable)")]
     place: Vec<OsString>,
     #[arg(short, long, help = "Skybox panorama (.exr or .hdr) or tagged OpenEXR cubemap")]
@@ -201,6 +203,15 @@ fn parse_fov(value: &str) -> Result<f32, &'static str> {
     Ok(degrees)
 }
 
+fn parse_gltf_light_scale(value: &str) -> Result<f32, &'static str> {
+    const ERROR: &str = "expected a light scale between 0 and 1";
+    let scale = value.parse::<f32>().map_err(|_| ERROR)?;
+    if !(0.0..=1.0).contains(&scale) {
+        return Err(ERROR);
+    }
+    Ok(scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +260,21 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn parses_gltf_light_scale() {
+        assert_eq!(Arguments::try_parse_from(["vktest"]).unwrap().gltf_light_scale, None);
+        for scale in ["0", "0.0014641288", "1"] {
+            let args = Arguments::try_parse_from(["vktest", "--gltf-light-scale", scale]).unwrap();
+            assert_eq!(args.gltf_light_scale, Some(scale.parse::<f32>().unwrap()));
+        }
+        for scale in ["--gltf-light-scale=-0.1", "--gltf-light-scale=1.1", "--gltf-light-scale=NaN"] {
+            assert_eq!(
+                Arguments::try_parse_from(["vktest", scale]).err().unwrap().kind(),
+                ErrorKind::ValueValidation
+            );
+        }
     }
 
     #[test]
