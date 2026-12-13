@@ -16,6 +16,7 @@ use glam::Vec3;
 use gltf_import::{AlphaMode, GltfData, Material, TextureInfo, TextureUvSets};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
 pub use crate::model::GltfImagePolicy;
 pub use crate::scene::{BlendRenderer as GltfBlendRenderer, Scene as GltfScene, SceneMesh as GltfMesh, SceneModel as GltfModel};
@@ -319,6 +320,8 @@ fn convert_texture_source(
         let (image, srgb, id) = decoded_gltf_texture(texture, gltf, warnings)?;
         let srgb = expected_srgb.unwrap_or(srgb);
         Ok(*images.pixels.entry((id, srgb)).or_insert_with(|| {
+            let started = Instant::now();
+            let source = image.color();
             let pixels = decoded_pixels(image, srgb);
             let image = ImageId(images.images.len());
             images.images.push(TextureImage::Pixels(TexturePixels {
@@ -331,6 +334,7 @@ fn convert_texture_source(
                 },
             }));
             images.diagnostics.original_indices.insert(image, id);
+            tracing::debug!(?id, ?source, format = ?pixels.format, size = ?pixels.size, elapsed = ?started.elapsed(), "Converted glTF pixels");
             image
         }))
     };

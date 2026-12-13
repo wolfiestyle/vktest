@@ -204,7 +204,10 @@ fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> V
         elapsed = ?started.elapsed(),
         "Imported glTF model"
     );
-    ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)
+    let started = Instant::now();
+    let model = ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)?;
+    tracing::info!(path = %path.display(), model_role, elapsed = ?started.elapsed(), "Converted glTF model");
+    Ok(model)
 }
 
 #[cfg(test)]

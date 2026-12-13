@@ -14,6 +14,7 @@ use std::io::{self, BufReader};
 use std::ops;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct GltfData {
@@ -100,13 +101,17 @@ impl GltfData {
             .map(|texture| Texture::from_gltf(texture, image_count))
             .collect::<ImportResult<_>>()?;
         let buffers = BufferData::import_buffers(&gltf.document, gltf.blob, directory)?;
+        let started = Instant::now();
         let images = Image::import_images(&gltf.document, &buffers, directory);
+        tracing::info!(images = images.len(), elapsed = ?started.elapsed(), "Imported glTF images");
         let materials = gltf
             .document
             .materials()
             .map(Material::try_from)
             .collect::<ImportResult<Vec<_>>>()?;
+        let started = Instant::now();
         let meshes = crate::mesh::import_meshes(&gltf.document, &buffers, &materials)?;
+        tracing::info!(meshes = meshes.len(), elapsed = ?started.elapsed(), "Imported glTF meshes");
         let nodes = gltf.document.nodes().map(From::from).collect();
         let scenes = gltf.document.scenes().map(From::from).collect();
         let cameras = gltf.document.cameras().map(From::from).collect();

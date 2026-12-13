@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ash::vk;
 use exr::meta::attribute::{Chromaticities, EnvironmentMap, SampleType};
@@ -46,6 +47,7 @@ enum ExrPixels {
 impl EnvironmentData {
     /// Decode an environment file. OpenEXR retains its native sample precision and Radiance HDR decodes to linear RGB32F.
     pub fn from_file(path: impl AsRef<Path>) -> VulkanResult<Self> {
+        let started = Instant::now();
         let path = path.as_ref();
         let extension = path.extension().unwrap_or_default();
         let open = || File::open(path).map(BufReader::new).map_err(image::ImageError::IoError);
@@ -56,10 +58,12 @@ impl EnvironmentData {
         } else {
             image::open(path).map(EnvironmentPixels::Image)
         };
-        result.map(Self).map_err(|source| VkError::EnvironmentImage {
+        let pixels = result.map_err(|source| VkError::EnvironmentImage {
             path: path.to_owned(),
             source,
-        })
+        })?;
+        tracing::info!(path = %path.display(), elapsed = ?started.elapsed(), "Decoded environment image");
+        Ok(Self(pixels))
     }
 
     pub(super) fn upload(self, device: &Arc<VulkanDevice>, max_size: Option<u32>) -> VulkanResult<UploadedEnvironment> {

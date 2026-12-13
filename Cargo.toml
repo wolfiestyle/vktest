@@ -33,9 +33,21 @@ urlencoding = "2.1.3"
 winit = "0.30.12"
 yastl = "0.1.2"
 
-# Always compile deps with optimization.
-# Some crates, like image, are *really* slow on unoptimized debug mode
-[profile.dev.package."*"]
+# PNG and EXR decoding and RGB-to-RGBA conversion dominate unoptimized debug startup.
+# Optimize just these crates to keep asset loading fast without optimizing every dependency.
+[profile.dev.package.image]
+opt-level = 1
+
+[profile.dev.package.png]
+opt-level = 1
+
+[profile.dev.package.fdeflate]
+opt-level = 1
+
+[profile.dev.package.miniz_oxide]
+opt-level = 1
+
+[profile.dev.package.exr]
 opt-level = 1
 
 # For profiling support

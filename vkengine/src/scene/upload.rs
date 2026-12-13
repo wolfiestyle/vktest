@@ -33,6 +33,7 @@ impl SceneModel {
 pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
+    let validation = started.elapsed();
     let device = engine.device();
     let max_storage_range = device.dev_info().max_storage_buffer_range as usize;
     let primitive_count = data.meshes.iter().map(|mesh| mesh.primitives.len()).sum::<usize>();
@@ -44,7 +45,10 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
         ));
     }
 
+    let materials_started = Instant::now();
     let mut resources = upload_materials(engine, data)?;
+    let materials = materials_started.elapsed();
+    let geometry_started = Instant::now();
     let default = MaterialDesc::default();
     let mut draw_records = Vec::with_capacity(primitive_count);
     let mut prepared_meshes = Vec::with_capacity(data.meshes.len());
@@ -81,6 +85,7 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
         }
     }
     resources.upload_draw_records(&draw_records)?;
+    let geometry = geometry_started.elapsed();
     let resources = Arc::new(resources);
     let meshes: Vec<_> = prepared_meshes
         .into_iter()
@@ -122,6 +127,9 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
         scenes = scenes.len(),
         meshes = meshes.len(),
         textures = data.textures.len(),
+        ?validation,
+        ?materials,
+        ?geometry,
         elapsed = ?started.elapsed(),
         "Uploaded model"
     );
