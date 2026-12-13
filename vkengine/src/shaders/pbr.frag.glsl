@@ -2,6 +2,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #include "pbr.inc.glsl"
 #include "presentation.inc.glsl"
+#include "irradiance_sh.inc.glsl"
 
 layout(constant_id = 0) const bool targetIsSrgb = true;
 
@@ -20,6 +21,7 @@ layout(set = 0, binding = 1, std140) readonly buffer LightBuffer {
 layout(set = 0, binding = 2) uniform samplerCube irradianceMap;
 layout(set = 0, binding = 3) uniform samplerCube prefilterMap;
 layout(set = 0, binding = 4) uniform sampler2D BRDF_lut;
+layout(set = 0, binding = 9) uniform sampler2D irradianceSH;
 
 #ifdef SCENE_TRANSMISSION
 layout(set = 2, binding = 0) uniform sampler2D opaqueScene;
@@ -190,7 +192,8 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     // IBL
     int maxLod = textureQueryLevels(prefilterMap) - 1;
     vec3 radiance = textureLod(prefilterMap, R, roughness * maxLod).rgb;
-    vec3 irradiance = texture(irradianceMap, N).rgb;
+    vec3 irradiance = shCoefficientCount > 0 ? evaluateIrradianceSH(irradianceSH, N)
+                                            : texture(irradianceMap, N).rgb;
     vec2 envBRDF = texture(BRDF_lut, vec2(NdotV, roughness)).rg;
 
     vec3 kS = fresnelSchlickRoughness(NdotV, F0, roughness);

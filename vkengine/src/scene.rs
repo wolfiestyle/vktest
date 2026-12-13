@@ -22,11 +22,13 @@ use glam::Affine3A;
 use crate::engine::offscreen::{HdrCompositor, TransmissionFrame, presentation_target};
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::model::{MeshId, ModelData};
+use crate::renderer::{MeshLighting, ShIrradiance};
 use crate::{
     Baker, Camera, ComputePayload, CubeData, DeviceSelection, DrawPayload, GraphicsPipelineTarget, ImageData, LightData, ProceduralSky,
     SkyboxRenderer, Texture, VkError, VulkanDevice, VulkanEngine, VulkanResult,
 };
 
+pub use crate::baker::DiffuseIrradiance;
 use crate::baker::PanoramaProjection;
 use crate::tonemap::ToneMapParams;
 pub use crate::{ComputeContext, EXPOSURE_EV_RANGE, OverlayContext, ToneMapper};
@@ -224,8 +226,23 @@ struct RegisteredModel {
 
 struct Environment {
     skybox: Texture,
-    irradiance: Texture,
+    irradiance: DiffuseEnvironment,
+    alternate_irradiance: Vec<(DiffuseIrradiance, DiffuseEnvironment)>,
     prefiltered: Texture,
+}
+
+impl Environment {
+    fn irradiance(&self, mode: DiffuseIrradiance) -> &DiffuseEnvironment {
+        self.alternate_irradiance
+            .iter()
+            .find(|(baked_mode, _)| *baked_mode == mode)
+            .map_or(&self.irradiance, |(_, irradiance)| irradiance)
+    }
+}
+
+enum DiffuseEnvironment {
+    Cubemap(Texture),
+    Sh(ShIrradiance),
 }
 
 struct FramePerformanceWindow {
@@ -255,6 +272,8 @@ pub struct SceneRenderer {
     next_asset_index: usize,
     models: HashMap<usize, RegisteredModel>,
     environments: HashMap<usize, Environment>,
+    diffuse_irradiance: DiffuseIrradiance,
+    bake_diffuse_irradiance_variants: bool,
     brdf_lut: Option<Texture>,
     black_cubemap: Texture,
     neutral_brdf: Texture,
@@ -319,6 +338,8 @@ impl SceneRenderer {
             next_asset_index: 0,
             models: HashMap::new(),
             environments: HashMap::new(),
+            diffuse_irradiance: DiffuseIrradiance::default(),
+            bake_diffuse_irradiance_variants: false,
             brdf_lut: None,
             black_cubemap,
             neutral_brdf,
@@ -531,6 +552,22 @@ impl SceneRenderer {
         self.create_environment_from_data(EnvironmentData::from_file(path)?, options)
     }
 
+    /// Get the selected diffuse irradiance mode.
+    pub fn diffuse_irradiance(&self) -> DiffuseIrradiance {
+        self.diffuse_irradiance
+    }
+
+    /// Select the diffuse representation for subsequent bakes and environments with comparison variants.
+    /// Environments baked with a single mode retain their original representation.
+    pub fn set_diffuse_irradiance(&mut self, mode: DiffuseIrradiance) {
+        self.diffuse_irradiance = mode;
+    }
+
+    /// Bake all diffuse representations when creating an environment to allow switching at runtime.
+    pub fn set_bake_diffuse_irradiance_variants(&mut self, enabled: bool) {
+        self.bake_diffuse_irradiance_variants = enabled;
+    }
+
     /// Upload a decoded environment file and bake its lighting maps.
     pub fn create_environment_from_data(&mut self, data: EnvironmentData, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
         match data.upload(self.device(), options.max_size)? {
@@ -550,7 +587,7 @@ impl SceneRenderer {
     ) -> VulkanResult<EnvironmentId> {
         let baker = Baker::new(&self.engine)?;
         let skybox = baker.panorama_to_cubemap(panorama, projection, true, options.max_size)?;
-        self.bake_environment(&baker, skybox)
+        self.bake_environment(&baker, skybox, Some((panorama, projection)))
     }
 
     /// Generate an HDR sky cubemap and bake its lighting maps.
@@ -581,11 +618,29 @@ impl SceneRenderer {
             "cubemap",
         )?;
         let baker = Baker::new(&self.engine)?;
-        self.bake_environment(&baker, cubemap)
+        self.bake_environment(&baker, cubemap, None)
     }
 
-    fn bake_environment(&mut self, baker: &Baker, skybox: Texture) -> VulkanResult<EnvironmentId> {
-        let irradiance = baker.generate_irradiance_map(&skybox)?;
+    fn bake_environment(
+        &mut self, baker: &Baker, skybox: Texture, panorama: Option<(&Texture, PanoramaProjection)>,
+    ) -> VulkanResult<EnvironmentId> {
+        let bake_diffuse = |mode| match mode {
+            DiffuseIrradiance::Cubemap => baker.generate_irradiance_map(&skybox).map(DiffuseEnvironment::Cubemap),
+            mode => {
+                let (source, projection) = panorama.map_or((&skybox, None), |(source, projection)| (source, Some(projection)));
+                Baker::project_diffuse_irradiance(&self.engine, source, projection, mode).map(DiffuseEnvironment::Sh)
+            }
+        };
+        let irradiance = bake_diffuse(self.diffuse_irradiance)?;
+        let alternate_irradiance = if self.bake_diffuse_irradiance_variants {
+            DiffuseIrradiance::ALL
+                .into_iter()
+                .filter(|mode| *mode != self.diffuse_irradiance)
+                .map(|mode| bake_diffuse(mode).map(|irradiance| (mode, irradiance)))
+                .collect::<VulkanResult<_>>()?
+        } else {
+            Vec::new()
+        };
         let prefiltered = baker.generate_prefilter_map(&skybox)?;
         if self.brdf_lut.is_none() {
             self.brdf_lut = Some(baker.generate_brdf_lut()?);
@@ -600,6 +655,7 @@ impl SceneRenderer {
             Environment {
                 skybox,
                 irradiance,
+                alternate_irradiance,
                 prefiltered,
             },
         );
@@ -749,19 +805,23 @@ impl SceneRenderer {
         let environment = frame
             .environment
             .map(|id| Self::environment(self.id, &self.environments, id))
-            .transpose()?;
+            .transpose()?
+            .map(|env| (env, env.irradiance(self.diffuse_irradiance)));
         let (clear_color, skybox_view) = match frame.background {
             Background::Clear(color) => (Some(color), None),
             Background::Skybox(view) => {
-                let env = environment.ok_or(VkError::invalid_argument(
+                let (env, irradiance) = environment.ok_or(VkError::invalid_argument(
                     "SceneRenderer::render_with_compute",
                     "frame.environment",
                     "a skybox requires an environment",
                 ))?;
                 let view = match view {
-                    SkyboxView::Environment { lod } => (&env.skybox, lod),
-                    SkyboxView::Irradiance => (&env.irradiance, 0.0),
-                    SkyboxView::Prefiltered { lod } => (&env.prefiltered, lod),
+                    SkyboxView::Environment { lod } => (&env.skybox, lod, None),
+                    SkyboxView::Irradiance => match irradiance {
+                        DiffuseEnvironment::Cubemap(texture) => (texture, 0.0, None),
+                        DiffuseEnvironment::Sh(texture) => (&self.black_cubemap, 0.0, Some(texture)),
+                    },
+                    SkyboxView::Prefiltered { lod } => (&env.prefiltered, lod, None),
                 };
                 (None, Some(view))
             }
@@ -786,14 +846,13 @@ impl SceneRenderer {
         } else {
             swapchain_target
         };
-        let skybox = if let Some((cubemap, lod)) = skybox_view {
+        let skybox = if let Some((cubemap, lod, sh)) = skybox_view {
             if self.skybox.is_none() {
                 self.skybox = Some(SkyboxRenderer::new_for_target(engine, scene_target)?);
             }
             let skybox = self.skybox.as_mut().unwrap();
-            skybox.rebuild_pipeline_for_target(engine, scene_target)?;
             skybox.lod = lod;
-            Some((skybox, cubemap))
+            Some((skybox, cubemap, sh))
         } else {
             None
         };
@@ -806,9 +865,26 @@ impl SceneRenderer {
         engine.update();
         let engine = &*engine;
 
-        let (irradiance, prefiltered, brdf) = environment.map_or((&self.black_cubemap, &self.black_cubemap, &self.neutral_brdf), |env| {
-            (&env.irradiance, &env.prefiltered, self.brdf_lut.as_ref().unwrap())
-        });
+        let lighting = environment.map_or(
+            MeshLighting {
+                irradiance: &self.black_cubemap,
+                prefiltered: &self.black_cubemap,
+                brdf: &self.neutral_brdf,
+                sh: None,
+            },
+            |(env, irradiance)| {
+                let (irradiance, sh) = match irradiance {
+                    DiffuseEnvironment::Cubemap(texture) => (texture, None),
+                    DiffuseEnvironment::Sh(sh) => (&self.black_cubemap, Some(sh)),
+                };
+                MeshLighting {
+                    irradiance,
+                    prefiltered: &env.prefiltered,
+                    brdf: self.brdf_lut.as_ref().unwrap(),
+                    sh,
+                }
+            },
+        );
         let model = self.models.get_mut(&frame.scene.model.index).unwrap();
         let meshes = &mut model.rendered.scenes[frame.scene.index].meshes;
         let opaque = &mut model.opaque_scenes[frame.scene.index];
@@ -821,9 +897,9 @@ impl SceneRenderer {
         self.mesh_visibility.clear();
         let mut skybox_draw = None;
         let overlay_draw: Option<VulkanResult<DrawPayload>> = self.pool.scoped(|scope| {
-            if let Some((skybox, cubemap)) = skybox {
+            if let Some((skybox, cubemap, sh)) = skybox {
                 let result = &mut skybox_draw;
-                scope.execute(move || *result = Some(skybox.render_for_target(engine, scene_target, cubemap)));
+                scope.execute(move || *result = Some(skybox.render_for_target(engine, scene_target, cubemap, sh)));
             }
             for &index in &opaque.blended_meshes {
                 let mesh = &mut meshes[index];
@@ -842,7 +918,6 @@ impl SceneRenderer {
                 .and_then(|overlay| overlay.record(&engine.draw_context(overlay_target)).transpose())
         });
 
-        let lighting = [irradiance, prefiltered, brdf];
         let prepared_indices = opaque
             .blended_meshes
             .iter()

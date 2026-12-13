@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vkengine::scene::{
-    Background, EXPOSURE_EV_RANGE, FrameStats, HDR_HEADROOM_RANGE, ModelId, Overlay, RenderSettings, SceneId, SceneRenderer, SkyboxView,
-    ToneMapper, TransmissionPasses,
+    Background, DiffuseIrradiance, EXPOSURE_EV_RANGE, FrameStats, HDR_HEADROOM_RANGE, ModelId, Overlay, RenderSettings, SceneId,
+    SceneRenderer, SkyboxView, ToneMapper, TransmissionPasses,
 };
 use vkengine::{Camera, CameraProjection, LightData, LightType, VulkanDevice, VulkanResult};
 use vkengine_egui::{EguiOverlay, egui};
@@ -280,7 +280,7 @@ impl Gui {
                         }
                     }
                     ui.add_space(10.0);
-                    background.show(ui, has_environment);
+                    background.show(ui, renderer, has_environment);
                     ui.horizontal(|ui| {
                         output.open_files |= ui.button("Open files…").clicked();
                         if ui.button("Settings…").clicked() {
@@ -535,9 +535,20 @@ impl BackgroundControls {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, has_environment: bool) {
+    fn show(&mut self, ui: &mut egui::Ui, renderer: &mut SceneRenderer, has_environment: bool) {
         ui.collapsing("Background", |ui| {
             if has_environment {
+                let mut mode = renderer.diffuse_irradiance();
+                egui::ComboBox::from_label("Diffuse irradiance")
+                    .selected_text(diffuse_irradiance_label(mode))
+                    .show_ui(ui, |ui| {
+                        for option in DiffuseIrradiance::ALL {
+                            ui.selectable_value(&mut mode, option, diffuse_irradiance_label(option));
+                        }
+                    });
+                if mode != renderer.diffuse_irradiance() {
+                    renderer.set_diffuse_irradiance(mode);
+                }
                 ui.checkbox(&mut self.solid_background, "Solid background");
             }
             if self.solid_background || !has_environment {
@@ -553,6 +564,14 @@ impl BackgroundControls {
                 ui.add(egui::Slider::new(&mut self.skybox_lod, 0.0..=10.0));
             }
         });
+    }
+}
+
+fn diffuse_irradiance_label(mode: DiffuseIrradiance) -> &'static str {
+    match mode {
+        DiffuseIrradiance::Cubemap => "Cubemap",
+        DiffuseIrradiance::Sh2 => "SH2",
+        DiffuseIrradiance::Sh4 => "SH4",
     }
 }
 

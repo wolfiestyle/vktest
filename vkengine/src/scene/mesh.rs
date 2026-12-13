@@ -5,7 +5,8 @@ use crate::device::VkBuffer;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::{
-    IndirectBatch, IndirectDraw, IndirectDraws, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshPipelineVariant, MeshPipelines,
+    IndirectBatch, IndirectDraw, IndirectDraws, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshLighting, MeshPipelineVariant,
+    MeshPipelines,
 };
 use crate::{
     Camera, CmdBufferRing, ComputePayload, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer,
@@ -260,7 +261,7 @@ impl SceneMesh {
                     engine,
                     target,
                     opaque,
-                    [irrmap, prefmap, brdf_lut],
+                    MeshLighting { irradiance: irrmap, prefiltered: prefmap, brdf: brdf_lut, sh: None },
                     self.mesh.materials.bindless_draw(),
                     &frame,
                 )
@@ -458,7 +459,7 @@ pub(super) struct SceneOpaqueRenderer {
     opaque_uniforms: MeshFrameUpload,
     blend_upload: MeshFrameUpload,
     pipelines: MeshPipelines,
-    target: Option<GraphicsPipelineTarget>,
+    pipeline_key: Option<(GraphicsPipelineTarget, u32)>,
 }
 
 impl SceneOpaqueRenderer {
@@ -469,7 +470,7 @@ impl SceneOpaqueRenderer {
             opaque_uniforms: MeshFrameUpload::default(),
             blend_upload: MeshFrameUpload::default(),
             pipelines: MeshPipelines::new(),
-            target: None,
+            pipeline_key: None,
         })
     }
 
@@ -501,7 +502,7 @@ impl SceneOpaqueRenderer {
 
     pub(super) fn render(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: &[SceneMesh], scene: &OpaqueScene,
-        lighting: [&Texture; 3],
+        lighting: MeshLighting<'_>,
     ) -> VulkanResult<Option<OpaqueFrame>> {
         let Some(layout) = &scene.layout else {
             return Ok(None);
@@ -511,15 +512,17 @@ impl SceneOpaqueRenderer {
         let frame = self
             .opaque_uniforms
             .frame_with_static_records(engine, &layout.records, layout.instances.len())?;
-        if self.target != Some(target) {
+        let sh_coefficient_count = lighting.sh_coefficient_count();
+        let pipeline_key = (target, sh_coefficient_count);
+        if self.pipeline_key != Some(pipeline_key) {
             self.pipelines.clear();
-            self.target = Some(target);
+            self.pipeline_key = Some(pipeline_key);
         }
         {
             let mut cache = engine.mesh_pipelines.lock().unwrap();
             for batch in &layout.batches {
                 if let std::collections::hash_map::Entry::Vacant(entry) = self.pipelines.entry(batch.pipeline) {
-                    entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false)?);
+                    entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false, sh_coefficient_count)?);
                 }
             }
         }
@@ -566,7 +569,7 @@ pub struct BlendRenderer {
     scene_pass: BlendPassRecorder,
     snapshot_pass: Option<BlendPassRecorder>,
     pipelines: MeshPipelines,
-    target: Option<GraphicsPipelineTarget>,
+    pipeline_key: Option<(GraphicsPipelineTarget, u32)>,
 }
 
 struct BlendPassRecorder {
@@ -605,7 +608,7 @@ impl BlendRenderer {
             scene_pass: BlendPassRecorder::new(engine)?,
             snapshot_pass: None,
             pipelines: MeshPipelines::new(),
-            target: None,
+            pipeline_key: None,
         })
     }
 
@@ -619,7 +622,7 @@ impl BlendRenderer {
             engine,
             GraphicsPipelineTarget::from_engine(engine),
             meshes,
-            [irrmap, prefmap, brdf_lut],
+            MeshLighting { irradiance: irrmap, prefiltered: prefmap, brdf: brdf_lut, sh: None },
             None,
             false,
         )
@@ -628,7 +631,7 @@ impl BlendRenderer {
 
     pub(super) fn render_for_target<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: impl IntoIterator<Item = &'a SceneMesh>,
-        lighting: [&Texture; 3], snapshot: Option<&Arc<OpaqueSnapshot>>, collect_counts: bool,
+        lighting: MeshLighting<'_>, snapshot: Option<&Arc<OpaqueSnapshot>>, collect_counts: bool,
     ) -> VulkanResult<BlendPasses> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
@@ -674,9 +677,10 @@ impl BlendRenderer {
                 .then_with(|| b.depth.total_cmp(&a.depth))
         });
 
-        if self.target != Some(target) {
+        let pipeline_key = (target, lighting.sh_coefficient_count());
+        if self.pipeline_key != Some(pipeline_key) {
             self.pipelines.clear();
-            self.target = Some(target);
+            self.pipeline_key = Some(pipeline_key);
         }
         let mut snapshot_counts = None;
         let snapshot_draw = if snapshot.is_some_and(|snapshot| snapshot.can_capture_blends(target.samples())) {
@@ -720,7 +724,7 @@ impl BlendPassRecorder {
     }
 
     fn record(
-        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, lighting: [&Texture; 3], draws: &[BlendDraw<'_>],
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, lighting: MeshLighting<'_>, draws: &[BlendDraw<'_>],
         snapshot: Option<&Arc<OpaqueSnapshot>>, pipelines: &mut MeshPipelines,
     ) -> VulkanResult<DrawPayload> {
         let mut recording = self.commands.begin_draw_for_target(engine, target)?;
@@ -751,10 +755,11 @@ impl BlendPassRecorder {
             recording.keep_alive(buffer.clone());
             {
                 let mut cache = None;
+                let sh_coefficient_count = lighting.sh_coefficient_count();
                 for batch in &self.indirect.batches {
                     if let std::collections::hash_map::Entry::Vacant(entry) = pipelines.entry(batch.pipeline) {
                         let cache = cache.get_or_insert_with(|| engine.mesh_pipelines.lock().unwrap());
-                        entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false)?);
+                        entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false, sh_coefficient_count)?);
                     }
                 }
             }

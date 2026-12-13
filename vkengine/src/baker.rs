@@ -14,6 +14,11 @@ use std::slice;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(feature = "scene")]
+mod irradiance_sh;
+#[cfg(feature = "scene")]
+pub use irradiance_sh::DiffuseIrradiance;
+
 pub struct Baker {
     device: Arc<VulkanDevice>,
     irrmap_pipeline: Pipeline,

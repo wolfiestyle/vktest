@@ -18,6 +18,8 @@ pub(crate) struct TextureStorage {
     _image_view: VkOwned<vk::ImageView>,
     image: VkImage,
     view_type: vk::ImageViewType,
+    #[cfg(feature = "scene")]
+    component_mapping: vk::ComponentMapping,
 }
 
 pub struct Texture {
@@ -27,6 +29,15 @@ pub struct Texture {
 }
 
 impl Texture {
+    #[cfg(feature = "scene")]
+    pub(crate) fn array_view(&self) -> VulkanResult<VkOwned<vk::ImageView>> {
+        // SAFETY: Textures own 2D images with one or more array layers.
+        unsafe {
+            self.image()
+                .create_view_swizzle(vk::ImageViewType::TYPE_2D_ARRAY, self.storage.component_mapping)
+        }
+    }
+
     pub fn image(&self) -> &VkImage {
         &self.storage.image
     }
@@ -155,6 +166,8 @@ impl Texture {
                 _image_view: image_view,
                 image,
                 view_type,
+                #[cfg(feature = "scene")]
+                component_mapping: mapping,
             }),
             uploaded_mip_chain: false,
         })
@@ -217,6 +230,8 @@ impl Texture {
                 _image_view: image_view,
                 image,
                 view_type,
+                #[cfg(feature = "scene")]
+                component_mapping: Default::default(),
             }),
             uploaded_mip_chain: false,
         })

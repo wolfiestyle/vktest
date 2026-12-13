@@ -159,6 +159,8 @@ fn initialize_renderer<'a>(
     navigation.load_view(&camera, None);
     let mut lights = Vec::new();
 
+    renderer.set_diffuse_irradiance(args.diffuse_irradiance.into());
+    renderer.set_bake_diffuse_irradiance_variants(!args.no_gui);
     let mut environment_options = EnvironmentOptions::default();
     if let Some(size) = args.skybox_size {
         environment_options.max_size = (size != 0).then_some(size);

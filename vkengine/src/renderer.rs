@@ -19,7 +19,6 @@ use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine3A, Mat3};
 use glam::{Mat4, Vec3, Vec4};
 use inline_spirv::include_spirv;
-#[cfg(feature = "scene")]
 use std::collections::{HashMap, hash_map::Entry};
 #[cfg(feature = "scene")]
 use std::marker::PhantomData;
@@ -87,6 +86,30 @@ pub(crate) struct MeshPipelineVariant {
 #[cfg(feature = "scene")]
 pub(crate) type MeshPipelines = HashMap<MeshPipelineVariant, Arc<Pipeline>>;
 
+// Matches shCoefficientCount in irradiance_sh.inc.glsl.
+pub(crate) const SH_COEFFICIENT_COUNT_ID: u32 = 3;
+
+pub(crate) struct ShIrradiance {
+    pub(crate) coefficients: Texture,
+    pub(crate) count: u32,
+}
+
+#[cfg(feature = "scene")]
+#[derive(Clone, Copy)]
+pub(crate) struct MeshLighting<'a> {
+    pub(crate) irradiance: &'a Texture,
+    pub(crate) prefiltered: &'a Texture,
+    pub(crate) brdf: &'a Texture,
+    pub(crate) sh: Option<&'a ShIrradiance>,
+}
+
+#[cfg(feature = "scene")]
+impl MeshLighting<'_> {
+    pub(crate) fn sh_coefficient_count(self) -> u32 {
+        self.sh.map_or(0, |sh| sh.count)
+    }
+}
+
 #[cfg(feature = "scene")]
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MeshVertexAttribute {
@@ -102,6 +125,7 @@ struct MeshPipelineKey {
     target: GraphicsPipelineTarget,
     variant: MeshPipelineVariant,
     scene_transmission: bool,
+    sh_coefficient_count: u32,
     bindings: Vec<(u32, u32, vk::VertexInputRate)>,
     attributes: Vec<MeshVertexAttribute>,
 }
@@ -127,7 +151,7 @@ impl MeshPipelineCache {
         let mut pipelines = HashMap::new();
         for variant in variants {
             if let Entry::Vacant(entry) = pipelines.entry(variant) {
-                entry.insert(self.get_pipeline::<V>(engine, target, variant, false)?);
+                entry.insert(self.get_pipeline::<V>(engine, target, variant, false, 0)?);
             }
         }
         if pipelines.is_empty() {
@@ -142,6 +166,7 @@ impl MeshPipelineCache {
 
     pub(crate) fn get_pipeline<V: VertexInput>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, variant: MeshPipelineVariant, scene_transmission: bool,
+        sh_coefficient_count: u32,
         ) -> VulkanResult<Arc<Pipeline>> {
         let MeshPipelineVariant {
             topology,
@@ -150,6 +175,7 @@ impl MeshPipelineCache {
             blend_enabled,
             vertex_pbr,
         } = variant;
+        let sh_coefficient_count = if shading == MeshShading::Pbr { sh_coefficient_count } else { 0 };
         let supported = match topology {
             vk::PrimitiveTopology::POINT_LIST
             | vk::PrimitiveTopology::LINE_LIST
@@ -197,6 +223,7 @@ impl MeshPipelineCache {
             target,
             variant,
             scene_transmission,
+            sh_coefficient_count,
             bindings: bindings
                 .iter()
                 .map(|binding| (binding.binding, binding.stride, binding.input_rate))
@@ -260,13 +287,20 @@ impl MeshPipelineCache {
                         offset: (2 * word_size) as u32,
                         size: word_size,
                     },
+                    vk::SpecializationMapEntry {
+                        constant_id: SH_COEFFICIENT_COUNT_ID,
+                        offset: (3 * word_size) as u32,
+                        size: word_size,
+                    },
                 ];
                 let values = [
                     alpha_mode as u32,
                     vk::Bool32::from(target.color_format() == crate::engine::HDR_SCENE_FORMAT),
                     vk::Bool32::from(FormatInfo::is_srgb(target.color_format)),
+                    sh_coefficient_count,
                 ];
-                let builder = builder.spec_constants(&specialization, bytemuck::cast_slice(&values));
+                let spec_count = if shading == MeshShading::Pbr { 4 } else { 3 };
+                let builder = builder.spec_constants(&specialization[..spec_count], bytemuck::cast_slice(&values[..spec_count]));
                 // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
                 let pipeline = unsafe { builder.build_for_target(engine, target) }?;
                 Ok(entry.insert(Arc::new(pipeline)).clone())
@@ -326,6 +360,12 @@ impl MeshPipelineCache {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(9)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(slice::from_ref(&sampler)),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
@@ -860,7 +900,7 @@ impl<V: VertexInput> MeshRenderer<V> {
     /// The caller must retain the model resources in the returned payload.
     pub(crate) unsafe fn render_draws<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, draws: impl Iterator<Item = &'a MeshRenderData> + Clone,
-        lighting: [&Texture; 3], bindless: BindlessDraw<'_>, frame: &MeshFrame,
+        lighting: MeshLighting<'_>, bindless: BindlessDraw<'_>, frame: &MeshFrame,
     ) -> VulkanResult<DrawPayload>
     where
         V: 'static,
@@ -919,7 +959,7 @@ impl<V: VertexInput> MeshRenderer<V> {
     /// Batches must reference valid draws for this geometry and the supplied frame and model data.
     pub(crate) unsafe fn record_indirect_group(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, target: GraphicsPipelineTarget, pipelines: &MeshPipelines,
-        batches: &[IndirectBatch], buffer: &VkBuffer, lighting: [&Texture; 3], bindless: BindlessDraw<'_>, frame: &MeshFrame,
+        batches: &[IndirectBatch], buffer: &VkBuffer, lighting: MeshLighting<'_>, bindless: BindlessDraw<'_>, frame: &MeshFrame,
         snapshot: Option<&OpaqueSnapshot>, state: &mut MeshDrawState,
     ) -> VulkanResult<()>
     where
@@ -943,10 +983,10 @@ impl<V: VertexInput> MeshRenderer<V> {
 impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     fn bind_draw_pipeline(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, key: MeshPipelineVariant,
-        snapshot: Option<&OpaqueSnapshot>,
+        snapshot: Option<&OpaqueSnapshot>, sh_coefficient_count: u32,
     ) -> VulkanResult<()> {
         if let Some(snapshot) = snapshot {
-            let pipeline = engine.mesh_pipelines.lock().unwrap().get_pipeline::<V>(engine, self.target, key, true)?;
+            let pipeline = engine.mesh_pipelines.lock().unwrap().get_pipeline::<V>(engine, self.target, key, true, sh_coefficient_count)?;
             recording.bind_pipeline(&pipeline)?;
             // SAFETY: The frame retains this snapshot and its descriptor pool. Both
             // pipeline layouts share the same object/material sets and push constants.
@@ -957,18 +997,16 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     }
 
     fn bind_draw_resources(
-        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, lighting: [&Texture; 3],
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, lighting: MeshLighting<'_>,
         first_pipeline: MeshPipelineVariant, first_snapshot: Option<&OpaqueSnapshot>, state: &mut MeshDrawState,
     ) -> VulkanResult<()> {
-        let [irrmap, prefmap, brdf_lut] = lighting;
-        if !Arc::ptr_eq(self.device, engine.device())
-            || [irrmap, prefmap, brdf_lut]
-                .iter()
-                .any(|texture| !Arc::ptr_eq(texture.device(), engine.device()))
-        {
+        let MeshLighting { irradiance, prefiltered, brdf, sh } = lighting;
+        let sh = sh.map_or_else(|| engine.default_texture(), |sh| &sh.coefficients);
+        let textures = [irradiance, prefiltered, brdf, sh];
+        if !Arc::ptr_eq(self.device, engine.device()) || textures.iter().any(|texture| !Arc::ptr_eq(texture.device(), engine.device())) {
             return Err(VkError::invalid_argument(
                 "mesh draw recording",
-                "engine / irrmap / prefmap / brdf_lut",
+                "engine / environment textures",
                 "mesh and textures must belong to the engine device",
             ));
         }
@@ -989,11 +1027,11 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         recording.keep_alive(self.frame.uniforms.clone());
         recording.keep_alive(self.frame.records.clone());
         recording.keep_alive(engine.light_buffer.shared_buffer(engine.get_current_frame()).clone());
-        for texture in [irrmap, prefmap, brdf_lut] {
+        for texture in textures {
             recording.keep_alive(texture.storage.clone());
         }
         // All mesh pipelines share the object/material sets and push constant ranges.
-        self.bind_draw_pipeline(engine, recording, first_pipeline, first_snapshot)?;
+        self.bind_draw_pipeline(engine, recording, first_pipeline, first_snapshot, lighting.sh_coefficient_count())?;
         if let Some(snapshot) = self.snapshot.filter(|_| !state.transmission_bias_set) {
             recording.push_constant_block(&snapshot.lod_bias())?;
             state.transmission_bias_set = true;
@@ -1028,15 +1066,15 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                     vk::WriteDescriptorSet::default()
                         .dst_binding(2)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(slice::from_ref(&irrmap.info)),
+                        .image_info(slice::from_ref(&irradiance.info)),
                     vk::WriteDescriptorSet::default()
                         .dst_binding(3)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(slice::from_ref(&prefmap.info)),
+                        .image_info(slice::from_ref(&prefiltered.info)),
                     vk::WriteDescriptorSet::default()
                         .dst_binding(4)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(slice::from_ref(&brdf_lut.info)),
+                        .image_info(slice::from_ref(&brdf.info)),
                     vk::WriteDescriptorSet::default()
                         .dst_binding(5)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -1053,6 +1091,10 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                         .dst_binding(8)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(slice::from_ref(&frame_record_info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(9)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(slice::from_ref(&sh.info)),
                 ],
             )?;
             if state.bound_table != Some(self.bindless.set) {
@@ -1067,7 +1109,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     /// Batches must reference valid commands in `buffer` and use prepared pipelines, geometry and shader data.
     unsafe fn record_indirect(
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, batches: &[IndirectBatch], buffer: &VkBuffer,
-        lighting: [&Texture; 3], state: &mut MeshDrawState,
+        lighting: MeshLighting<'_>, state: &mut MeshDrawState,
     ) -> VulkanResult<()> {
         let Some(first) = batches.first() else {
             return Ok(());
@@ -1084,7 +1126,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
             let (pipeline, snapshot) = batch_pipeline(batch);
             let key = (pipeline, snapshot.is_some());
             if current_pipeline != key {
-                self.bind_draw_pipeline(engine, recording, pipeline, snapshot)?;
+                self.bind_draw_pipeline(engine, recording, pipeline, snapshot, lighting.sh_coefficient_count())?;
                 current_pipeline = key;
             }
             unsafe {
@@ -1613,7 +1655,7 @@ pub struct SkyboxRenderer {
     desc_layout: VkOwned<vk::DescriptorSetLayout>,
     push_constants: vk::PushConstantRange,
     shader: Shader,
-    pipeline: Arc<Pipeline>,
+    pipelines: HashMap<u32, Arc<Pipeline>>,
     pipeline_target: GraphicsPipelineTarget,
     cmd_buffers: CmdBufferRing,
     pub lod: f32,
@@ -1635,12 +1677,14 @@ impl SkyboxRenderer {
             )
         }?;
         let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .immutable_samplers(slice::from_ref(&sampler))];
+        let bindings = [0, 1].map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .immutable_samplers(slice::from_ref(&sampler))
+        });
         let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
@@ -1651,7 +1695,7 @@ impl SkyboxRenderer {
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(size_of::<SkyboxParams>() as _);
-        let pipeline = Self::create_pipeline(engine, target, &shader, &desc_layout, &push_constants)?;
+        let pipeline = Self::create_pipeline(engine, target, &shader, &desc_layout, &push_constants, 0)?;
 
         let cmd_buffers = CmdBufferRing::new(&device)?;
 
@@ -1660,7 +1704,7 @@ impl SkyboxRenderer {
             desc_layout,
             push_constants,
             shader,
-            pipeline: Arc::new(pipeline),
+            pipelines: HashMap::from([(0, Arc::new(pipeline))]),
             pipeline_target: target,
             cmd_buffers,
             lod: 0.0,
@@ -1668,17 +1712,19 @@ impl SkyboxRenderer {
     }
 
     pub fn render(&mut self, engine: &VulkanEngine, cubemap: &Texture) -> VulkanResult<DrawPayload> {
-        self.render_for_target(engine, GraphicsPipelineTarget::from_engine(engine), cubemap)
+        self.render_for_target(engine, GraphicsPipelineTarget::from_engine(engine), cubemap, None)
     }
 
     pub(crate) fn render_for_target(
-        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, cubemap: &Texture,
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, cubemap: &Texture, sh: Option<&ShIrradiance>,
     ) -> VulkanResult<DrawPayload> {
         cubemap.validate_linear_sampled(engine.device(), vk::ImageViewType::CUBE, "SkyboxRenderer::render", "cubemap")?;
-        self.rebuild_pipeline_for_target(engine, target)?;
+        let pipeline = self.pipeline_for_target(engine, target, sh.map_or(0, |sh| sh.count))?;
         let mut recording = self.cmd_buffers.begin_draw_for_target(engine, target)?;
+        let sh = sh.map_or_else(|| engine.default_texture(), |sh| &sh.coefficients);
         recording.keep_alive(cubemap.storage.clone());
-        recording.bind_pipeline(&self.pipeline)?;
+        recording.keep_alive(sh.storage.clone());
+        recording.bind_pipeline(&pipeline)?;
         let cmd_buffer = recording.command_buffer();
 
         let far_depth = if engine.reverse_depth { 0.0 } else { 1.0 };
@@ -1699,10 +1745,16 @@ impl SkyboxRenderer {
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
             recording.push_descriptor_set(
                 0,
-                &[vk::WriteDescriptorSet::default()
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(slice::from_ref(&cubemap.info))],
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(slice::from_ref(&cubemap.info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(slice::from_ref(&sh.info)),
+                ],
             )?;
             recording.push_constant_block(&params)?;
             self.device.cmd_draw(cmd_buffer, 3, 1, 0, 0);
@@ -1713,10 +1765,13 @@ impl SkyboxRenderer {
 
     /// Refresh the pipeline for the current render target. Rendering also does this automatically.
     pub fn rebuild_pipeline(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
-        self.rebuild_pipeline_for_target(engine, GraphicsPipelineTarget::from_engine(engine))
+        self.pipeline_for_target(engine, GraphicsPipelineTarget::from_engine(engine), 0)?;
+        Ok(())
     }
 
-    pub(crate) fn rebuild_pipeline_for_target(&mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<()> {
+    fn pipeline_for_target(
+        &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, sh_coefficient_count: u32,
+    ) -> VulkanResult<Arc<Pipeline>> {
         if !Arc::ptr_eq(&self.device, engine.device()) {
             return Err(VkError::invalid_argument(
                 "SkyboxRenderer::rebuild_pipeline",
@@ -1725,21 +1780,28 @@ impl SkyboxRenderer {
             ));
         }
         if self.pipeline_target != target {
-            self.pipeline = Arc::new(Self::create_pipeline(
-                engine,
-                target,
-                &self.shader,
-                &self.desc_layout,
-                &self.push_constants,
-            )?);
+            self.pipelines.clear();
             self.pipeline_target = target;
         }
-        Ok(())
+        match self.pipelines.entry(sh_coefficient_count) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let pipeline = Self::create_pipeline(
+                    engine,
+                    target,
+                    &self.shader,
+                    &self.desc_layout,
+                    &self.push_constants,
+                    sh_coefficient_count,
+                )?;
+                Ok(entry.insert(Arc::new(pipeline)).clone())
+            }
+        }
     }
 
     fn create_pipeline(
         engine: &VulkanEngine, target: GraphicsPipelineTarget, shader: &Shader, desc_layout: &vk::DescriptorSetLayout,
-        push_constants: &vk::PushConstantRange,
+        push_constants: &vk::PushConstantRange, sh_coefficient_count: u32,
     ) -> VulkanResult<Pipeline> {
         let word_size = size_of::<vk::Bool32>();
         let entries = [
@@ -1753,10 +1815,16 @@ impl SkyboxRenderer {
                 offset: word_size as u32,
                 size: word_size,
             },
+            vk::SpecializationMapEntry {
+                constant_id: SH_COEFFICIENT_COUNT_ID,
+                offset: (2 * word_size) as u32,
+                size: word_size,
+            },
         ];
         let values = [
             vk::Bool32::from(FormatInfo::is_srgb(target.color_format())),
             vk::Bool32::from(target.color_format() == crate::engine::HDR_SCENE_FORMAT),
+            sh_coefficient_count,
         ];
         let builder = Pipeline::builder_graphics(shader)
             .descriptor_layout(desc_layout)

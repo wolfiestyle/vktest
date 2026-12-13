@@ -2,7 +2,7 @@ use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind, value_parser};
 use glam::Vec3;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use vkengine::scene::RenderSettings;
+use vkengine::scene::{DiffuseIrradiance, RenderSettings};
 use vkengine::{Camera, CameraProjection, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
 
@@ -20,6 +20,8 @@ pub(crate) struct Arguments {
     pub skybox: Option<PathBuf>,
     #[arg(long, help = "Max skybox size for IBL (default: 1024, 0 = unlimited)")]
     pub skybox_size: Option<u32>,
+    #[arg(long, value_enum, default_value = "sh2", help = "Diffuse IBL representation (SH modes detect compact hotspots)")]
+    pub diffuse_irradiance: IrradianceMode,
     #[arg(
         long,
         value_name = "RRGGBB",
@@ -138,6 +140,23 @@ impl Arguments {
             *fov = degrees.to_radians();
         }
         Ok(camera)
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum IrradianceMode {
+    Cubemap,
+    Sh2,
+    Sh4,
+}
+
+impl From<IrradianceMode> for DiffuseIrradiance {
+    fn from(mode: IrradianceMode) -> Self {
+        match mode {
+            IrradianceMode::Cubemap => Self::Cubemap,
+            IrradianceMode::Sh2 => Self::Sh2,
+            IrradianceMode::Sh4 => Self::Sh4,
+        }
     }
 }
 
