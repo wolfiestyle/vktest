@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
+use exr::block::reader::{ChunksReader, Reader};
 use exr::meta::attribute::{Chromaticities, EnvironmentMap, SampleType};
 use exr::prelude::{ReadChannels, ReadLayers, RgbaChannels, Sample, Vec2, f16, read};
 use glam::{UVec2, Vec4};
@@ -93,6 +94,50 @@ fn decode_radiance(mut reader: impl Read) -> image::ImageResult<image::DynamicIm
 
 impl ExrImage {
     fn decode(reader: impl BufRead + Seek) -> image::ImageResult<Self> {
+        let chunks = Reader::read_from_buffered(reader, false).map_err(decode_error)?;
+        let Some((sample, alpha)) = Self::block_layout(chunks.headers()) else {
+            tracing::debug!("Using generic OpenEXR channel reader");
+            return Self::decode_generic(chunks);
+        };
+        let header = &chunks.headers()[0];
+        let projection = header.own_attributes.environment_map;
+        let chromaticities = header.shared_attributes.chromaticities;
+        let mut image = PackedExr::with_size(header.layer_size, sample == SampleType::F16)?;
+        let size = image.size;
+        let started = Instant::now();
+        // Like largest_resolution_level(), only consume level zero for tiled files.
+        chunks
+            .filter_chunks(false, |_, _, block| block.level == Vec2(0, 0))
+            .map_err(decode_error)?
+            .decompress_parallel(false, |_, block| match &mut image.pixels {
+                ExrPixels::Half(pixels) => pack_block(pixels, size, &block, alpha, f16::ONE.to_bits()),
+                ExrPixels::Float(pixels) => pack_block(pixels, size, &block, alpha, 1.0),
+            })
+            .map_err(decode_error)?;
+        tracing::debug!(?size, ?sample, alpha, elapsed = ?started.elapsed(), "Decoded OpenEXR blocks");
+        Self::from_pixels(image, projection, chromaticities)
+    }
+
+    fn block_layout(headers: &[exr::meta::header::Header]) -> Option<(SampleType, bool)> {
+        let [header] = headers else { return None };
+        if header.deep || header.channels.list.iter().any(|channel| channel.sampling != Vec2(1, 1)) {
+            return None;
+        }
+        let sample = header.channels.uniform_sample_type?;
+        if !matches!(sample, SampleType::F16 | SampleType::F32) {
+            return None;
+        }
+        // OpenEXR stores channels alphabetically. Leave other channel sets to
+        // the generic reader, including files with auxiliary or named layers.
+        let (alpha, b, g, r) = match header.channels.list.as_slice() {
+            [a, b, g, r] if a.name.eq("A") => (true, b, g, r),
+            [b, g, r] => (false, b, g, r),
+            _ => return None,
+        };
+        (b.name.eq("B") && g.name.eq("G") && r.name.eq("R")).then_some((sample, alpha))
+    }
+
+    fn decode_generic(chunks: Reader<impl BufRead + Seek>) -> image::ImageResult<Self> {
         let decoded = read()
             .no_deep_data()
             .largest_resolution_level()
@@ -110,10 +155,16 @@ impl ExrImage {
             )
             .first_valid_layer()
             .all_attributes()
-            .from_buffered(reader)
+            .from_chunks(chunks)
             .map_err(decode_error)?;
         let image = decoded.layer_data.channel_data.pixels?;
         let projection = decoded.layer_data.attributes.environment_map;
+        Self::from_pixels(image, projection, decoded.attributes.chromaticities)
+    }
+
+    fn from_pixels(
+        image: PackedExr, projection: Option<EnvironmentMap>, chromaticities: Option<Chromaticities>,
+    ) -> image::ImageResult<Self> {
         match projection {
             Some(EnvironmentMap::Cube) if image.size.x.checked_mul(6) != Some(image.size.y) => {
                 return Err(decode_error("OpenEXR CUBE data window must be N pixels wide and 6*N pixels high"));
@@ -126,7 +177,7 @@ impl ExrImage {
         Ok(Self {
             image,
             projection,
-            chromaticities: decoded.attributes.chromaticities,
+            chromaticities,
         })
     }
 
@@ -177,15 +228,19 @@ impl ExrImage {
 
 impl PackedExr {
     fn allocate(size: Vec2<usize>, channels: &RgbaChannels) -> image::ImageResult<Self> {
+        let all_half = [&channels.0, &channels.1, &channels.2]
+            .into_iter()
+            .chain(channels.3.as_ref())
+            .all(|channel| channel.sample_type == SampleType::F16);
+        Self::with_size(size, all_half)
+    }
+
+    fn with_size(size: Vec2<usize>, all_half: bool) -> image::ImageResult<Self> {
         let Vec2(width, height) = size;
         let size = UVec2::new(width.try_into().map_err(decode_error)?, height.try_into().map_err(decode_error)?);
         let count = width
             .checked_mul(height)
             .ok_or_else(|| decode_error("OpenEXR pixel count overflowed"))?;
-        let all_half = [&channels.0, &channels.1, &channels.2]
-            .into_iter()
-            .chain(channels.3.as_ref())
-            .all(|channel| channel.sample_type == SampleType::F16);
         let pixels = if all_half {
             ExrPixels::Half(allocate_pixels(count)?)
         } else {
@@ -270,15 +325,51 @@ impl ExrPixels {
     }
 }
 
-fn allocate_pixels<T: Default + Clone>(count: usize) -> image::ImageResult<Vec<T>> {
+// Each native-endian row contains contiguous [A,] B, G, R planes. Block
+// coordinates are relative to the data window, even for nonzero layer origins.
+fn pack_block<T: bytemuck::Pod>(
+    pixels: &mut [[T; 4]], size: UVec2, block: &exr::block::UncompressedBlock, alpha: bool, opaque: T,
+) -> exr::error::UnitResult {
+    let Vec2(x, y) = block.index.pixel_position;
+    let Vec2(w, h) = block.index.pixel_size;
+    let width = size.x as usize;
+    let height = size.y as usize;
+    // The full RGBA allocation has already passed checked byte-size limits.
+    if w == 0 || h == 0 || w > width || h > height || x > width - w || y > height - h || block.index.level != Vec2(0, 0) {
+        return Err(exr::error::Error::Invalid("invalid OpenEXR block bounds".into()));
+    }
+    let stride = w * if alpha { 4 } else { 3 };
+    if block.data.len() != stride * h * size_of::<T>() {
+        return Err(exr::error::Error::Invalid("invalid OpenEXR block length".into()));
+    }
+    // A byte allocation need not satisfy the alignment of the sample type.
+    let aligned;
+    let samples: &[T] = match bytemuck::try_cast_slice(&block.data) {
+        Ok(samples) => samples,
+        Err(_) => {
+            aligned = bytemuck::allocation::pod_collect_to_vec(&block.data);
+            &aligned
+        }
+    };
+    for (dy, row) in samples.chunks_exact(stride).enumerate() {
+        let offset = (y + dy) * width + x;
+        let dest = &mut pixels[offset..offset + w];
+        let (a, bgr) = row.split_at(stride - 3 * w);
+        let (b, gr) = bgr.split_at(w);
+        let (g, r) = gr.split_at(w);
+        for i in 0..w {
+            dest[i] = [r[i], g[i], b[i], if alpha { a[i] } else { opaque }];
+        }
+    }
+    Ok(())
+}
+
+fn allocate_pixels<T: bytemuck::Zeroable>(count: usize) -> image::ImageResult<Vec<T>> {
     let bytes = count
         .checked_mul(std::mem::size_of::<T>())
         .ok_or_else(|| decode_error("OpenEXR pixel buffer size overflowed"))?;
     image::Limits::default().reserve_usize(bytes)?;
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(count).map_err(decode_error)?;
-    pixels.resize(count, T::default());
-    Ok(pixels)
+    bytemuck::allocation::try_zeroed_vec(count).map_err(|_| decode_error("OpenEXR pixel allocation failed"))
 }
 
 fn decode_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> image::ImageError {
@@ -344,6 +435,8 @@ mod tests {
         source.write().to_buffered(&mut encoded).unwrap();
         encoded.set_position(0);
 
+        let reader = Reader::read_from_buffered(Cursor::new(encoded.get_ref()), false).unwrap();
+        assert!(ExrImage::block_layout(reader.headers()).is_none());
         let exr = ExrImage::decode(encoded).unwrap();
         let ExrPixels::Float(pixels) = exr.image.pixels else {
             panic!("expected FLOAT pixels");
@@ -413,3 +506,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod profile;
