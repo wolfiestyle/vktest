@@ -172,7 +172,9 @@ impl VulkanInstance {
 
         let choose = |devices: Vec<DeviceInfo>| {
             if selection.is_empty() {
-                devices.into_iter().max_by(|a, b| a.dev_type.cmp(&b.dev_type))
+                devices
+                    .into_iter()
+                    .max_by_key(|dev| (dev.dev_type, !dev.extensions.contains(khr::portability_subset::NAME)))
             } else {
                 devices.into_iter().find(|dev| selection.matches(dev))
             }
