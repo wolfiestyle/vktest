@@ -319,6 +319,6 @@ pub struct TexturePixels {
     /// distinct texture entries when the same source serves color and data slots.
     pub format: vk::Format,
     /// Tightly packed level-zero texels or compressed blocks.
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
     pub options: TextureOptions,
 }

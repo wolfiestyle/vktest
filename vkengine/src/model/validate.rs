@@ -307,11 +307,11 @@ mod tests {
         let mut pixels = TexturePixels {
             size: [5, 3],
             format: vk::Format::BC1_RGBA_SRGB_BLOCK,
-            bytes: vec![0; 16],
+            bytes: vec![0; 16].into(),
             options: TextureOptions::default(),
         };
         assert_eq!(pixels.validate(), Ok(()));
-        pixels.bytes.pop();
+        pixels.bytes.truncate(15);
         assert_eq!(
             pixels.validate(),
             Err("texture byte count does not match its dimensions and format")
@@ -323,7 +323,7 @@ mod tests {
         let mut pixels = TexturePixels {
             size: [1, 1],
             format: vk::Format::R8G8B8A8_UINT,
-            bytes: vec![0; 4],
+            bytes: vec![0; 4].into(),
             options: TextureOptions::default(),
         };
         assert_eq!(

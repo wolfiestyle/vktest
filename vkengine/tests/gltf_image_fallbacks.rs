@@ -22,7 +22,7 @@ fn check_decoded_texture_mip_levels(window: Arc<Window>) -> Result<(), Box<dyn s
     let mut gltf = GltfData::from_memory(
         br#"{"asset":{"version":"2.0"},"images":[{"uri":"data:application/octet-stream;base64,AA=="}],"textures":[{"source":0}]}"#,
     )?;
-    gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+    gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2).into());
     for (filter, expected_levels) in [(MinFilter::Linear, 1), (MinFilter::LinearMipmapLinear, 3)] {
         gltf.textures[0].min_filter = filter;
         let texture = engine.create_gltf_texture(&gltf.textures[0], &gltf)?;
@@ -83,7 +83,7 @@ fn scene_renders_with_missing_images_but_strict_loading_rejects_them() -> Result
     renderer.scene_meshes_mut(scene)?.for_each(|mesh| *mesh.visible = false);
     wait_for_visibility(&mut renderer, 0)?;
 
-    gltf.images[0].data = vkengine::gltf::import::ImageData::Decoded(image::DynamicImage::new_rgba8(1, 1));
+    gltf.images[0].data = vkengine::gltf::import::ImageData::Decoded(image::DynamicImage::new_rgba8(1, 1).into());
     assert!(matches!(
         renderer.upload_gltf_with_image_policy(&gltf, GltfImagePolicy::Strict),
         Err(VkError::ModelTexture { reason, .. }) if reason.contains("invalid KTX2")

@@ -3815,6 +3815,7 @@ dependencies = [
  "bitfield-struct",
  "bytemuck",
  "bytemuck_derive",
+ "bytes",
  "exr",
  "glam",
  "gltf-import",

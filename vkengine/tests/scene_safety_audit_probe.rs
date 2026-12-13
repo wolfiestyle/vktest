@@ -63,7 +63,7 @@ fn integer_texture_model() -> ModelData {
         images: vec![TextureImage::Pixels(TexturePixels {
             size: [1, 1],
             format: vk::Format::R8_UINT,
-            bytes: vec![255],
+            bytes: vec![255].into(),
             options: Default::default(),
         })],
         textures: vec![TextureData::new(ImageId(0), vk::Filter::NEAREST.into())],

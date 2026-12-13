@@ -312,29 +312,44 @@ fn convert_texture(
     })
 }
 
+// Keep the decoder allocation alive through upload, even for borrowed imports.
+struct SharedPixels(std::sync::Arc<image::DynamicImage>);
+
+impl AsRef<[u8]> for SharedPixels {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 fn convert_texture_source(
     gltf: &GltfData, texture: &gltf_import::Texture, expected_srgb: Option<bool>, warnings: &mut Vec<GltfImageFailure>,
     images: &mut ImagePayloads,
 ) -> VulkanResult<TextureSource> {
     let mut to_pixels = |warnings: &mut Vec<GltfImageFailure>| -> VulkanResult<ImageId> {
-        let (image, srgb, id) = decoded_gltf_texture(texture, gltf, warnings)?;
+        let (decoded, srgb, id) = decoded_gltf_texture(texture, gltf, warnings)?;
         let srgb = expected_srgb.unwrap_or(srgb);
         Ok(*images.pixels.entry((id, srgb)).or_insert_with(|| {
             let started = Instant::now();
-            let source = image.color();
-            let pixels = decoded_pixels(image, srgb);
+            let source = decoded.color();
+            let pixels = decoded_pixels(decoded, srgb);
             let image = ImageId(images.images.len());
             images.images.push(TextureImage::Pixels(TexturePixels {
                 size: pixels.size,
                 format: pixels.format,
-                bytes: pixels.bytes.into_owned(),
+                bytes: match pixels.bytes {
+                    std::borrow::Cow::Borrowed(raw) => {
+                        debug_assert!(std::ptr::eq(raw, decoded.as_bytes()));
+                        bytes::Bytes::from_owner(SharedPixels(decoded.clone()))
+                    }
+                    std::borrow::Cow::Owned(converted) => converted.into(),
+                },
                 options: TextureOptions {
                     gen_mipmaps: true,
                     swizzle: pixels.swizzle,
                 },
             }));
             images.diagnostics.original_indices.insert(image, id);
-            tracing::debug!(?id, ?source, format = ?pixels.format, size = ?pixels.size, elapsed = ?started.elapsed(), "Converted glTF pixels");
+            tracing::debug!(?id, ?source, format = ?pixels.format, size = ?pixels.size, elapsed = ?started.elapsed(), "Prepared glTF pixels");
             image
         }))
     };
@@ -431,7 +446,7 @@ impl SamplerOptions {
 /// Returns the decoded image, whether it is sRGB, and its glTF image index.
 fn decoded_gltf_texture<'a>(
     texture: &gltf_import::Texture, gltf: &'a GltfData, warnings: &mut Vec<GltfImageFailure>,
-) -> VulkanResult<(&'a gltf_import::DynamicImage, bool, usize)> {
+) -> VulkanResult<(&'a std::sync::Arc<gltf_import::DynamicImage>, bool, usize)> {
     let decode = |id: gltf_import::ImageId, webp: bool| {
         let info = gltf.images.get(id.0).ok_or(VkError::invalid_argument(
             "glTF texture decoding",
@@ -1145,11 +1160,13 @@ mod tests {
         }"#,
         )
         .unwrap();
-        gltf.images[0].data = gltf_import::ImageData::Decoded(image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_pixel(
-            1,
-            1,
-            image::LumaA([64, 128]),
-        )));
+        gltf.images[0].data = gltf_import::ImageData::Decoded(
+            image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_pixel(1, 1, image::LumaA([64, 128]))).into(),
+        );
+        let gltf_import::ImageData::Decoded(decoded) = &gltf.images[0].data else {
+            unreachable!()
+        };
+        let original = decoded.as_bytes().as_ptr();
         let model = ModelData::try_from(gltf).unwrap();
         assert_eq!(model.validate(), Ok(()));
         let material = &model.materials[0];
@@ -1168,6 +1185,9 @@ mod tests {
             };
             assert_eq!(pixels.format, format);
             assert_eq!(pixels.bytes, bytes);
+            if format == vk::Format::R8G8_UNORM {
+                assert_eq!(pixels.bytes.as_ptr(), original);
+            }
         }
         let [base_color, emissive] = [&model.textures[0], &model.textures[1]].map(|texture| match texture.source {
             TextureSource::Pixels(image) => image,
@@ -1196,7 +1216,7 @@ mod tests {
             );
             let mut gltf = GltfData::from_memory(document.as_bytes()).unwrap();
             gltf.images[0].data = gltf_import::ImageData::Ktx2(vec![1, 2, 3]);
-            gltf.images[1].data = gltf_import::ImageData::Decoded(image::DynamicImage::new_rgba8(1, 1));
+            gltf.images[1].data = gltf_import::ImageData::Decoded(image::DynamicImage::new_rgba8(1, 1).into());
             let model = ModelData::from_owned_gltf_with_image_policy(gltf, GltfImagePolicy::Strict).unwrap();
             let TextureSource::BasisKtx2 {
                 image,
@@ -1216,5 +1236,32 @@ mod tests {
                 assert!(matches!(model.images[fallback.0], TextureImage::Pixels(_)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires data/model.glb"]
+fn profile_gltf_preparation() {
+    let data = GltfData::from_file(Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/model.glb")).unwrap();
+    for _ in 0..11 {
+        let start = Instant::now();
+        let model = convert_materials_and_textures(&data, GltfImagePolicy::default()).unwrap();
+        let elapsed = start.elapsed();
+        let mut total = 0;
+        for (id, &source) in &model.gltf_image_diagnostics.original_indices {
+            if let TextureImage::Pixels(pixels) = &model.images[id.0] {
+                let gltf_import::ImageData::Decoded(image) = &data.images[source].data else {
+                    panic!()
+                };
+                let expected = decoded_pixels(image, matches!(pixels.format, vk::Format::R8G8B8_SRGB | vk::Format::R8G8B8A8_SRGB));
+                assert_eq!(pixels.format, expected.format);
+                assert_eq!(pixels.size, expected.size);
+                assert_eq!(&pixels.bytes[..], &expected.bytes[..]);
+                assert_eq!(pixels.bytes.as_ptr(), image.as_bytes().as_ptr());
+                total += pixels.bytes.len();
+            }
+        }
+        println!("{} images, {total} bytes, {elapsed:?}", model.images.len());
     }
 }

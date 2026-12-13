@@ -385,7 +385,7 @@ impl Image {
 
 #[derive(Debug, Clone)]
 pub enum ImageData {
-    Decoded(DynamicImage),
+    Decoded(Arc<DynamicImage>),
     Ktx2(Vec<u8>),
     Raw(Vec<u8>),
     Uri(String),
@@ -431,7 +431,7 @@ impl ImageData {
         let actual_mime = format.as_ref().map(ImageFormat::to_mime_type).or(mime_type).map(str::to_owned);
         let image = if let Some(fmt) = format {
             match image::load_from_memory_with_format(&data, fmt) {
-                Ok(image) => Self::Decoded(image),
+                Ok(image) => Self::Decoded(Arc::new(image)),
                 Err(err) => Self::Missing(ImportError::Image(err).into()),
             }
         } else {

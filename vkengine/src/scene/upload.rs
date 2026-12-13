@@ -729,7 +729,7 @@ fn convert_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResult<Te
     Ok(TexturePixels {
         size: pixels.size,
         format,
-        bytes,
+        bytes: bytes.into(),
         options: pixels.options,
     })
 }
@@ -853,7 +853,7 @@ mod tests {
             images: vec![TextureImage::Pixels(TexturePixels {
                 size: [2, 2],
                 format: vk::Format::R8G8B8A8_UNORM,
-                bytes: vec![255; 16],
+                bytes: vec![255; 16].into(),
                 options: Default::default(),
             })],
             textures: vec![
@@ -922,7 +922,7 @@ mod tests {
                 }]
             }"#,
         )?;
-        gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+        gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2).into());
         let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?)?;
         let [base_color, emissive, mipmapped, linear] = resources._textures.as_slice() else {
             panic!("expected four texture entries")
@@ -943,7 +943,7 @@ mod tests {
                 "textures":[{"source":1,"extensions":{"KHR_texture_basisu":{"source":0}}}]
             }"#,
         )?;
-        gltf.images[1].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2));
+        gltf.images[1].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2).into());
         let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?)?;
         assert_eq!(resources._textures[0].image().props().width, 4);
         Ok(())
@@ -955,7 +955,7 @@ mod tests {
         let pixels = TexturePixels {
             size: [4, 2],
             format: Format::R8_SRGB,
-            bytes: vec![64; 8],
+            bytes: vec![64; 8].into(),
             options: Default::default(),
         };
         let sampler = crate::SamplerOptions {
@@ -1039,7 +1039,7 @@ mod tests {
             let pixels = TexturePixels {
                 size: decoded.size,
                 format: decoded.format,
-                bytes: decoded.bytes.into_owned(),
+                bytes: decoded.bytes.into_owned().into(),
                 options: Default::default(),
             };
             assert_eq!(select_pixel_format(pixels.format, |_| Ok(true))?, Some(pixels.format));
@@ -1065,7 +1065,7 @@ mod tests {
             TexturePixels {
                 size: pixels.size,
                 format: pixels.format,
-                bytes: pixels.bytes.into_owned(),
+                bytes: pixels.bytes.into_owned().into(),
                 options: crate::TextureOptions {
                     swizzle: pixels.swizzle,
                     ..Default::default()
@@ -1073,7 +1073,7 @@ mod tests {
             }
         };
         let rgba8 = convert_pixels(&make_pixels(&source_8), Format::R8G8B8A8_UNORM)?;
-        assert_eq!(rgba8.bytes, [69, 141, 0, 255]);
+        assert_eq!(rgba8.bytes[..], [69, 141, 0, 255]);
         let swizzle = rgba8.options.swizzle.unwrap();
         assert_eq!(
             [swizzle.r, swizzle.g, swizzle.b, swizzle.a],
@@ -1105,7 +1105,9 @@ mod tests {
         let pixels = TexturePixels {
             size: [1, 1],
             format: Format::R32G32B32A32_SFLOAT,
-            bytes: bytemuck::bytes_of(&[-10.5f32, 100_000.0, -100_000.0, 1.0 + 1.0 / 2048.0]).to_vec(),
+            bytes: bytemuck::bytes_of(&[-10.5f32, 100_000.0, -100_000.0, 1.0 + 1.0 / 2048.0])
+                .to_vec()
+                .into(),
             options: Default::default(),
         };
         let converted = convert_pixels(&pixels, Format::R16G16B16A16_SFLOAT)?;
