@@ -45,8 +45,8 @@ fn imports_required_draco_mesh_with_an_ordinary_attribute() {
     let model = GltfData::from_memory(compressed_box().as_bytes()).unwrap();
     let mesh = &model.meshes[0];
     assert_eq!(mesh.vertices.len(), 24);
-    assert_eq!(mesh.primitives[0].mode, PrimitiveMode::Triangles);
-    assert_eq!(mesh.primitives[0].index_count, 36);
+    assert_eq!(mesh.primitives[0].topology, PrimitiveMode::Triangles);
+    assert_eq!(mesh.primitives[0].indices.len(), 36);
     let Indices::U16(indices) = &mesh.indices else {
         panic!("expected 16-bit indices");
     };

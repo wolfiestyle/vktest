@@ -106,7 +106,7 @@ impl GltfData {
             .materials()
             .map(Material::try_from)
             .collect::<ImportResult<Vec<_>>>()?;
-        let meshes = MeshData::import_meshes(&gltf.document, &buffers, &materials)?;
+        let meshes = crate::mesh::import_meshes(&gltf.document, &buffers, &materials)?;
         let nodes = gltf.document.nodes().map(From::from).collect();
         let scenes = gltf.document.scenes().map(From::from).collect();
         let cameras = gltf.document.cameras().map(From::from).collect();

@@ -159,8 +159,12 @@ fn expands_mixed_primitive_modes_and_preserves_offsets() {
     let mut index_offset = 0;
     let vertex_offsets = [0, 0, 0, 3, 6];
     for (i, (primitive, (mode, expected_indices))) in mesh.primitives.iter().zip(expected).enumerate() {
-        assert_eq!(primitive.mode, mode);
-        assert_eq!(primitive.index_offset, index_offset);
+        assert_eq!(primitive.topology, mode);
+        assert_eq!(primitive.attributes.normal, i == 3);
+        assert!(!primitive.attributes.tangent);
+        assert_eq!(primitive.has_normals, mode == PrimitiveMode::Triangles);
+        assert_eq!(primitive.has_tangents, mode == PrimitiveMode::Triangles);
+        assert_eq!(primitive.indices.start, index_offset);
         assert_eq!(primitive.vertex_range(), vertex_offsets[i]..vertex_offsets[i] + 3);
         assert_eq!(&indices[primitive.index_range()], expected_indices);
         index_offset += expected_indices.len() as u32;
@@ -399,8 +403,8 @@ fn splits_corners_for_flat_normals_and_regenerates_tangents() {
         let primitive = &mesh.primitives[0];
         assert_eq!(primitive.vertex_range(), 0..6);
         assert!(!primitive.attributes.tangent);
-        assert_eq!(primitive.uv_sets.normal, 2);
-        assert_eq!(primitive.uv_sets.extra_count, 1);
+        assert_eq!(primitive.uvs.normal, 2);
+        assert_eq!(primitive.uvs.extra_count, 1);
         assert_eq!(mesh.indices, Indices::U16((0..6).collect()));
         assert_eq!(mesh.extra_uvs, corners.map(|source| uv2[source]));
         for (corner, (&source, vertex)) in corners.iter().zip(&mesh.vertices).enumerate() {
@@ -553,7 +557,7 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
            "meshes":"#,
     );
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
-    assert_eq!(data.meshes[0].primitives[0].uv_sets.normal, 1);
+    assert_eq!(data.meshes[0].primitives[0].uvs.normal, 1);
     assert!(data.meshes[0].extra_uvs.is_empty());
     for vertex in &data.meshes[0].vertices {
         let [x, y, z, _] = tangent(vertex);
@@ -581,8 +585,8 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
         let remapped_data = GltfData::from_memory(remapped.as_bytes()).unwrap();
         let mesh = &remapped_data.meshes[0];
         assert_eq!(remapped_data.materials[0].normal_tex.unwrap().uv_set, source);
-        assert_eq!(mesh.primitives[0].uv_sets.normal, 0);
-        assert_eq!(mesh.primitives[0].uv_sets.occlusion, 0);
+        assert_eq!(mesh.primitives[0].uvs.normal, 0);
+        assert_eq!(mesh.primitives[0].uvs.occlusion, 0);
         for (vertex, original) in mesh.vertices.iter().zip(&data.meshes[0].vertices) {
             assert_eq!(vertex.texcoord0, original.texcoord1);
             assert_eq!(vertex.normal_tangent, original.normal_tangent);
@@ -600,13 +604,13 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
             );
         let three_sets_data = GltfData::from_memory(three_sets.as_bytes()).unwrap();
         let mesh = &three_sets_data.meshes[0];
-        assert_eq!(mesh.primitives[0].uv_sets.extra_count, 0);
+        assert_eq!(mesh.primitives[0].uvs.extra_count, 0);
         let primitive = &mesh.primitives[1];
-        assert_eq!(primitive.vertex_offset, 3);
-        assert_eq!(primitive.uv_sets.extra_offset, 0);
-        assert_eq!(primitive.uv_sets.extra_count, 1);
-        assert_eq!(primitive.uv_sets.normal, 2);
-        assert_eq!(primitive.uv_sets.occlusion, 2);
+        assert_eq!(primitive.vertices.start, 3);
+        assert_eq!(primitive.uvs.extra_offset, 0);
+        assert_eq!(primitive.uvs.extra_count, 1);
+        assert_eq!(primitive.uvs.normal, 2);
+        assert_eq!(primitive.uvs.occlusion, 2);
         assert_eq!(mesh.extra_uvs, [[0., 0.], [1., 0.], [0., 1.]]);
         for (vertex, original) in mesh.vertices[primitive.vertex_range()].iter().zip(&data.meshes[0].vertices) {
             assert_eq!(vertex.normal_tangent, original.normal_tangent);

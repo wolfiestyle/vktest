@@ -1,28 +1,24 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
 use crate::model::{
-    self, GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, MeshPrimitive, ModelData,
-    SceneData, TextureBinding, TextureData, TextureFormatSelection, TextureId, TextureImage, TextureMipSelection,
-    TexturePixels, TextureSource, TextureUploadOptions,
+    GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, ModelData, SceneData, TextureBinding, TextureData,
+    TextureFormatSelection, TextureId, TextureImage, TextureMipSelection, TexturePixels, TextureSource, TextureUploadOptions,
 };
 use crate::scene::upload::upload_texture;
 use crate::scene::{ModelId, SceneModel, SceneRenderer};
 use crate::texture::decoded_pixels;
 use crate::{
-    Camera, LightData, MaterialData, MeshAlphaMode, MeshShading, PackedUvSets, SamplerOptions, Texture,
-    TextureOptions, VkError, VulkanEngine, VulkanResult,
+    Camera, LightData, MaterialData, MeshAlphaMode, MeshShading, PackedUvSets, SamplerOptions, Texture, TextureOptions, VkError,
+    VulkanEngine, VulkanResult,
 };
 use ash::vk;
 use glam::Vec3;
-use gltf_import::{AlphaMode, GltfData, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets};
-use std::borrow::Cow;
+use gltf_import::{AlphaMode, GltfData, Material, TextureInfo, TextureUvSets};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub use crate::model::GltfImagePolicy;
-pub use crate::scene::{
-    BlendRenderer as GltfBlendRenderer, Scene as GltfScene, SceneMesh as GltfMesh, SceneModel as GltfModel,
-};
+pub use crate::scene::{BlendRenderer as GltfBlendRenderer, Scene as GltfScene, SceneMesh as GltfMesh, SceneModel as GltfModel};
 pub use gltf_import as import;
 
 impl SceneRenderer {
@@ -76,28 +72,32 @@ impl ModelData {
 
     pub fn from_gltf_with_image_policy(gltf: &GltfData, policy: GltfImagePolicy) -> VulkanResult<Self> {
         let mut model = Self::from_gltf_document(gltf, policy)?;
-        model.meshes = gltf
-            .meshes
-            .iter()
-            .map(|mesh| convert_mesh(Cow::Borrowed(mesh)))
-            .collect::<VulkanResult<_>>()?;
+        model.meshes = gltf.meshes.clone();
         Ok(model)
     }
 
     /// Convert an owned glTF document and reuse its geometry buffers.
     pub fn from_owned_gltf_with_image_policy(gltf: GltfData, policy: GltfImagePolicy) -> VulkanResult<Self> {
         let mut model = Self::from_gltf_document(&gltf, policy)?;
-        model.meshes = gltf
-            .meshes
-            .into_iter()
-            .map(|mesh| convert_mesh(Cow::Owned(mesh)))
-            .collect::<VulkanResult<_>>()?;
+        model.meshes = gltf.meshes;
         Ok(model)
     }
 
     fn from_gltf_document(gltf: &GltfData, policy: GltfImagePolicy) -> VulkanResult<Self> {
         // The caller can edit node references after import.
         gltf.validate_scene_graph()?;
+        // Imported ranges are checked on construction, but callers can edit the meshes.
+        for mesh in &gltf.meshes {
+            for primitive in &mesh.primitives {
+                if mesh.vertices.get(primitive.vertex_range()).is_none() {
+                    return Err(VkError::invalid_argument(
+                        "glTF mesh conversion",
+                        "mesh",
+                        "primitive vertex range is outside the mesh",
+                    ));
+                }
+            }
+        }
         let mut model = convert_materials_and_textures(gltf, policy)?;
         model.scenes = gltf
             .scenes
@@ -139,84 +139,6 @@ impl TryFrom<GltfData> for ModelData {
     fn try_from(gltf: GltfData) -> VulkanResult<Self> {
         Self::from_owned_gltf_with_image_policy(gltf, GltfImagePolicy::default())
     }
-}
-
-fn convert_mesh(mesh: Cow<'_, MeshData>) -> VulkanResult<model::MeshData> {
-    let primitives = mesh
-        .primitives
-        .iter()
-        .map(|source| {
-            let mut primitive = convert_primitive(source)?;
-            let vertices = mesh
-                .vertices
-                .get(primitive.vertices.start as usize..primitive.vertices.end as usize)
-                .ok_or(VkError::invalid_argument(
-                    "glTF mesh conversion",
-                    "mesh",
-                    "primitive vertex range is outside the mesh",
-                ))?;
-            if let Some(bounds) = &mut primitive.bounds {
-                // Keep authored bounds conservative if they were rounded on export.
-                for position in vertices
-                    .iter()
-                    .map(|vertex| Vec3::from_array(vertex.position))
-                    .filter(|position| position.is_finite())
-                {
-                    bounds.min = bounds.min.min(position);
-                    bounds.max = bounds.max.max(position);
-                }
-            }
-            Ok(primitive)
-        })
-        .collect::<VulkanResult<Vec<_>>>()?;
-    let MeshData {
-        name,
-        vertices,
-        indices,
-        extra_uvs,
-        vertex_pbr,
-        ..
-    } = mesh.into_owned();
-    Ok(model::MeshData {
-        name,
-        vertices,
-        indices,
-        extra_uvs,
-        vertex_pbr,
-        primitives,
-    })
-}
-
-fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimitive> {
-    let index_end = source
-        .index_offset
-        .checked_add(source.index_count)
-        .ok_or(VkError::invalid_argument(
-            "glTF primitive conversion",
-            "source",
-            "primitive index range overflows",
-        ))?;
-    let vertex_end = source
-        .vertex_offset
-        .checked_add(source.vertex_count)
-        .ok_or(VkError::invalid_argument(
-            "glTF primitive conversion",
-            "source",
-            "primitive vertex range overflows",
-        ))?;
-    let is_triangle = source.mode == PrimitiveMode::Triangles;
-    Ok(MeshPrimitive {
-        indices: source.index_offset..index_end,
-        vertices: source.vertex_offset..vertex_end,
-        topology: source.mode,
-        bounds: source.bounds,
-        material: source.material,
-        uvs: source.uv_sets,
-        // The importer fills missing normals and tangents for triangles.
-        has_normals: is_triangle || source.attributes.normal,
-        has_tangents: is_triangle || source.attributes.tangent,
-        has_vertex_pbr: source.has_vertex_pbr,
-    })
 }
 
 impl VulkanEngine {
@@ -593,20 +515,15 @@ impl MaterialData {
 mod tests {
     use super::*;
     use crate::MeshRenderData;
+    use crate::model;
     use crate::renderer::{DrawRecord, MaterialFactors, MeshPipelineVariant};
     use crate::scene::upload::resolve_draw;
-    use gltf_import::{Aabb, GltfData, Primitives, TextureInfo, VertexAttribs};
+    use gltf_import::{GltfData, PrimitiveMode, Primitives, TextureInfo};
 
     fn resolve_gltf_draw(prims: &gltf_import::Primitives, material: &gltf_import::Material) -> VulkanResult<(MeshRenderData, DrawRecord)> {
-        let primitive = convert_primitive(prims)?;
         let material = convert_material(material, |index, _| TextureId(index));
-        resolve_draw(&primitive, &material)
+        resolve_draw(prims, &material)
     }
-
-    const ZERO_BOUNDS: Aabb = Aabb {
-        min: Vec3::ZERO,
-        max: Vec3::ZERO,
-    };
 
     #[test]
     fn nomad_vertex_pbr_follows_render_vertex_ranges() {
@@ -954,16 +871,12 @@ mod tests {
         )
         .unwrap();
         let primitive = Primitives {
-            index_offset: 0,
-            index_count: 3,
-            vertex_offset: 0,
-            vertex_count: 3,
-            bounds: Some(ZERO_BOUNDS),
-            mode: PrimitiveMode::Triangles,
-            attributes: VertexAttribs::default(),
-            material: None,
-            uv_sets: TextureUvSets::default(),
-            has_vertex_pbr: false,
+            indices: 0..3,
+            vertices: 0..3,
+            topology: PrimitiveMode::Triangles,
+            has_normals: true,
+            has_tangents: true,
+            ..Default::default()
         };
         let expected = [
             (MeshAlphaMode::Opaque, 0.5, vk::CullModeFlags::BACK),
@@ -1012,23 +925,16 @@ mod tests {
                 (true, true, MeshShading::Pbr, true),
             ] {
                 let primitive = Primitives {
-                    index_offset: 0,
-                    index_count: 2,
-                    vertex_offset: 0,
-                    vertex_count: 2,
-                    bounds: Some(ZERO_BOUNDS),
-                    mode,
-                    attributes: VertexAttribs {
-                        normal,
-                        tangent,
-                        ..VertexAttribs::default()
-                    },
-                    material: None,
-                    uv_sets: TextureUvSets {
+                    indices: 0..2,
+                    vertices: 0..2,
+                    topology: mode,
+                    has_normals: normal,
+                    has_tangents: tangent,
+                    uvs: TextureUvSets {
                         normal: 1,
                         ..TextureUvSets::default()
                     },
-                    has_vertex_pbr: false,
+                    ..Default::default()
                 };
                 let (draw, record) = resolve_gltf_draw(&primitive, &material).unwrap();
                 assert_eq!(
@@ -1074,20 +980,12 @@ mod tests {
             (PrimitiveMode::Triangles, vk::PrimitiveTopology::TRIANGLE_LIST),
         ] {
             let primitive = Primitives {
-                index_offset: 0,
-                index_count: 3,
-                vertex_offset: 0,
-                vertex_count: 3,
-                bounds: Some(ZERO_BOUNDS),
-                mode,
-                attributes: VertexAttribs {
-                    normal: true,
-                    tangent: true,
-                    ..VertexAttribs::default()
-                },
-                material: None,
-                uv_sets: TextureUvSets::default(),
-                has_vertex_pbr: false,
+                indices: 0..3,
+                vertices: 0..3,
+                topology: mode,
+                has_normals: true,
+                has_tangents: true,
+                ..Default::default()
             };
             let (draw, record) = resolve_gltf_draw(&primitive, material).unwrap();
             assert_eq!(
@@ -1109,22 +1007,19 @@ mod tests {
     fn unlit_draws_preserve_extra_uv_selectors_and_buffer_offsets() {
         for (mode, unlit) in [(PrimitiveMode::Triangles, true), (PrimitiveMode::Lines, false)] {
             let primitive = Primitives {
-                index_offset: 6,
-                index_count: 6,
-                vertex_offset: 7,
-                vertex_count: 4,
-                bounds: Some(ZERO_BOUNDS),
-                mode,
-                attributes: VertexAttribs::default(),
-                material: None,
-                uv_sets: TextureUvSets {
+                indices: 6..12,
+                vertices: 7..11,
+                topology: mode,
+                has_normals: mode == PrimitiveMode::Triangles,
+                has_tangents: mode == PrimitiveMode::Triangles,
+                uvs: TextureUvSets {
                     base_color: 2,
                     emissive: 3,
                     extra_offset: 11,
                     extra_count: 2,
                     ..TextureUvSets::default()
                 },
-                has_vertex_pbr: false,
+                ..Default::default()
             };
             let material = Material {
                 unlit,
@@ -1206,10 +1101,18 @@ mod tests {
         }"#,
         )
         .unwrap();
+        let mut gltf = gltf;
         let vertices = gltf.meshes[0].vertices.as_ptr();
+        let primitives = gltf.meshes[0].primitives.as_ptr();
+        assert_eq!(gltf.meshes[0].primitives[0].bounds.unwrap().max, Vec3::new(1.0, 1.0, 0.0));
+        let range = gltf.meshes[0].primitives[0].vertices.clone();
+        gltf.meshes[0].primitives[0].vertices.end = u32::MAX;
+        assert!(ModelData::from_gltf(&gltf).is_err());
+        gltf.meshes[0].primitives[0].vertices = range;
         let borrowed = ModelData::from_gltf(&gltf).unwrap();
         let owned = ModelData::try_from(gltf).unwrap();
         assert_eq!(owned.meshes[0].vertices.as_ptr(), vertices);
+        assert_eq!(owned.meshes[0].primitives.as_ptr(), primitives);
         for model in [borrowed, owned] {
             assert_eq!(model.validate(), Ok(()));
             assert_eq!(model.default_scene, Some(1));

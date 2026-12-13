@@ -161,6 +161,131 @@ impl Aabb {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct VertexAttribs {
+    pub position: bool,
+    pub normal: bool,
+    pub tangent: bool,
+    pub texcoord: u32,
+    pub color: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MeshData {
+    pub name: Option<String>,
+    pub vertices: Vec<Vertex>,
+    pub indices: Indices,
+    /// UV pairs for sets 2 and above, grouped by vertex within each primitive.
+    pub extra_uvs: Vec<[f32; 2]>,
+    /// Linear UNORM roughness and metalness, aligned with vertices when present.
+    pub vertex_pbr: Vec<[u8; 2]>,
+    pub primitives: Vec<MeshPrimitive>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MeshPrimitive {
+    /// Range in the mesh index buffer. Each index is relative to `vertices.start`.
+    pub indices: Range<u32>,
+    /// Range in the mesh vertex buffer. Its start is the base vertex for this draw.
+    pub vertices: Range<u32>,
+    /// Attributes authored before any missing normals or tangents were generated.
+    pub attributes: VertexAttribs,
+    pub topology: PrimitiveTopology,
+    /// Conservative local bounds for this draw. `None` leaves it eligible for drawing from any view.
+    pub bounds: Option<Aabb>,
+    /// `None` uses the default material.
+    pub material: Option<MaterialId>,
+    pub uvs: PrimitiveUvs,
+    /// Whether the primitive provides meaningful normal and tangent attributes.
+    pub has_normals: bool,
+    pub has_tangents: bool,
+    /// Use the mesh vertex PBR stream for this primitive.
+    pub has_vertex_pbr: bool,
+}
+
+impl MeshPrimitive {
+    pub fn index_range(&self) -> Range<usize> {
+        self.indices.start as usize..self.indices.end as usize
+    }
+
+    pub fn vertex_range(&self) -> Range<usize> {
+        self.vertices.start as usize..self.vertices.end as usize
+    }
+}
+
+impl MeshData {
+    pub fn validate_primitive(&self, draw: &MeshPrimitive) -> Result<(), &'static str> {
+        let vertex_range = draw.vertex_range();
+        let vertices = self
+            .vertices
+            .get(vertex_range)
+            .ok_or("vertex range is outside the mesh vertex buffer")?;
+        if draw.has_vertex_pbr && (self.vertex_pbr.is_empty() || self.vertex_pbr.len() != self.vertices.len()) {
+            return Err("vertex PBR stream must contain one pair per mesh vertex");
+        }
+        if draw.vertices.start > i32::MAX as u32 {
+            return Err("base vertex exceeds the signed draw offset");
+        }
+        let index_range = draw.index_range();
+        let indices = self
+            .indices
+            .in_range(index_range)
+            .ok_or("index range is outside the mesh index buffer")?;
+        let vertices_per_element = match draw.topology {
+            PrimitiveTopology::Points => 1,
+            PrimitiveTopology::Lines => 2,
+            PrimitiveTopology::Triangles => 3,
+        };
+        if !indices.len().is_multiple_of(vertices_per_element) {
+            return Err("index count does not contain whole points, lines, or triangles");
+        }
+
+        let uvs = draw.uvs;
+        let uv_count = Vertex::INLINE_UVS.saturating_add(uvs.extra_count).min(64);
+        for selector in [
+            uvs.base_color,
+            uvs.metallic_roughness,
+            uvs.normal,
+            uvs.emissive,
+            uvs.occlusion,
+            uvs.transmission,
+            uvs.thickness,
+        ] {
+            if u32::from(selector) >= uv_count {
+                return Err("UV selector is outside the supported local UV sets");
+            }
+        }
+        if uvs.extra_count != 0 {
+            let end = (vertices.len() as u32)
+                .checked_mul(uvs.extra_count)
+                .and_then(|len| uvs.extra_offset.checked_add(len));
+            if end.is_none_or(|end| end as usize > self.extra_uvs.len()) {
+                return Err("extra UV range is outside the mesh UV buffer");
+            }
+        }
+
+        if draw.bounds.is_some_and(|bounds| !bounds.is_valid()) {
+            return Err("bounds must be finite with minimum coordinates at or below maximum coordinates");
+        }
+        for index in indices {
+            let vertex = vertices
+                .get(index as usize)
+                .ok_or("local index is outside the primitive vertex range")?;
+            let position = Vec3::from_array(vertex.position);
+            if !position.is_finite() {
+                return Err("indexed vertex position is non-finite");
+            }
+            if draw
+                .bounds
+                .is_some_and(|bounds| !bounds.min.cmple(position).all() || !position.cmple(bounds.max).all())
+            {
+                return Err("bounds do not enclose the indexed vertices");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod bounds_tests {
     use super::*;

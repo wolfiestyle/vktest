@@ -10,253 +10,210 @@ use gltf::{Accessor, Semantic, buffer::View};
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
-pub use vktest_shared::mesh::{Aabb, Indices, PrimitiveTopology as PrimitiveMode, PrimitiveUvs as TextureUvSets, Vertex};
+pub use vktest_shared::mesh::{
+    Aabb, Indices, MeshData, MeshId, MeshPrimitive as Primitives, PrimitiveTopology as PrimitiveMode, PrimitiveUvs as TextureUvSets,
+    Vertex, VertexAttribs,
+};
 pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct VertexAttribs {
-    pub position: bool,
-    pub normal: bool,
-    pub tangent: bool,
-    pub texcoord: u32,
-    pub color: u32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Primitives {
-    pub index_offset: u32,
-    pub index_count: u32,
-    pub vertex_offset: u32,
-    pub vertex_count: u32,
-    /// Local-space minimum and maximum from the POSITION accessor.
-    pub bounds: Option<Aabb>,
-    /// Topology of the imported index buffer. Strips, loops, and fans are expanded into lists.
-    pub mode: PrimitiveMode,
-    /// Attributes supplied by the asset, before the importer fills missing data.
-    pub attributes: VertexAttribs,
-    pub material: Option<MaterialId>,
-    /// Texture slots select local UVs. Slots 0 and 1 are in the vertex buffer.
-    pub uv_sets: TextureUvSets,
-    /// This primitive has per-vertex roughness and metalness data.
-    pub has_vertex_pbr: bool,
-}
-
-impl Primitives {
-    pub fn index_range(&self) -> Range<usize> {
-        let first = self.index_offset as usize;
-        let last = first + self.index_count as usize;
-        first..last
-    }
-
-    pub fn vertex_range(&self) -> Range<usize> {
-        let first = self.vertex_offset as usize;
-        let last = first + self.vertex_count as usize;
-        first..last
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct MeshData {
-    pub vertices: Vec<Vertex>,
-    pub indices: Indices,
-    /// Extra UV pairs in vertex order, with local sets 2 and above grouped per vertex.
-    pub extra_uvs: Vec<[f32; 2]>,
-    /// Linear UNORM roughness and metalness, aligned with vertices when present.
-    pub vertex_pbr: Vec<[u8; 2]>,
-    pub primitives: Vec<Primitives>,
-    pub name: Option<String>,
-}
-
-impl MeshData {
-    pub(crate) fn import_meshes(document: &gltf::Document, buffers: &[BufferData], materials: &[Material]) -> ImportResult<Vec<Self>> {
-        let nomad_pbr = document
-            .as_json()
-            .asset
-            .generator
-            .as_deref()
-            .and_then(|generator| generator.split_whitespace().next())
-            .is_some_and(|name| name.eq_ignore_ascii_case("nomad"));
-        let meshes = std::thread::scope(|scope| {
-            let threads: Vec<_> = document
-                .meshes()
-                .map(|mesh| {
-                    let mesh_id = mesh.index();
-                    let mut vertex_sources = HashMap::new();
-                    let mut index_sources = HashMap::new();
-                    mesh.primitives()
-                        .map(|prim| {
-                            let layout = PrimitiveUvLayout::new(&prim, materials);
-                            let shared = layout
-                                .as_ref()
-                                .ok()
-                                .and_then(|layout| VertexSource::new(&prim, layout, nomad_pbr))
-                                .and_then(|source| match vertex_sources.entry(source) {
-                                    Entry::Occupied(entry) => Some(*entry.get()),
-                                    Entry::Vacant(entry) => {
-                                        entry.insert(prim.index());
-                                        None
-                                    }
-                                });
-                            let index_source = IndexSource::key(&prim).map(|key| {
-                                index_sources
-                                    .entry(key)
-                                    .or_insert_with(|| IndexSource {
-                                        primitive: prim.index(),
-                                        data: Arc::new(OnceLock::new()),
-                                    })
-                                    .clone()
+pub(crate) fn import_meshes(document: &gltf::Document, buffers: &[BufferData], materials: &[Material]) -> ImportResult<Vec<MeshData>> {
+    let nomad_pbr = document
+        .as_json()
+        .asset
+        .generator
+        .as_deref()
+        .and_then(|generator| generator.split_whitespace().next())
+        .is_some_and(|name| name.eq_ignore_ascii_case("nomad"));
+    let meshes = std::thread::scope(|scope| {
+        let threads: Vec<_> = document
+            .meshes()
+            .map(|mesh| {
+                let mesh_id = mesh.index();
+                let mut vertex_sources = HashMap::new();
+                let mut index_sources = HashMap::new();
+                mesh.primitives()
+                    .map(|prim| {
+                        let layout = PrimitiveUvLayout::new(&prim, materials);
+                        let shared = layout
+                            .as_ref()
+                            .ok()
+                            .and_then(|layout| VertexSource::new(&prim, layout, nomad_pbr))
+                            .and_then(|source| match vertex_sources.entry(source) {
+                                Entry::Occupied(entry) => Some(*entry.get()),
+                                Entry::Vacant(entry) => {
+                                    entry.insert(prim.index());
+                                    None
+                                }
                             });
-                            scope.spawn(move || {
-                                PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source, nomad_pbr)
-                            })
+                        let index_source = IndexSource::key(&prim).map(|key| {
+                            index_sources
+                                .entry(key)
+                                .or_insert_with(|| IndexSource {
+                                    primitive: prim.index(),
+                                    data: Arc::new(OnceLock::new()),
+                                })
+                                .clone()
+                        });
+                        scope.spawn(move || {
+                            PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source, nomad_pbr)
                         })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
 
-            threads
-                .into_iter()
-                .zip(document.meshes())
-                .map(|(prim_jhs, mesh)| {
-                    // Join every worker even when a primitive failed, so a later
-                    // worker panic cannot escape through the thread scope.
-                    let prims: Vec<_> = prim_jhs
-                        .into_iter()
-                        .enumerate()
-                        .map(|(primitive, jh)| {
-                            jh.join().map_err(|_| ImportError::InvalidPrimitive {
-                                mesh: mesh.index(),
-                                primitive,
-                                reason: "mesh import worker panicked".into(),
-                            })?
-                        })
-                        .collect();
-                    let mut data = MeshData {
-                        name: mesh.name().map(str::to_string),
-                        ..Default::default()
-                    };
-                    for (primitive, primdata) in prims.into_iter().enumerate() {
-                        data.append_primitives(primdata?, mesh.index(), primitive)?;
-                    }
-                    Ok(data)
-                })
-                .collect::<Vec<_>>()
-        });
-        meshes.into_iter().collect()
-    }
-
-    fn append_primitives(&mut self, prims: PrimData, mesh: usize, primitive: usize) -> ImportResult<()> {
-        let invalid = |reason: &str| ImportError::InvalidPrimitive {
-            mesh,
-            primitive,
-            reason: reason.into(),
-        };
-        let (index_offset, index_count) = match prims.indices {
-            PrimitiveIndices::Shared(source) => {
-                let source = &self.primitives[source];
-                (source.index_offset, source.index_count)
-            }
-            indices => {
-                let indices = indices.into_owned();
-                let range =
-                    mesh_range(self.indices.len(), indices.len()).ok_or_else(|| invalid("index buffer exceeds the 32-bit index range"))?;
-                self.indices.append(indices);
-                range
-            }
-        };
-        let (vertex_offset, vertex_count, extra_uv_offset, extra_uv_count, has_vertex_pbr) = match prims.vertices {
-            PrimitiveVertices::New(vertices) => self.append_vertices(vertices, invalid)?,
-            PrimitiveVertices::Shared(source) => {
-                let source = &self.primitives[source];
-                (
-                    source.vertex_offset,
-                    source.vertex_count,
-                    source.uv_sets.extra_offset,
-                    source.uv_sets.extra_count,
-                    source.has_vertex_pbr,
-                )
-            }
-        };
-
-        let bounds = Aabb {
-            min: prims.position_bounds.min.into(),
-            max: prims.position_bounds.max.into(),
-        };
-        self.primitives.push(Primitives {
-            index_offset,
-            index_count,
-            vertex_offset,
-            vertex_count,
-            bounds: bounds.is_valid().then_some(bounds),
-            mode: prims.mode,
-            attributes: prims.attributes,
-            material: prims.material,
-            uv_sets: TextureUvSets {
-                extra_offset: extra_uv_offset,
-                extra_count: extra_uv_count,
-                ..prims.uv_sets
-            },
-            has_vertex_pbr,
-        });
-        Ok(())
-    }
-
-    fn append_vertices(&mut self, prims: PrimVertices, invalid: impl Fn(&str) -> ImportError) -> ImportResult<(u32, u32, u32, u32, bool)> {
-        let (vertex_offset, vertex_count) = mesh_range(self.vertices.len(), prims.positions.len())
-            .ok_or_else(|| invalid("vertex buffer exceeds the 32-bit index range"))?;
-        let extra_uv_count = u32::try_from(prims.extra_uvs.len()).map_err(|_| invalid("extra UV count exceeds the 32-bit index range"))?;
-        let extra_uv_offset = if prims.extra_uvs.is_empty() {
-            0
-        } else {
-            let (offset, _) = prims
-                .extra_uvs
-                .len()
-                .checked_mul(prims.positions.len())
-                .and_then(|count| mesh_range(self.extra_uvs.len(), count))
-                .ok_or_else(|| invalid("extra UV buffer exceeds the 32-bit index range"))?;
-            for vertex in 0..prims.positions.len() {
-                self.extra_uvs.extend(prims.extra_uvs.iter().map(|coords| coords[vertex]));
-            }
-            offset
-        };
-
-        // Both vertex buffers use the same base vertex for indexed draws.
-        let has_vertex_pbr = !prims.vertex_pbr.is_empty();
-        if has_vertex_pbr {
-            self.vertex_pbr.resize(vertex_offset as usize, [0; 2]);
-            self.vertex_pbr.extend(prims.vertex_pbr);
-        } else if !self.vertex_pbr.is_empty() {
-            self.vertex_pbr.resize(vertex_offset as usize + vertex_count as usize, [0; 2]);
-        }
-
-        let verts = prims
-            .positions
+        threads
             .into_iter()
-            .zip(prims.normals)
-            .zip(prims.tangents)
-            .zip(prims.texcoords0)
-            .zip(prims.texcoords1)
-            .zip(prims.colors)
-            .map(|(((((position, normal), tangent), texcoord0), texcoord1), color)| Vertex {
-                position,
-                normal_tangent: pack_tangent_frame(normal, tangent),
-                texcoord0,
-                texcoord1,
-                color,
-            });
-        self.vertices.extend(verts);
-        Ok((vertex_offset, vertex_count, extra_uv_offset, extra_uv_count, has_vertex_pbr))
-    }
+            .zip(document.meshes())
+            .map(|(prim_jhs, mesh)| {
+                // Join every worker even when a primitive failed, so a later
+                // worker panic cannot escape through the thread scope.
+                let prims: Vec<_> = prim_jhs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(primitive, jh)| {
+                        jh.join().map_err(|_| ImportError::InvalidPrimitive {
+                            mesh: mesh.index(),
+                            primitive,
+                            reason: "mesh import worker panicked".into(),
+                        })?
+                    })
+                    .collect();
+                let mut data = MeshData {
+                    name: mesh.name().map(str::to_string),
+                    ..Default::default()
+                };
+                for (primitive, primdata) in prims.into_iter().enumerate() {
+                    append_primitive(&mut data, primdata?, mesh.index(), primitive)?;
+                }
+                Ok(data)
+            })
+            .collect::<Vec<_>>()
+    });
+    meshes.into_iter().collect()
 }
 
-fn mesh_range(offset: usize, count: usize) -> Option<(u32, u32)> {
+fn append_primitive(data: &mut MeshData, prims: PrimData, mesh: usize, primitive: usize) -> ImportResult<()> {
+    let invalid = |reason: &str| ImportError::InvalidPrimitive {
+        mesh,
+        primitive,
+        reason: reason.into(),
+    };
+    let indices = match prims.indices {
+        PrimitiveIndices::Shared(source) => data.primitives[source].indices.clone(),
+        indices => {
+            let indices = indices.into_owned();
+            let range =
+                mesh_range(data.indices.len(), indices.len()).ok_or_else(|| invalid("index buffer exceeds the 32-bit index range"))?;
+            data.indices.append(indices);
+            range
+        }
+    };
+    let (vertices, extra_uv_offset, extra_uv_count, has_vertex_pbr) = match prims.vertices {
+        PrimitiveVertices::New(vertices) => append_vertices(data, vertices, invalid)?,
+        PrimitiveVertices::Shared(source) => {
+            let source = &data.primitives[source];
+            (
+                source.vertices.clone(),
+                source.uvs.extra_offset,
+                source.uvs.extra_count,
+                source.has_vertex_pbr,
+            )
+        }
+    };
+
+    let mut bounds = Aabb {
+        min: prims.position_bounds.min.into(),
+        max: prims.position_bounds.max.into(),
+    };
+    // Exporters can round accessor extrema inward. Keep invalid bounds uncullable.
+    let positions = data
+        .vertices
+        .get(vertices.start as usize..vertices.end as usize)
+        .ok_or_else(|| invalid("incomplete vertex attributes"))?;
+    let bounds = bounds.is_valid().then(|| {
+        for vertex in positions {
+            let position = Vec3::from_array(vertex.position);
+            if position.is_finite() {
+                bounds.min = bounds.min.min(position);
+                bounds.max = bounds.max.max(position);
+            }
+        }
+        bounds
+    });
+    data.primitives.push(Primitives {
+        indices,
+        vertices,
+        has_normals: prims.mode == PrimitiveMode::Triangles || prims.attributes.normal,
+        has_tangents: prims.mode == PrimitiveMode::Triangles || prims.attributes.tangent,
+        bounds,
+        topology: prims.mode,
+        attributes: prims.attributes,
+        material: prims.material,
+        uvs: TextureUvSets {
+            extra_offset: extra_uv_offset,
+            extra_count: extra_uv_count,
+            ..prims.uv_sets
+        },
+        has_vertex_pbr,
+    });
+    Ok(())
+}
+
+fn append_vertices(
+    data: &mut MeshData, prims: PrimVertices, invalid: impl Fn(&str) -> ImportError,
+) -> ImportResult<(Range<u32>, u32, u32, bool)> {
+    let vertices =
+        mesh_range(data.vertices.len(), prims.positions.len()).ok_or_else(|| invalid("vertex buffer exceeds the 32-bit index range"))?;
+    let extra_uv_count = u32::try_from(prims.extra_uvs.len()).map_err(|_| invalid("extra UV count exceeds the 32-bit index range"))?;
+    let extra_uv_offset = if prims.extra_uvs.is_empty() {
+        0
+    } else {
+        let range = prims
+            .extra_uvs
+            .len()
+            .checked_mul(prims.positions.len())
+            .and_then(|count| mesh_range(data.extra_uvs.len(), count))
+            .ok_or_else(|| invalid("extra UV buffer exceeds the 32-bit index range"))?;
+        for vertex in 0..prims.positions.len() {
+            data.extra_uvs.extend(prims.extra_uvs.iter().map(|coords| coords[vertex]));
+        }
+        range.start
+    };
+
+    // Both vertex buffers use the same base vertex for indexed draws.
+    let has_vertex_pbr = !prims.vertex_pbr.is_empty();
+    if has_vertex_pbr {
+        data.vertex_pbr.resize(vertices.start as usize, [0; 2]);
+        data.vertex_pbr.extend(prims.vertex_pbr);
+    } else if !data.vertex_pbr.is_empty() {
+        data.vertex_pbr.resize(vertices.end as usize, [0; 2]);
+    }
+
+    let verts = prims
+        .positions
+        .into_iter()
+        .zip(prims.normals)
+        .zip(prims.tangents)
+        .zip(prims.texcoords0)
+        .zip(prims.texcoords1)
+        .zip(prims.colors)
+        .map(|(((((position, normal), tangent), texcoord0), texcoord1), color)| Vertex {
+            position,
+            normal_tangent: pack_tangent_frame(normal, tangent),
+            texcoord0,
+            texcoord1,
+            color,
+        });
+    data.vertices.extend(verts);
+    Ok((vertices, extra_uv_offset, extra_uv_count, has_vertex_pbr))
+}
+
+fn mesh_range(offset: usize, count: usize) -> Option<Range<u32>> {
     let offset = u32::try_from(offset).ok()?;
     let count = u32::try_from(count).ok()?;
-    offset.checked_add(count)?;
-    Some((offset, count))
+    Some(offset..offset.checked_add(count)?)
 }
-
-pub use vktest_shared::mesh::MeshId;
 
 struct PrimData {
     mode: PrimitiveMode,
@@ -1112,7 +1069,7 @@ mod tests {
     #[test]
     fn checks_accumulated_mesh_ranges_at_the_u32_boundary() {
         let limit = u32::MAX as usize;
-        assert_eq!(mesh_range(limit - 1, 1), Some((u32::MAX - 1, 1)));
+        assert_eq!(mesh_range(limit - 1, 1), Some(u32::MAX - 1..u32::MAX));
         assert_eq!(mesh_range(limit, 1), None);
         if let Some(oversized) = limit.checked_add(1) {
             assert_eq!(mesh_range(oversized, 0), None);

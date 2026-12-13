@@ -13,8 +13,9 @@ mod validate;
 use crate::{Camera, LightData, MeshAlphaMode, MeshShading, SamplerOptions, TextureOptions};
 use ash::vk;
 use glam::{Affine2, Affine3A, Vec3, Vec4};
-use std::ops::Range;
-pub use vktest_shared::mesh::{Aabb, Indices, MaterialId, MeshId, PrimitiveTopology, PrimitiveUvs, Vertex};
+pub use vktest_shared::mesh::{
+    Aabb, Indices, MaterialId, MeshData, MeshId, MeshPrimitive, PrimitiveTopology, PrimitiveUvs, Vertex, VertexAttribs,
+};
 pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
 
 pub use validate::ModelError;
@@ -67,37 +68,6 @@ pub struct MeshInstance {
     pub transform: Affine3A,
     pub name: Option<String>,
     pub enabled: bool,
-}
-
-#[derive(Debug, Default)]
-pub struct MeshData {
-    pub name: Option<String>,
-    pub vertices: Vec<Vertex>,
-    pub indices: Indices,
-    /// UV pairs for sets 2 and above, grouped by vertex within each primitive.
-    pub extra_uvs: Vec<[f32; 2]>,
-    /// Linear UNORM roughness and metalness, aligned with vertices when present.
-    pub vertex_pbr: Vec<[u8; 2]>,
-    pub primitives: Vec<MeshPrimitive>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct MeshPrimitive {
-    /// Range in the mesh index buffer. Each index is relative to `vertices.start`.
-    pub indices: Range<u32>,
-    /// Range in the mesh vertex buffer. Its start is the base vertex for this draw.
-    pub vertices: Range<u32>,
-    pub topology: PrimitiveTopology,
-    /// Conservative local bounds for this draw. `None` leaves it eligible for drawing from any view.
-    pub bounds: Option<Aabb>,
-    /// `None` uses the default material.
-    pub material: Option<MaterialId>,
-    pub uvs: PrimitiveUvs,
-    /// Whether the primitive provides meaningful normal and tangent attributes.
-    pub has_normals: bool,
-    pub has_tangents: bool,
-    /// Use the mesh vertex PBR stream for this primitive.
-    pub has_vertex_pbr: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
