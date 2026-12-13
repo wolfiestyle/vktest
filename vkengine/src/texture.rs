@@ -32,7 +32,7 @@ impl Texture {
         // SAFETY: Textures own 2D images with one or more array layers.
         unsafe {
             self.image()
-                .create_view_swizzle(vk::ImageViewType::TYPE_2D_ARRAY, self.storage.component_mapping)
+                .sampled_view(vk::ImageViewType::TYPE_2D_ARRAY, self.storage.component_mapping)
         }
     }
 
@@ -153,7 +153,7 @@ impl Texture {
             .transpose()?
             .unwrap_or_default();
         // SAFETY: The view type and mapping match the uploaded image. Storage drops the view first.
-        let image_view = unsafe { image.create_view_swizzle(view_type, mapping) }?;
+        let image_view = unsafe { image.sampled_view(view_type, mapping) }?;
         Ok(Self {
             info: vk::DescriptorImageInfo {
                 sampler,
@@ -238,22 +238,55 @@ impl Texture {
         self.storage.image.device()
     }
 
+    #[cfg(feature = "image")]
+    pub(crate) fn try_rgb_upload(
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, bytes: &[u8], sampler: Option<SamplerOptions>, options: TextureOptions,
+    ) -> VulkanResult<Option<Self>> {
+        let params = ImageParams {
+            width: size.x,
+            height: size.y,
+            format,
+            mip_levels: if options.gen_mipmaps {
+                size.max_element().checked_ilog2().unwrap_or(0) + 1
+            } else {
+                1
+            },
+            ..Default::default()
+        };
+        device
+            .try_expand_rgb(params, bytes)?
+            .map(|image| Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, options.swizzle))
+            .transpose()
+    }
+
     /// Upload a decoded image with the same sampler options as [`Self::new`].
     #[cfg(feature = "image")]
     pub fn from_dynamicimage(
         device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: Option<SamplerOptions>,
     ) -> VulkanResult<Texture> {
         let pixels = decoded_pixels(image, is_srgb);
+        let options = TextureOptions {
+            gen_mipmaps,
+            swizzle: pixels.swizzle,
+        };
+        if let Some(rgba) = expanded_format(pixels.format) {
+            if let Some(texture) = Self::try_rgb_upload(device, pixels.size.into(), rgba, &pixels.bytes, sampler, options)? {
+                return Ok(texture);
+            }
+            let bytes = match image {
+                image::DynamicImage::ImageRgb16(_) => bytemuck::cast_slice(&image.to_rgba16().into_raw()).to_vec(),
+                image::DynamicImage::ImageRgb32F(_) => bytemuck::cast_slice(&image.to_rgba32f().into_raw()).to_vec(),
+                _ => image.to_rgba8().into_raw(),
+            };
+            return Self::new(device, pixels.size.into(), rgba, ImageData::Single(&bytes), sampler, options);
+        }
         Self::new(
             device,
             pixels.size.into(),
             pixels.format,
             ImageData::Single(&pixels.bytes),
             sampler,
-            TextureOptions {
-                gen_mipmaps,
-                swizzle: pixels.swizzle,
-            },
+            options,
         )
     }
 
@@ -314,6 +347,18 @@ pub(crate) struct DecodedPixels<'a> {
 }
 
 #[cfg(feature = "image")]
+pub(crate) fn expanded_format(source: vk::Format) -> Option<vk::Format> {
+    use vk::Format;
+    match source {
+        Format::R8G8B8_UNORM => Some(Format::R8G8B8A8_UNORM),
+        Format::R8G8B8_SRGB => Some(Format::R8G8B8A8_SRGB),
+        Format::R16G16B16_UNORM => Some(Format::R16G16B16A16_UNORM),
+        Format::R32G32B32_SFLOAT => Some(Format::R32G32B32A32_SFLOAT),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "image")]
 pub(crate) fn decoded_pixels(image: &image::DynamicImage, is_srgb: bool) -> DecodedPixels<'_> {
     use image::DynamicImage::*;
     use std::borrow::Cow;
@@ -344,6 +389,15 @@ pub(crate) fn decoded_pixels(image: &image::DynamicImage, is_srgb: bool) -> Deco
             (Cow::Owned(image.to_rgba8().into_raw()), rgba8_format, None)
         }
         ImageLumaA8(img) => (Cow::Borrowed(img.as_raw()), vk::Format::R8G8_UNORM, Some(luma_alpha_swizzle)),
+        ImageRgb8(img) => (
+            Cow::Borrowed(img.as_raw()),
+            if is_srgb {
+                vk::Format::R8G8B8_SRGB
+            } else {
+                vk::Format::R8G8B8_UNORM
+            },
+            None,
+        ),
         ImageRgba8(img) => (Cow::Borrowed(img.as_raw()), rgba8_format, None),
         ImageLuma16(img) => (
             Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
@@ -355,27 +409,17 @@ pub(crate) fn decoded_pixels(image: &image::DynamicImage, is_srgb: bool) -> Deco
             vk::Format::R16G16_UNORM,
             Some(luma_alpha_swizzle),
         ),
-        ImageRgb16(_) => {
-            let pixels = image.to_rgba16().into_raw();
-            (
-                Cow::Owned(bytemuck::cast_slice(&pixels).to_vec()),
-                vk::Format::R16G16B16A16_UNORM,
-                None,
-            )
-        }
+        ImageRgb16(img) => (Cow::Borrowed(bytemuck::cast_slice(img.as_raw())), vk::Format::R16G16B16_UNORM, None),
         ImageRgba16(img) => (
             Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
             vk::Format::R16G16B16A16_UNORM,
             None,
         ),
-        ImageRgb32F(_) => {
-            let pixels = image.to_rgba32f().into_raw();
-            (
-                Cow::Owned(bytemuck::cast_slice(&pixels).to_vec()),
-                vk::Format::R32G32B32A32_SFLOAT,
-                None,
-            )
-        }
+        ImageRgb32F(img) => (
+            Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
+            vk::Format::R32G32B32_SFLOAT,
+            None,
+        ),
         ImageRgba32F(img) => (
             Cow::Borrowed(bytemuck::cast_slice(img.as_raw())),
             vk::Format::R32G32B32A32_SFLOAT,

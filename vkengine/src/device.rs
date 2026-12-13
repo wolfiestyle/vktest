@@ -16,6 +16,8 @@ use std::slice;
 use std::sync::{Arc, Mutex};
 
 mod compute;
+#[cfg(feature = "image")]
+mod rgb;
 pub(crate) use compute::ComputeRecording;
 
 const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
@@ -30,6 +32,8 @@ pub struct VulkanDevice {
     pub(crate) instance: Arc<VulkanInstance>,
     dev_info: DeviceInfo,
     device: ash::Device,
+    #[cfg(feature = "image")]
+    rgb_pipelines: [std::sync::OnceLock<Option<rgb::ExpansionPipeline>>; 3],
     format_properties: Mutex<HashMap<vk::Format, vk::FormatProperties>>,
     // The two roles can identify the same Vulkan queue.
     queues: Mutex<(vk::Queue, vk::Queue)>,
@@ -81,6 +85,8 @@ impl VulkanDevice {
             #[cfg(any(debug_assertions, profile_gpu_markers, feature = "gpu-markers"))]
             debug_utils: instance.debug_utils_enabled.then(|| DebugUtils::new(&instance, &device)),
             instance,
+            #[cfg(feature = "image")]
+            rgb_pipelines: Default::default(),
             format_properties: Default::default(),
             dev_info,
             device,
@@ -324,6 +330,13 @@ impl VulkanDevice {
         self: &Arc<Self>, params: ImageParams, flags: vk::ImageCreateFlags, img_usage: vk::ImageUsageFlags, location: MemoryLocation,
     ) -> VulkanResult<VkImage> {
         self.validate_image_creation(params, flags, img_usage)?;
+        self.allocate_validated_image(params, flags, img_usage, location)
+    }
+
+    // Only called after checking the image parameters and the device format limits.
+    fn allocate_validated_image(
+        self: &Arc<Self>, params: ImageParams, flags: vk::ImageCreateFlags, img_usage: vk::ImageUsageFlags, location: MemoryLocation,
+    ) -> VulkanResult<VkImage> {
         let image_ci = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .extent(params.extent())
@@ -389,6 +402,10 @@ impl VulkanDevice {
                 "exceed framebuffer limits",
             ));
         }
+        self.validate_image_limits(params, flags, usage)
+    }
+
+    fn validate_image_limits(&self, params: ImageParams, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags) -> VulkanResult<()> {
         let limits = self.image_format_limits(params.format, usage, flags)?;
         if params.width > limits.max_extent.width
             || params.height > limits.max_extent.height
@@ -844,6 +861,11 @@ impl VkOwned<vk::DescriptorPool> {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         unsafe {
+            #[cfg(feature = "image")]
+            for slot in &mut self.rgb_pipelines {
+                // The cache belongs to this device and no uploads can still hold it.
+                drop(slot.take());
+            }
             for (_, sampler) in self.samplers.get_mut().unwrap().drain() {
                 self.device.destroy_sampler(sampler, None);
             }
@@ -1306,6 +1328,23 @@ impl VkImage {
         unsafe { info.create_owned(&self.device) }
     }
 
+    /// A mutable image may support storage only through its integer view.
+    /// Keep the sampled view independent of that usage and its swizzle restrictions.
+    ///
+    /// # Safety
+    /// The image must support sampling, the view type and mapping must be valid,
+    /// and the caller must keep the image alive through the lifetime of the view.
+    pub(crate) unsafe fn sampled_view(
+        &self, view_type: vk::ImageViewType, mapping: vk::ComponentMapping,
+    ) -> VulkanResult<VkOwned<vk::ImageView>> {
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+        let info = self
+            .view_info(view_type, self.props.subresource_range())
+            .components(mapping)
+            .push_next(&mut usage);
+        unsafe { info.create_owned(&self.device) }
+    }
+
     fn view_info(&self, view_type: vk::ImageViewType, subresource: vk::ImageSubresourceRange) -> vk::ImageViewCreateInfo<'static> {
         vk::ImageViewCreateInfo::default()
             .image(self.handle)
@@ -1358,7 +1397,23 @@ impl VkImage {
     /// The command buffer must be recording on this device. The full image must be in
     /// TRANSFER_DST_OPTIMAL, with usage and format features that support the required blits.
     pub(crate) unsafe fn cmd_generate_mipmaps(&self, cmd_buffer: vk::CommandBuffer) {
+        // SAFETY: The caller supplies the transfer destination layout for all levels.
+        unsafe { self.finish_mipmaps(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
+    }
+
+    /// # Safety
+    /// As for cmd_generate_mipmaps, except level zero can also be a compute-written GENERAL image.
+    unsafe fn finish_mipmaps(&self, cmd_buffer: vk::CommandBuffer, base_layout: vk::ImageLayout) {
         let params = self.props;
+        let source = |level| {
+            let layout = if level == 0 {
+                base_layout
+            } else {
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            };
+            let (access, stage) = VulkanDevice::layout_to_access_and_stage(layout, false);
+            (layout, access, stage)
+        };
         let _label = (params.mip_levels > 1).then(|| self.device.command_label(cmd_buffer, c"Generate mipmaps", TRANSFER_LABEL_COLOR));
         unsafe {
             let aspect_mask = params.aspect_flags();
@@ -1378,13 +1433,14 @@ impl VkImage {
             for i in 1..params.mip_levels {
                 // prepare source mip level for reading
                 barrier.subresource_range.base_mip_level = i - 1;
-                barrier.old_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                let (layout, access, stage) = source(barrier.subresource_range.base_mip_level);
+                barrier.old_layout = layout;
                 barrier.new_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-                barrier.src_access_mask = vk::AccessFlags::TRANSFER_WRITE;
+                barrier.src_access_mask = access;
                 barrier.dst_access_mask = vk::AccessFlags::TRANSFER_READ;
                 self.device.cmd_pipeline_barrier(
                     cmd_buffer,
-                    vk::PipelineStageFlags::TRANSFER,
+                    stage,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -1452,13 +1508,14 @@ impl VkImage {
             }
             // transition the last mip level
             barrier.subresource_range.base_mip_level = params.mip_levels - 1;
-            barrier.old_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            let (layout, access, stage) = source(barrier.subresource_range.base_mip_level);
+            barrier.old_layout = layout;
             barrier.new_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-            barrier.src_access_mask = vk::AccessFlags::TRANSFER_WRITE;
+            barrier.src_access_mask = access;
             barrier.dst_access_mask = vk::AccessFlags::SHADER_READ;
             self.device.cmd_pipeline_barrier(
                 cmd_buffer,
-                vk::PipelineStageFlags::TRANSFER,
+                stage,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &[],

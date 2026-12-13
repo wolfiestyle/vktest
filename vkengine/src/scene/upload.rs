@@ -565,6 +565,13 @@ fn upload_texture_source(
     if let Some(texture) = uploaded.get(key) {
         return Ok(Some(texture.with_sampler(device.get_sampler(data.sampler)?)));
     }
+    if crate::texture::expanded_format(source_format) == Some(format)
+        && let Some(texture) = Texture::try_rgb_upload(device, pixels.size.into(), format, &pixels.bytes, Some(data.sampler), options)?
+    {
+        trace_texture_selection(id, source_format, "gpu_rgb_expansion", basis_fallback, &texture);
+        uploaded.remember(key, &texture);
+        return Ok(Some(texture));
+    }
     let converted;
     let pixels = if format == source_format {
         pixels
@@ -641,6 +648,16 @@ fn pixel_mip_levels(pixels: &TexturePixels, selection: TextureMipSelection, samp
 
 fn select_pixel_format(source: vk::Format, mut supports: impl FnMut(vk::Format) -> VulkanResult<bool>) -> VulkanResult<Option<vk::Format>> {
     use vk::Format;
+    // Prefer native RGB when it supports the requested sampling and mip chain.
+    // Otherwise try its RGBA equivalent, including the usual precision fallbacks.
+    let source = if let Some(rgba) = crate::texture::expanded_format(source) {
+        if supports(source)? {
+            return Ok(Some(source));
+        }
+        rgba
+    } else {
+        source
+    };
     let alternatives: &[_] = match source {
         Format::R8_SRGB => &[Format::R8G8B8A8_SRGB],
         Format::R8_UNORM | Format::R8G8_UNORM => &[Format::R8G8B8A8_UNORM],
@@ -678,10 +695,20 @@ fn convert_pixels(pixels: &TexturePixels, format: vk::Format) -> VulkanResult<Te
         // component stays in G so the view still selects it as alpha.
         match format {
             Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB => {
-                bytes.extend_from_slice(&[texel[0], texel.get(1).copied().unwrap_or(0), 0, u8::MAX]);
+                bytes.extend_from_slice(&[
+                    texel[0],
+                    texel.get(1).copied().unwrap_or(0),
+                    texel.get(2).copied().unwrap_or(0),
+                    u8::MAX,
+                ]);
             }
-            Format::R16G16B16A16_SFLOAT if pixels.format == Format::R32G32B32A32_SFLOAT => {
-                let rgba: [f32; 4] = bytemuck::pod_read_unaligned(texel);
+            Format::R32G32B32A32_SFLOAT if pixels.format == Format::R32G32B32_SFLOAT => {
+                bytes.extend_from_slice(texel);
+                bytes.extend_from_slice(&1.0f32.to_ne_bytes());
+            }
+            Format::R16G16B16A16_SFLOAT if matches!(pixels.format, Format::R32G32B32_SFLOAT | Format::R32G32B32A32_SFLOAT) => {
+                let mut rgba = [1.0f32; 4];
+                bytemuck::bytes_of_mut(&mut rgba)[..texel.len()].copy_from_slice(texel);
                 bytes.extend_from_slice(bytemuck::bytes_of(&rgba.map(to_half_float_bits)));
             }
             Format::R16G16B16A16_UNORM | Format::R32G32B32A32_SFLOAT | Format::R16G16B16A16_SFLOAT => {
@@ -981,6 +1008,48 @@ mod tests {
                 Ok(format == available || format == Format::R16G16B16A16_SFLOAT)
             })?;
             assert_eq!(format, Some(available));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_rgb_cpu_fallback_matches_image_conversion() -> VulkanResult<()> {
+        use image::{DynamicImage, ImageBuffer, Rgb};
+        use vk::Format;
+        let rgb8 = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(3, 1, Rgb([7, 15, 255])));
+        let rgb16 = DynamicImage::ImageRgb16(ImageBuffer::from_pixel(3, 1, Rgb([0, 50123, 65535])));
+        let rgb32 = DynamicImage::ImageRgb32F(ImageBuffer::from_pixel(3, 1, Rgb([-0.0, -1.25, 1034.5])));
+        for (input, srgb, target, expected) in [
+            (&rgb8, false, Format::R8G8B8A8_UNORM, rgb8.to_rgba8().into_raw()),
+            (&rgb8, true, Format::R8G8B8A8_SRGB, rgb8.to_rgba8().into_raw()),
+            (
+                &rgb16,
+                false,
+                Format::R16G16B16A16_UNORM,
+                bytemuck::cast_slice(rgb16.to_rgba16().as_raw()).to_vec(),
+            ),
+            (
+                &rgb32,
+                false,
+                Format::R32G32B32A32_SFLOAT,
+                bytemuck::cast_slice(rgb32.to_rgba32f().as_raw()).to_vec(),
+            ),
+        ] {
+            let decoded = crate::texture::decoded_pixels(input, srgb);
+            let pixels = TexturePixels {
+                size: decoded.size,
+                format: decoded.format,
+                bytes: decoded.bytes.into_owned(),
+                options: Default::default(),
+            };
+            assert_eq!(select_pixel_format(pixels.format, |_| Ok(true))?, Some(pixels.format));
+            assert_eq!(select_pixel_format(pixels.format, |f| Ok(f != pixels.format))?, Some(target));
+            assert_eq!(convert_pixels(&pixels, target)?.bytes, expected);
+            if matches!(input, DynamicImage::ImageRgb16(_) | DynamicImage::ImageRgb32F(_)) {
+                let half = Format::R16G16B16A16_SFLOAT;
+                let rgba = convert_pixels(&pixels, target)?;
+                assert_eq!(convert_pixels(&pixels, half)?.bytes, convert_pixels(&rgba, half)?.bytes);
+            }
         }
         Ok(())
     }
