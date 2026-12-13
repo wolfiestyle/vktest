@@ -187,15 +187,6 @@ impl_vertex!(struct crate::model::Vertex:
     color norm
 );
 
-#[cfg(feature = "gltf")]
-impl_vertex!(struct gltf_import::Vertex:
-    position,
-    normal_tangent norm,
-    texcoord0,
-    texcoord1,
-    color norm
-);
-
 trait LensFormat {
     #[inline(always)]
     fn lens_format<T: TypeFormat, F: for<'a> FnOnce(&'a Self) -> &'a T>(_: F) -> (vk::Format, u32) {
@@ -244,7 +235,5 @@ mod tests {
         ];
         assert_eq!(size_of::<Vertex>(), 40);
         assert_vertex_layout::<Vertex>(&expected);
-        #[cfg(feature = "gltf")]
-        assert_vertex_layout::<gltf_import::Vertex>(&expected);
     }
 }

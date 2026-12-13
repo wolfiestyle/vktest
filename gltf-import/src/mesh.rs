@@ -3,7 +3,6 @@ use crate::import::BufferData;
 use crate::material::{Material, MaterialId, UvTransform};
 use crate::types::{ImportError, ImportResult};
 use bevy_mikktspace::{GenerateTangentSpaceError, Geometry, TangentSpace, generate_tangents};
-use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Vec3, Vec3A};
 use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::{BoundingBox, Mode, Primitive, util::ReadIndices};
@@ -12,6 +11,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
+pub use vktest_shared::vertex::Vertex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VertexAttribs {
@@ -20,36 +20,6 @@ pub struct VertexAttribs {
     pub tangent: bool,
     pub texcoord: u32,
     pub color: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub struct Vertex {
-    pub position: [f32; 3],
-    /// SNORM16 quaternion tangent frame or standalone normal. See [`pack_tangent_frame`].
-    pub normal_tangent: [i16; 4],
-    /// Local UV slot 0. See `Primitives::uv_sets` for texture selectors.
-    pub texcoord0: [f32; 2],
-    /// Local UV slot 1.
-    pub texcoord1: [f32; 2],
-    pub color: [u8; 4],
-}
-
-impl Vertex {
-    pub const INLINE_UVS: u32 = 2;
-    pub const NUM_COLORS: u32 = 1;
-}
-
-impl Default for Vertex {
-    fn default() -> Self {
-        Vertex {
-            position: [0.0; 3],
-            normal_tangent: [0; 4],
-            texcoord0: [0.0; 2],
-            texcoord1: [0.0; 2],
-            color: [u8::MAX; 4],
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

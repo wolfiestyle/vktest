@@ -132,7 +132,7 @@ impl MeshData {
         }
 
         let uvs = draw.uvs;
-        let uv_count = u32::from(Vertex::INLINE_UVS).saturating_add(uvs.extra_count).min(64);
+        let uv_count = Vertex::INLINE_UVS.saturating_add(uvs.extra_count).min(64);
         for selector in [
             uvs.base_color,
             uvs.metallic_roughness,

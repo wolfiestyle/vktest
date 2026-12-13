@@ -3,7 +3,7 @@
 use crate::model::{
     self, Aabb, GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, MeshPrimitive, ModelData, PrimitiveTopology,
     PrimitiveUvs, SceneData, TextureBinding, TextureData, TextureFormatSelection, TextureId, TextureImage, TextureMipSelection,
-    TexturePixels, TextureSource, TextureUploadOptions, Vertex as ModelVertex,
+    TexturePixels, TextureSource, TextureUploadOptions,
 };
 use crate::scene::upload::upload_texture;
 use crate::scene::{ModelId, SceneModel, SceneRenderer};
@@ -14,7 +14,7 @@ use crate::{
 };
 use ash::vk;
 use glam::Vec3;
-use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets, Vertex};
+use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -179,7 +179,7 @@ fn convert_mesh(mesh: Cow<'_, MeshData>) -> VulkanResult<model::MeshData> {
     } = mesh.into_owned();
     Ok(model::MeshData {
         name,
-        vertices: bytemuck::allocation::cast_vec::<Vertex, ModelVertex>(vertices),
+        vertices,
         indices: match indices {
             Indices::U16(indices) => model::Indices::U16(indices),
             Indices::U32(indices) => model::Indices::U32(indices),
@@ -1245,7 +1245,7 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let vertices = gltf.meshes[0].vertices.as_ptr().cast::<ModelVertex>();
+        let vertices = gltf.meshes[0].vertices.as_ptr();
         let borrowed = ModelData::from_gltf(&gltf).unwrap();
         let owned = ModelData::try_from(gltf).unwrap();
         assert_eq!(owned.meshes[0].vertices.as_ptr(), vertices);
