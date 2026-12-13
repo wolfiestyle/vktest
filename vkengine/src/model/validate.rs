@@ -177,21 +177,6 @@ impl MeshData {
     }
 }
 
-impl Indices {
-    fn in_range(&self, range: Range<usize>) -> Option<impl ExactSizeIterator<Item = u32> + '_> {
-        let len = match self {
-            Self::U16(indices) => indices.len(),
-            Self::U32(indices) => indices.len(),
-        };
-        (range.start <= range.end && range.end <= len).then(|| {
-            range.map(|index| match self {
-                Self::U16(indices) => u32::from(indices[index]),
-                Self::U32(indices) => indices[index],
-            })
-        })
-    }
-}
-
 impl TextureImage {
     fn validate(&self) -> Result<(), &'static str> {
         match self {

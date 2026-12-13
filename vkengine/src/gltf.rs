@@ -1,7 +1,7 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
 use crate::model::{
-    self, Aabb, GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, MeshPrimitive, ModelData, PrimitiveTopology,
+    self, Aabb, GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, MeshPrimitive, ModelData,
     PrimitiveUvs, SceneData, TextureBinding, TextureData, TextureFormatSelection, TextureId, TextureImage, TextureMipSelection,
     TexturePixels, TextureSource, TextureUploadOptions,
 };
@@ -14,7 +14,7 @@ use crate::{
 };
 use ash::vk;
 use glam::Vec3;
-use gltf_import::{AlphaMode, GltfData, Indices, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets};
+use gltf_import::{AlphaMode, GltfData, Material, MeshData, PrimitiveMode, TextureInfo, TextureUvSets};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -180,10 +180,7 @@ fn convert_mesh(mesh: Cow<'_, MeshData>) -> VulkanResult<model::MeshData> {
     Ok(model::MeshData {
         name,
         vertices,
-        indices: match indices {
-            Indices::U16(indices) => model::Indices::U16(indices),
-            Indices::U32(indices) => model::Indices::U32(indices),
-        },
+        indices,
         extra_uvs,
         vertex_pbr,
         primitives,
@@ -215,11 +212,7 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
     Ok(MeshPrimitive {
         indices: source.index_offset..index_end,
         vertices: source.vertex_offset..vertex_end,
-        topology: match source.mode {
-            PrimitiveMode::Points => PrimitiveTopology::Points,
-            PrimitiveMode::Lines => PrimitiveTopology::Lines,
-            PrimitiveMode::Triangles => PrimitiveTopology::Triangles,
-        },
+        topology: source.mode,
         bounds: bounds.is_valid().then_some(bounds),
         material: source.material.map(|id| model::MaterialId(id.0)),
         uvs: PrimitiveUvs {

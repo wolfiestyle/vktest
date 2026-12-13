@@ -14,8 +14,8 @@ use crate::{Camera, LightData, MeshAlphaMode, MeshShading, SamplerOptions, Textu
 use ash::vk;
 use glam::{Affine2, Affine3A, Vec3, Vec4};
 use std::ops::Range;
+pub use vktest_shared::mesh::{Indices, PrimitiveTopology, Vertex};
 pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
-pub use vktest_shared::vertex::Vertex;
 
 pub use validate::ModelError;
 
@@ -85,26 +85,6 @@ pub struct MeshData {
     /// Linear UNORM roughness and metalness, aligned with vertices when present.
     pub vertex_pbr: Vec<[u8; 2]>,
     pub primitives: Vec<MeshPrimitive>,
-}
-
-#[derive(Debug)]
-pub enum Indices {
-    U16(Vec<u16>),
-    U32(Vec<u32>),
-}
-
-impl Default for Indices {
-    fn default() -> Self {
-        Self::U16(Vec::new())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PrimitiveTopology {
-    Points,
-    Lines,
-    #[default]
-    Triangles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

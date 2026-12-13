@@ -10,8 +10,8 @@ use gltf::{Accessor, Semantic, buffer::View};
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+pub use vktest_shared::mesh::{Indices, PrimitiveTopology as PrimitiveMode, Vertex};
 pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
-pub use vktest_shared::vertex::Vertex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VertexAttribs {
@@ -56,13 +56,6 @@ pub struct TextureUvSets {
     pub thickness: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrimitiveMode {
-    Points,
-    Lines,
-    Triangles,
-}
-
 impl Primitives {
     pub fn index_range(&self) -> Range<usize> {
         let first = self.index_offset as usize;
@@ -74,79 +67,6 @@ impl Primitives {
         let first = self.vertex_offset as usize;
         let last = first + self.vertex_count as usize;
         first..last
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Indices {
-    U16(Vec<u16>),
-    U32(Vec<u32>),
-}
-
-impl Indices {
-    pub fn len(&self) -> usize {
-        match self {
-            Self::U16(indices) => indices.len(),
-            Self::U32(indices) => indices.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
-        (0..self.len()).map(|offset| self.at(offset))
-    }
-
-    fn at(&self, offset: usize) -> u32 {
-        match self {
-            Self::U16(indices) => u32::from(indices[offset]),
-            Self::U32(indices) => indices[offset],
-        }
-    }
-
-    fn sequential(count: u32) -> Self {
-        if count <= u32::from(u16::MAX) + 1 {
-            Self::U16((0..count).map(|index| index as u16).collect())
-        } else {
-            Self::U32((0..count).collect())
-        }
-    }
-
-    fn expand(self, mode: Mode, count: usize) -> Self {
-        if matches!(mode, Mode::Points | Mode::Lines | Mode::Triangles) {
-            return self;
-        }
-        match self {
-            Self::U16(indices) => Self::U16(expand_indices(&indices, mode, count)),
-            Self::U32(indices) => Self::U32(expand_indices(&indices, mode, count)),
-        }
-    }
-
-    fn append(&mut self, incoming: Self) {
-        match self {
-            Self::U16(indices) => match incoming {
-                Self::U16(incoming) => indices.extend(incoming),
-                Self::U32(incoming) if indices.is_empty() => *self = Self::U32(incoming),
-                Self::U32(incoming) => {
-                    let mut wide = Vec::with_capacity(indices.len() + incoming.len());
-                    wide.extend(indices.iter().copied().map(u32::from));
-                    wide.extend(incoming);
-                    *self = Self::U32(wide);
-                }
-            },
-            Self::U32(indices) => match incoming {
-                Self::U16(incoming) => indices.extend(incoming.into_iter().map(u32::from)),
-                Self::U32(incoming) => indices.extend(incoming),
-            },
-        }
-    }
-}
-
-impl Default for Indices {
-    fn default() -> Self {
-        Self::U16(Vec::new())
     }
 }
 
@@ -641,7 +561,7 @@ impl PrimData {
             let max_index = indices.iter().max();
             Ok(PreparedIndices {
                 mode,
-                indices: indices.expand(prim_mode, index_count),
+                indices: expand_topology(indices, prim_mode, index_count),
                 max_index,
             })
         };
@@ -975,6 +895,16 @@ fn list_topology(mode: Mode, count: usize) -> Result<(PrimitiveMode, usize), Str
         .filter(|&count| u32::try_from(count).is_ok())
         .ok_or_else(|| format!("{mode:?} expands to too many indices"))?;
     Ok((list_mode, list_count))
+}
+
+fn expand_topology(indices: Indices, mode: Mode, count: usize) -> Indices {
+    if matches!(mode, Mode::Points | Mode::Lines | Mode::Triangles) {
+        return indices;
+    }
+    match indices {
+        Indices::U16(indices) => Indices::U16(expand_indices(&indices, mode, count)),
+        Indices::U32(indices) => Indices::U32(expand_indices(&indices, mode, count)),
+    }
 }
 
 fn expand_indices<I: Copy>(indices: &[I], mode: Mode, count: usize) -> Vec<I> {
