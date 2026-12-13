@@ -44,11 +44,7 @@ impl Baker {
             DiffuseIrradiance::Sh2 => 9,
             DiffuseIrradiance::Sh4 => 18,
         };
-        let projection = match panorama {
-            None => 0,
-            Some(PanoramaProjection::Legacy) => 1,
-            Some(PanoramaProjection::OpenExr) => 2,
-        };
+        let projection = diffuse_source_projection(panorama);
         source.validate_linear_sampled(
             device,
             if panorama.is_some() {

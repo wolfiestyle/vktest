@@ -624,12 +624,12 @@ impl SceneRenderer {
     fn bake_environment(
         &mut self, baker: &Baker, skybox: Texture, panorama: Option<(&Texture, PanoramaProjection)>,
     ) -> VulkanResult<EnvironmentId> {
+        let (source, projection) = panorama.map_or((&skybox, None), |(source, projection)| (source, Some(projection)));
         let bake_diffuse = |mode| match mode {
-            DiffuseIrradiance::Cubemap => baker.generate_irradiance_map(&skybox).map(DiffuseEnvironment::Cubemap),
-            mode => {
-                let (source, projection) = panorama.map_or((&skybox, None), |(source, projection)| (source, Some(projection)));
-                Baker::project_diffuse_irradiance(&self.engine, source, projection, mode).map(DiffuseEnvironment::Sh)
-            }
+            DiffuseIrradiance::Cubemap => baker
+                .generate_irradiance_map_from_source(source, projection)
+                .map(DiffuseEnvironment::Cubemap),
+            mode => Baker::project_diffuse_irradiance(&self.engine, source, projection, mode).map(DiffuseEnvironment::Sh),
         };
         let irradiance = bake_diffuse(self.diffuse_irradiance)?;
         let alternate_irradiance = if self.bake_diffuse_irradiance_variants {

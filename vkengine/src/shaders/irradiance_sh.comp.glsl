@@ -1,5 +1,5 @@
 #version 450
-#include "cubemap.inc.glsl"
+#include "irradiance_source.inc.glsl"
 #include "irradiance_sh.inc.glsl"
 
 layout(local_size_x = 32) in;
@@ -13,7 +13,6 @@ layout(push_constant) uniform BakeParams {
 };
 
 shared vec4 scratch[32][SH_L4_COUNT + 2];
-const vec3 luminanceWeights = vec3(0.2126, 0.7152, 0.0722);
 
 void reduceScratch(uint lane, int terms) {
     barrier();
@@ -27,57 +26,15 @@ void reduceScratch(uint lane, int terms) {
     }
 }
 
-vec3 sampleDirection(uvec3 texel, uvec2 size, out float weight) {
-    if (projection == 0) {
-        vec2 uv = (vec2(texel.xy) + 0.5) * (2.0 / vec2(size)) - 1.0;
-        float invLength = inversesqrt(1.0 + dot(uv, uv));
-        // Midpoint quadrature of the cubemap's solid-angle Jacobian.
-        weight = (4.0 / (float(size.x) * float(size.y))) * invLength * invLength * invLength;
-        return getCubemapDir(texel, vec2(size));
-    }
-    bool openExr = projection == 2;
-    vec2 stepUV = 1.0 / vec2(openExr ? max(size - 1u, uvec2(1)) : size);
-    vec2 uv = (vec2(texel.xy) + (openExr ? 0.0 : 0.5)) * stepUV;
-    vec2 width = stepUV;
-    float midpoint = uv.y;
-    if (openExr) {
-        if (texel.x == 0 || texel.x == size.x - 1u) {
-            width.x *= 0.5;
-        }
-        if (size.y == 1) {
-            uv.y = midpoint = 0.5;
-        } else if (texel.y == 0 || texel.y == size.y - 1u) {
-            width.y *= 0.5;
-            midpoint += (texel.y == 0 ? 0.5 : -0.5) * width.y;
-        }
-    }
-    weight = TwoPI * width.x * 2.0 * sin(PI * midpoint) * sin(0.5 * PI * width.y);
-    float theta = PI * uv.y;
-    float phi = TwoPI * (uv.x - 0.5);
-    float sine = sin(theta);
-    return openExr ? vec3(-sin(phi) * sine, cos(theta), cos(phi) * sine)
-                   : vec3(cos(phi) * sine, cos(theta), sin(phi) * sine);
-}
-
-uvec2 projectionSize(uvec2 sourceSize) {
-    // Subdivide small cube faces to integrate the higher bands accurately.
-    return projection == 0 ? sourceSize * max(uvec2(1), (31u + sourceSize) / sourceSize) : sourceSize;
-}
-
-vec3 sampleRadiance(uvec3 texel, uvec2 size, uvec2 sourceSize) {
-    uvec2 sourceXY = texel.xy * sourceSize / size;
-    return texelFetch(sourceImage, ivec3(sourceXY, texel.z), 0).rgb;
-}
-
 void measureLuminance(uint lane, uvec2 sourceSize, uint partialCount) {
-    uvec2 size = projectionSize(sourceSize);
+    uvec2 size = projectionSize(sourceSize, projection);
     uint step = groupsPerLayer * gl_WorkGroupSize.x;
     vec2 total = vec2(0.0);
     for (uint index = gl_GlobalInvocationID.x; index < size.x * size.y; index += step) {
         uvec3 texel = uvec3(index % size.x, index / size.x, gl_WorkGroupID.z);
         float weight;
-        sampleDirection(texel, size, weight);
-        float luminance = max(dot(sampleRadiance(texel, size, sourceSize), luminanceWeights), 0.0);
+        sampleDirection(texel, size, projection, weight);
+        float luminance = max(dot(sampleRadiance(sourceImage, texel, size, sourceSize), luminanceWeights), 0.0);
         total += vec2(luminance, 1.0) * weight;
     }
     scratch[lane][0] = vec4(total, 0.0, 0.0);
@@ -113,13 +70,13 @@ void projectTile(uint lane, uvec3 sourceSize, uint partialCount) {
         excessSH[i] = vec3(0.0);
     }
     float hotspotThreshold = sums[groupsPerLayer * sourceSize.z * partialCount].x;
-    uvec2 size = projectionSize(sourceSize.xy);
+    uvec2 size = projectionSize(sourceSize.xy, projection);
     uint step = groupsPerLayer * gl_WorkGroupSize.x;
     for (uint index = gl_GlobalInvocationID.x; index < size.x * size.y; index += step) {
         uvec3 texel = uvec3(index % size.x, index / size.x, gl_WorkGroupID.z);
         float weight;
-        vec3 direction = sampleDirection(texel, size, weight);
-        vec3 radiance = sampleRadiance(texel, size, sourceSize.xy);
+        vec3 direction = sampleDirection(texel, size, projection, weight);
+        vec3 radiance = sampleRadiance(sourceImage, texel, size, sourceSize.xy);
         float luminance = dot(radiance, luminanceWeights);
         bool bright = luminance > hotspotThreshold;
         // Cap luminance with a common RGB scale to preserve the color of the sky and hotspot.

@@ -6,7 +6,7 @@ use crate::texture::Texture;
 use crate::types::*;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{UVec2, Vec3};
 use inline_spirv::include_spirv;
 use std::ffi::CStr;
 use std::mem::size_of;
@@ -35,6 +35,22 @@ pub struct Baker {
 pub(crate) enum PanoramaProjection {
     Legacy,
     OpenExr,
+}
+
+fn diffuse_source_projection(panorama: Option<PanoramaProjection>) -> u32 {
+    match panorama {
+        None => 0,
+        Some(PanoramaProjection::Legacy) => 1,
+        Some(PanoramaProjection::OpenExr) => 2,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct IrradianceMapParams {
+    bins_per_layer: [u32; 2],
+    projection: u32,
+    integrate: u32,
 }
 
 /// Parameters for a cloudless sky with a ground color and a broad sun glow.
@@ -76,7 +92,7 @@ struct SkyConstants {
 }
 
 const IRRMAP_SIZE: u32 = 32;
-const IRRMAP_WG: u32 = IRRMAP_SIZE / 16;
+const IRRMAP_WG_SIZE: u32 = 8;
 const PREFILTERED_SIZE: u32 = 256;
 const PREFILTERED_WG: u32 = PREFILTERED_SIZE / 8;
 const PREFILTERED_MIP_LEVELS: u32 = PREFILTERED_SIZE.ilog2() + 1;
@@ -107,10 +123,10 @@ impl Baker {
 
     fn create_irrmap_pipeline(engine: &VulkanEngine) -> VulkanResult<(Pipeline, VkOwned<vk::DescriptorSetLayout>)> {
         let device = &engine.device;
-        let info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/irrmap.comp.glsl", comp, glsl));
+        let info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/irradiance_cube.comp.glsl", comp, glsl));
         // SAFETY: The embedded compute shader was compiled to SPIR-V at build time.
         let irrmap_shader = unsafe { info.create_owned(device) }?;
-        let sampler = engine.get_sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE.into())?;
+        let sampler = engine.get_sampler(vk::Filter::NEAREST.into())?;
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -120,6 +136,11 @@ impl Baker {
                 .immutable_samplers(slice::from_ref(&sampler)),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
@@ -130,7 +151,12 @@ impl Baker {
         // SAFETY: The local binding array supplies the count and any immutable samplers belong to this device.
         let mut desc_layout = unsafe { info.create_owned(device) }?;
         desc_layout.set_debug_name("Baker irrmap desc layout");
-        let builder = Pipeline::builder_compute(*irrmap_shader).descriptor_layout(&desc_layout);
+        let push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(size_of::<IrradianceMapParams>() as u32);
+        let builder = Pipeline::builder_compute(*irrmap_shader)
+            .descriptor_layout(&desc_layout)
+            .push_constants(slice::from_ref(&push_range));
         // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
         let irrmap_pipeline = unsafe { builder.build(engine) }?;
         Ok((irrmap_pipeline, desc_layout))
@@ -243,8 +269,35 @@ impl Baker {
     }
 
     pub fn generate_irradiance_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
+        self.generate_irradiance_map_from_source(cubemap, None)
+    }
+
+    pub(crate) fn generate_irradiance_map_from_source(
+        &self, source: &Texture, panorama: Option<PanoramaProjection>,
+    ) -> VulkanResult<Texture> {
         let started = Instant::now();
-        cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE, "Baker::generate_irradiance_map", "cubemap")?;
+        let (view_type, min_bins, max_bins) = if panorama.is_some() {
+            (vk::ImageViewType::TYPE_2D, UVec2::ONE, UVec2::new(256, 128))
+        } else {
+            // The shared source quadrature subdivides small cube faces to at least 32 texels per side.
+            (vk::ImageViewType::CUBE, UVec2::splat(32), UVec2::splat(64))
+        };
+        source.validate_linear_sampled(&self.device, view_type, "Baker::generate_irradiance_map", "source")?;
+        let source_props = source.image().props();
+        let bins_per_layer = source_props.size().clamp(min_bins, max_bins);
+        // Each bin stores the integrated RGB and its mean direction as two vec4s.
+        let bin_count = u64::from(bins_per_layer.x * bins_per_layer.y * source_props.layers);
+        let bins = self
+            .device
+            .allocate_gpu_buffer(bin_count * 32, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let bins_info = bins.descriptor();
+        let source_view = source.array_view()?;
+        let source_info = source.info.image_view(*source_view);
+        let mut constants = IrradianceMapParams {
+            bins_per_layer: bins_per_layer.to_array(),
+            projection: diffuse_source_projection(panorama),
+            integrate: 0,
+        };
         let params = ImageParams {
             width: IRRMAP_SIZE,
             height: IRRMAP_SIZE,
@@ -274,14 +327,38 @@ impl Baker {
                     vk::WriteDescriptorSet::default()
                         .dst_binding(0)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(slice::from_ref(&cubemap.info)),
+                        .image_info(slice::from_ref(&source_info)),
                     vk::WriteDescriptorSet::default()
                         .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(slice::from_ref(&bins_info)),
+                    vk::WriteDescriptorSet::default()
+                        .dst_binding(2)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                         .image_info(slice::from_ref(&irrmap.info)),
                 ],
             )?;
-            compute.dispatch([IRRMAP_WG, IRRMAP_WG, 6])?;
+            compute.push_constant_block(&constants)?;
+            compute.dispatch([
+                bins_per_layer.x.div_ceil(IRRMAP_WG_SIZE),
+                bins_per_layer.y.div_ceil(IRRMAP_WG_SIZE),
+                source_props.layers,
+            ])?;
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            self.device.cmd_pipeline_barrier(
+                cmd_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+            constants.integrate = 1;
+            compute.push_constant_block(&constants)?;
+            compute.dispatch([IRRMAP_SIZE / IRRMAP_WG_SIZE, IRRMAP_SIZE / IRRMAP_WG_SIZE, 6])?;
         }
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
         unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
