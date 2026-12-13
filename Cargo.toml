@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "vktest-shared",
     "vkengine",
     "vkengine-egui",
     "vktest",

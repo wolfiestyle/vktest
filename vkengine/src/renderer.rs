@@ -197,7 +197,7 @@ impl MeshPipelineCache {
         if shading == MeshShading::Unlit {
             // Match the input locations in mesh_vertex.inc.glsl.
             const POSITION_LOCATION: u32 = 0;
-            const TEXCOORD_LOCATION: u32 = 3;
+            const TEXCOORD_LOCATION: u32 = 2;
             const INLINE_UVS: u32 = 2;
             const COLOR_LOCATION: u32 = TEXCOORD_LOCATION + INLINE_UVS;
             attributes.retain(|attribute| {
@@ -212,7 +212,7 @@ impl MeshPipelineCache {
                 input_rate: vk::VertexInputRate::VERTEX,
             });
             attributes.push(vk::VertexInputAttributeDescription {
-                location: 6, // VERTEX_PBR_LOCATION in mesh_vertex.inc.glsl.
+                location: 5, // VERTEX_PBR_LOCATION in mesh_vertex.inc.glsl.
                 binding: VERTEX_PBR_BINDING,
                 format,
                 offset: 0,

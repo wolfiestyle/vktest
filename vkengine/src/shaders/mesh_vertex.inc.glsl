@@ -6,9 +6,8 @@ const int INLINE_UVS = 2;
 
 // Match the mesh vertex input layout in vertex.rs.
 const int POSITION_LOCATION = 0;
-const int NORMAL_LOCATION = 1;
-const int TANGENT_LOCATION = 2;
-const int TEXCOORD_LOCATION = 3;
+const int NORMAL_TANGENT_LOCATION = 1;
+const int TEXCOORD_LOCATION = 2;
 const int COLOR_LOCATION = TEXCOORD_LOCATION + INLINE_UVS;
 const int VERTEX_PBR_LOCATION = COLOR_LOCATION + 1;
 

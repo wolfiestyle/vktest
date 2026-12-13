@@ -1,6 +1,20 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gltf_import::{GltfData, ImportError, Indices, PrimitiveMode};
 
+// The fixtures have axis-aligned frames. Allow for SNORM16 quantization.
+fn axis(c: f32) -> i8 {
+    assert!((c - c.round()).abs() < 0.00011);
+    c.round() as i8
+}
+
+fn normal(vertex: &gltf_import::Vertex) -> [i8; 3] {
+    gltf_import::unpack_tangent_frame(vertex.normal_tangent).0.map(axis)
+}
+
+fn tangent(vertex: &gltf_import::Vertex) -> [i8; 4] {
+    gltf_import::unpack_tangent_frame(vertex.normal_tangent).1.map(axis)
+}
+
 fn triangle_model(indices: &[u8], count: usize, primitives: &str) -> String {
     triangle_model_with_uvs(indices, count, primitives, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
 }
@@ -151,7 +165,7 @@ fn expands_mixed_primitive_modes_and_preserves_offsets() {
         assert_eq!(&indices[primitive.index_range()], expected_indices);
         index_offset += expected_indices.len() as u32;
     }
-    assert_eq!(mesh.vertices[mesh.primitives[4].vertex_range().start].normal, [0, 0, i16::MAX, 0]);
+    assert_eq!(normal(&mesh.vertices[mesh.primitives[4].vertex_range().start]), [0, 0, 1]);
 }
 
 #[test]
@@ -191,8 +205,8 @@ fn widens_u8_and_keeps_authored_u16_and_u32_indices() {
         let data = GltfData::from_memory(model.as_bytes()).unwrap();
         assert_eq!(data.meshes[0].indices, expected);
         assert_eq!(data.meshes[0].vertices.len(), 3);
-        assert!(data.meshes[0].vertices.iter().all(|v| v.normal == [0, 0, i16::MAX, 0]));
-        assert!(data.meshes[0].vertices.iter().all(|v| v.tangent[0] == i16::MAX));
+        assert!(data.meshes[0].vertices.iter().all(|v| normal(v) == [0, 0, 1]));
+        assert!(data.meshes[0].vertices.iter().all(|v| tangent(v)[0] == 1));
     }
 }
 
@@ -215,13 +229,13 @@ fn generates_indices_normals_and_tangents_for_an_unindexed_triangle() {
     };
     assert_eq!(indices[unindexed.index_range()], [0, 1, 2]);
     for vertex in &mesh.vertices[unindexed.vertex_range()] {
-        assert_eq!(vertex.normal, [0, 0, i16::MAX, 0]);
-        assert_eq!(vertex.tangent, [i16::MAX, 0, 0, -i16::MAX]);
+        assert_eq!(normal(vertex), [0, 0, 1]);
+        assert_eq!(tangent(vertex), [1, 0, 0, -1]);
     }
 
     let reversed = &mesh.primitives[1];
     for vertex in &mesh.vertices[reversed.vertex_range()] {
-        assert_eq!(vertex.normal, [0, 0, -i16::MAX, 0]);
+        assert_eq!(normal(vertex), [0, 0, -1]);
     }
 }
 
@@ -236,7 +250,7 @@ fn generates_the_opposite_tangent_sign_for_mirrored_uvs() {
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
 
     for vertex in &data.meshes[0].vertices {
-        assert_eq!(vertex.tangent, [i16::MAX, 0, 0, i16::MAX]);
+        assert_eq!(tangent(vertex), [1, 0, 0, 1]);
     }
 }
 
@@ -249,8 +263,8 @@ fn supplies_fallback_tangents_only_for_referenced_vertices_with_normals() {
            {"attributes": {"POSITION": 0, "TEXCOORD_0": 2}, "indices": 3}"#,
     );
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
-    let tangents: Vec<_> = data.meshes[0].vertices.iter().map(|vertex| vertex.tangent).collect();
-    let fallback = [0, -i16::MAX, 0, i16::MAX];
+    let tangents: Vec<_> = data.meshes[0].vertices.iter().map(tangent).collect();
+    let fallback = [0, -1, 0, 1];
     assert_eq!(tangents, [fallback, fallback, [0; 4], [0; 4], [0; 4], [0; 4]]);
 }
 
@@ -265,7 +279,7 @@ fn uses_a_tangent_orthogonal_to_the_normal_for_collapsed_uvs() {
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
 
     for vertex in &data.meshes[0].vertices {
-        assert_eq!(vertex.tangent, [0, -i16::MAX, 0, i16::MAX]);
+        assert_eq!(tangent(vertex), [0, -1, 0, 1]);
     }
 }
 
@@ -279,7 +293,7 @@ fn keeps_generated_tangents_on_vertices_shared_with_a_degenerate_triangle() {
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
 
     for vertex in &data.meshes[0].vertices {
-        assert_eq!(vertex.tangent, [i16::MAX, 0, 0, -i16::MAX]);
+        assert_eq!(tangent(vertex), [1, 0, 0, -1]);
     }
 }
 
@@ -331,8 +345,8 @@ fn splits_corners_for_flat_normals_and_regenerates_tangents() {
         .chain(colors.into_iter().flatten())
         .collect();
     let index_offset = bytes.len();
-    let up = [0, i16::MAX, 0, 0];
-    let forward = [0, 0, i16::MAX, 0];
+    let up = [0, 1, 0];
+    let forward = [0, 0, 1];
     for (mode, indices, corners, face_normals) in [
         (4, &[0, 1, 2, 0, 3, 1][..], [0, 1, 2, 0, 3, 1], [forward, up]),
         (5, &[2, 0, 1, 3][..], [2, 0, 1, 0, 3, 1], [forward, up]),
@@ -394,9 +408,9 @@ fn splits_corners_for_flat_normals_and_regenerates_tangents() {
             assert_eq!(vertex.texcoord0, uv0[source]);
             assert_eq!(vertex.texcoord1, uv1[source]);
             assert_eq!(vertex.color, colors[source]);
-            assert_eq!(vertex.normal, face_normals[corner / 3]);
-            assert_eq!(&vertex.tangent[..3], &[i16::MAX, 0, 0]);
-            assert_eq!(vertex.tangent[3].abs(), i16::MAX);
+            assert_eq!(normal(vertex), face_normals[corner / 3]);
+            assert_eq!(&tangent(vertex)[..3], &[1, 0, 0]);
+            assert_eq!(tangent(vertex)[3].abs(), 1);
         }
 
         // UV0 still feeds tangent generation when material textures only use UV1 and UV2.
@@ -411,7 +425,7 @@ fn splits_corners_for_flat_normals_and_regenerates_tangents() {
             );
         let other = GltfData::from_memory(displaced_uv0.as_bytes()).unwrap();
         for (vertex, original) in other.meshes[0].vertices.iter().zip(&mesh.vertices) {
-            assert_eq!(vertex.tangent, original.tangent);
+            assert_eq!(vertex.normal_tangent, original.normal_tangent);
         }
     }
 }
@@ -542,8 +556,8 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
     assert_eq!(data.meshes[0].primitives[0].uv_sets.normal, 1);
     assert!(data.meshes[0].extra_uvs.is_empty());
     for vertex in &data.meshes[0].vertices {
-        let [x, y, z, _] = vertex.tangent;
-        assert_eq!([x, y, z], [0, i16::MAX, 0]);
+        let [x, y, z, _] = tangent(vertex);
+        assert_eq!([x, y, z], [0, 1, 0]);
     }
 
     let missing_uv_set = model.replace(r#""TEXCOORD_1""#, r#""TEXCOORD_0""#);
@@ -571,7 +585,7 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
         assert_eq!(mesh.primitives[0].uv_sets.occlusion, 0);
         for (vertex, original) in mesh.vertices.iter().zip(&data.meshes[0].vertices) {
             assert_eq!(vertex.texcoord0, original.texcoord1);
-            assert_eq!(vertex.tangent, original.tangent);
+            assert_eq!(vertex.normal_tangent, original.normal_tangent);
         }
 
         let three_sets = remapped
@@ -595,7 +609,7 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
         assert_eq!(primitive.uv_sets.occlusion, 2);
         assert_eq!(mesh.extra_uvs, [[0., 0.], [1., 0.], [0., 1.]]);
         for (vertex, original) in mesh.vertices[primitive.vertex_range()].iter().zip(&data.meshes[0].vertices) {
-            assert_eq!(vertex.tangent, original.tangent);
+            assert_eq!(vertex.normal_tangent, original.normal_tangent);
         }
     }
 }

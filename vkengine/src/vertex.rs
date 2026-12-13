@@ -181,8 +181,7 @@ impl_vertex!(tuple: A 0, B 1, C 2, D 3, E 4, F 5);
 
 impl_vertex!(struct crate::model::Vertex:
     position,
-    normal norm,
-    tangent norm,
+    normal_tangent norm,
     texcoord0,
     texcoord1,
     color norm
@@ -191,8 +190,7 @@ impl_vertex!(struct crate::model::Vertex:
 #[cfg(feature = "gltf")]
 impl_vertex!(struct gltf_import::Vertex:
     position,
-    normal norm,
-    tangent norm,
+    normal_tangent norm,
     texcoord0,
     texcoord1,
     color norm
@@ -239,12 +237,12 @@ mod tests {
 
         let expected = [
             (Format::R32G32B32_SFLOAT, offset_of!(Vertex, position)),
-            (Format::R16G16B16A16_SNORM, offset_of!(Vertex, normal)),
-            (Format::R16G16B16A16_SNORM, offset_of!(Vertex, tangent)),
+            (Format::R16G16B16A16_SNORM, offset_of!(Vertex, normal_tangent)),
             (Format::R32G32_SFLOAT, offset_of!(Vertex, texcoord0)),
             (Format::R32G32_SFLOAT, offset_of!(Vertex, texcoord1)),
             (Format::R8G8B8A8_UNORM, offset_of!(Vertex, color)),
         ];
+        assert_eq!(size_of::<Vertex>(), 40);
         assert_vertex_layout::<Vertex>(&expected);
         #[cfg(feature = "gltf")]
         assert_vertex_layout::<gltf_import::Vertex>(&expected);

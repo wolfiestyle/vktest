@@ -33,7 +33,7 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
             vertices: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]]
                 .map(|position| Vertex {
                     position,
-                    normal: [0, 0, i16::MAX, 0],
+                    normal_tangent: [0, 0, i16::MAX, 0],
                     ..Vertex::default()
                 })
                 .into(),

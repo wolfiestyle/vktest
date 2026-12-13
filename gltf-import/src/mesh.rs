@@ -11,6 +11,7 @@ use gltf::{Accessor, Semantic, buffer::View};
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VertexAttribs {
@@ -25,8 +26,8 @@ pub struct VertexAttribs {
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
-    pub normal: [i16; 4],
-    pub tangent: [i16; 4],
+    /// SNORM16 quaternion tangent frame or standalone normal. See [`pack_tangent_frame`].
+    pub normal_tangent: [i16; 4],
     /// Local UV slot 0. See `Primitives::uv_sets` for texture selectors.
     pub texcoord0: [f32; 2],
     /// Local UV slot 1.
@@ -43,8 +44,7 @@ impl Default for Vertex {
     fn default() -> Self {
         Vertex {
             position: [0.0; 3],
-            normal: [0; 4],
-            tangent: [0; 4],
+            normal_tangent: [0; 4],
             texcoord0: [0.0; 2],
             texcoord1: [0.0; 2],
             color: [u8::MAX; 4],
@@ -358,8 +358,7 @@ impl MeshData {
             .zip(prims.colors)
             .map(|(((((position, normal), tangent), texcoord0), texcoord1), color)| Vertex {
                 position,
-                normal: arr_extend(normal.map(f32_to_i16norm), 0),
-                tangent: tangent.map(f32_to_i16norm),
+                normal_tangent: pack_tangent_frame(normal, tangent),
                 texcoord0,
                 texcoord1,
                 color,
@@ -1172,16 +1171,7 @@ fn copy_corners<T: Copy>(values: &[T], indices: &Indices) -> Vec<T> {
     indices.iter().map(|index| values[index as usize]).collect()
 }
 
-const I16_MAX_F: f32 = i16::MAX as f32;
 const U8_MAX_F: f32 = u8::MAX as f32;
-
-fn f32_to_i16norm(n: f32) -> i16 {
-    (n * I16_MAX_F) as i16
-}
-
-fn arr_extend<T>([x, y, z]: [T; 3], w: T) -> [T; 4] {
-    [x, y, z, w]
-}
 
 fn linear_to_srgb_approx([x, y, z, a]: [f32; 4]) -> [u8; 4] {
     let color = Vec3 { x, y, z };

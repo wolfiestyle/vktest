@@ -57,7 +57,7 @@ fn imports_required_draco_mesh_with_an_ordinary_attribute() {
         let face_normal = (b - a).cross(c - a).normalize();
         for vertex in vertices {
             assert!(vertex.position.iter().all(|value| (value.abs() - 0.5).abs() < 0.001));
-            let [x, y, z, _] = vertex.normal.map(|component| f32::from(component) / f32::from(i16::MAX));
+            let ([x, y, z], _) = gltf_import::unpack_tangent_frame(vertex.normal_tangent);
             assert!(face_normal.dot(Vec3::new(x, y, z)) > 0.99);
             assert_eq!(vertex.texcoord1[0], 1.0);
             assert!((vertex.texcoord1[1] - 127.0 / 255.0).abs() < f32::EPSILON);

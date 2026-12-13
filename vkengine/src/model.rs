@@ -15,6 +15,7 @@ use ash::vk;
 use bytemuck_derive::{Pod, Zeroable};
 use glam::{Affine2, Affine3A, Vec3, Vec4};
 use std::ops::Range;
+pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
 
 pub use validate::ModelError;
 
@@ -102,10 +103,8 @@ impl Default for Indices {
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
-    /// Packed signed-normalized direction. The fourth component is unused.
-    pub normal: [i16; 4],
-    /// Packed signed-normalized direction with bitangent sign in the fourth component.
-    pub tangent: [i16; 4],
+    /// SNORM16 quaternion tangent frame or standalone normal. See [`pack_tangent_frame`].
+    pub normal_tangent: [i16; 4],
     pub texcoord0: [f32; 2],
     pub texcoord1: [f32; 2],
     /// RGB uses gamma 2.2 encoding. Alpha is linear.
@@ -120,8 +119,7 @@ impl Default for Vertex {
     fn default() -> Self {
         Self {
             position: [0.0; 3],
-            normal: [0; 4],
-            tangent: [0; 4],
+            normal_tangent: [0; 4],
             texcoord0: [0.0; 2],
             texcoord1: [0.0; 2],
             color: [u8::MAX; 4],
