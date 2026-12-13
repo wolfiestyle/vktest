@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,12 +9,12 @@ use exr::block::reader::{ChunksReader, Reader};
 use exr::meta::attribute::{Chromaticities, EnvironmentMap, SampleType};
 use exr::prelude::{ReadChannels, ReadLayers, RgbaChannels, Sample, Vec2, f16, read};
 use glam::{UVec2, Vec4};
-use image::ImageDecoder;
-use image::codecs::hdr::HdrDecoder;
 use image::error::DecodingError;
 
 use crate::baker::PanoramaProjection;
 use crate::{CubeData, ImageData, Texture, TextureOptions, VkError, VulkanDevice, VulkanResult};
+
+mod radiance;
 
 /// A decoded environment image that can be loaded without access to the renderer.
 pub struct EnvironmentData(EnvironmentPixels);
@@ -55,7 +55,7 @@ impl EnvironmentData {
         let result = if extension.eq_ignore_ascii_case("exr") {
             open().and_then(ExrImage::decode).map(EnvironmentPixels::Exr)
         } else if extension.eq_ignore_ascii_case("hdr") {
-            open().and_then(decode_radiance).map(EnvironmentPixels::Image)
+            open().and_then(radiance::decode).map(EnvironmentPixels::Image)
         } else {
             image::open(path).map(EnvironmentPixels::Image)
         };
@@ -76,20 +76,6 @@ impl EnvironmentData {
             EnvironmentPixels::Exr(exr) => exr.upload(device, max_size),
         }
     }
-}
-
-fn decode_radiance(mut reader: impl Read) -> image::ImageResult<image::DynamicImage> {
-    let mut signature = [0; 7];
-    reader.read_exact(&mut signature)?;
-    // Accept the alternate RGBE signature while keeping strict header validation.
-    let prefix: &[u8] = match &signature {
-        b"#?RGBE\n" => b"#?RADIANCE\n",
-        b"#?RGBE\r" => b"#?RADIANCE\r",
-        _ => &signature,
-    };
-    let decoder = HdrDecoder::new(prefix.chain(reader))?;
-    image::Limits::default().reserve(decoder.total_bytes())?;
-    image::DynamicImage::from_decoder(decoder)
 }
 
 impl ExrImage {
@@ -389,7 +375,7 @@ mod tests {
         for signature in ["#?RADIANCE", "#?RGBE"] {
             let mut encoded = format!("{signature}\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n").into_bytes();
             encoded.extend_from_slice(&[128, 8, 1, 133, 0, 0, 0, 0]);
-            let image::DynamicImage::ImageRgb32F(pixels) = decode_radiance(Cursor::new(encoded)).unwrap() else {
+            let image::DynamicImage::ImageRgb32F(pixels) = radiance::decode(Cursor::new(encoded)).unwrap() else {
                 panic!("expected linear RGB32F pixels");
             };
             assert_eq!(pixels.dimensions(), (2, 1));
@@ -401,7 +387,7 @@ mod tests {
     fn rejects_invalid_and_unsupported_radiance_headers() {
         for (signature, format) in [("#?INVALID", "32-bit_rle_rgbe"), ("#?RGBE", "32-bit_rle_xyze")] {
             let encoded = format!("{signature}\nFORMAT={format}\n\n-Y 1 +X 1\n\0\0\0\0");
-            assert!(decode_radiance(Cursor::new(encoded)).is_err());
+            assert!(radiance::decode(Cursor::new(encoded)).is_err());
         }
     }
 
