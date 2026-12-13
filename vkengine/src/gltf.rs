@@ -111,7 +111,7 @@ impl ModelData {
                     if let Some(id) = node.mesh {
                         let mesh = &gltf[id];
                         converted.instances.push(MeshInstance {
-                            mesh: model::MeshId(id.0),
+                            mesh: id,
                             transform: node.transform,
                             name: Some(mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0))),
                             enabled: true,
@@ -214,7 +214,7 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
         vertices: source.vertex_offset..vertex_end,
         topology: source.mode,
         bounds: bounds.is_valid().then_some(bounds),
-        material: source.material.map(|id| model::MaterialId(id.0)),
+        material: source.material,
         uvs: PrimitiveUvs {
             base_color: source.uv_sets.base_color,
             metallic_roughness: source.uv_sets.metallic_roughness,

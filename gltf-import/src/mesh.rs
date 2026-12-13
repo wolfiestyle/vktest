@@ -265,8 +265,7 @@ fn mesh_range(offset: usize, count: usize) -> Option<(u32, u32)> {
     Some((offset, count))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MeshId(pub usize);
+pub use vktest_shared::mesh::MeshId;
 
 struct PrimData {
     mode: PrimitiveMode,

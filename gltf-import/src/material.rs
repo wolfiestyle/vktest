@@ -121,8 +121,7 @@ impl Default for Material {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MaterialId(pub usize);
+pub use vktest_shared::mesh::MaterialId;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UvTransform {

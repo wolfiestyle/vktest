@@ -14,16 +14,10 @@ use crate::{Camera, LightData, MeshAlphaMode, MeshShading, SamplerOptions, Textu
 use ash::vk;
 use glam::{Affine2, Affine3A, Vec3, Vec4};
 use std::ops::Range;
-pub use vktest_shared::mesh::{Indices, PrimitiveTopology, Vertex};
+pub use vktest_shared::mesh::{Indices, MaterialId, MeshId, PrimitiveTopology, Vertex};
 pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
 
 pub use validate::ModelError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MeshId(pub usize);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MaterialId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureId(pub usize);

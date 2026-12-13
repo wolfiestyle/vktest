@@ -1220,12 +1220,7 @@ pub struct LightData {
     pub spot_offset: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum LightType {
-    Directional,
-    Point,
-    Spot { inner_angle: f32, outer_angle: f32 },
-}
+pub use vktest_shared::scene::LightType;
 
 impl LightData {
     pub fn point(pos: Vec3, color: Vec3) -> Self {
