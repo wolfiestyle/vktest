@@ -10,7 +10,7 @@ use gltf::{Accessor, Semantic, buffer::View};
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
-pub use vktest_shared::mesh::{Indices, PrimitiveTopology as PrimitiveMode, Vertex};
+pub use vktest_shared::mesh::{Aabb, Indices, PrimitiveTopology as PrimitiveMode, PrimitiveUvs as TextureUvSets, Vertex};
 pub use vktest_shared::tangent::{pack_tangent_frame, unpack_tangent_frame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -29,7 +29,7 @@ pub struct Primitives {
     pub vertex_offset: u32,
     pub vertex_count: u32,
     /// Local-space minimum and maximum from the POSITION accessor.
-    pub position_bounds: BoundingBox,
+    pub bounds: Option<Aabb>,
     /// Topology of the imported index buffer. Strips, loops, and fans are expanded into lists.
     pub mode: PrimitiveMode,
     /// Attributes supplied by the asset, before the importer fills missing data.
@@ -37,23 +37,8 @@ pub struct Primitives {
     pub material: Option<MaterialId>,
     /// Texture slots select local UVs. Slots 0 and 1 are in the vertex buffer.
     pub uv_sets: TextureUvSets,
-    /// Start of this primitive's extra UV pairs in `MeshData::extra_uvs`.
-    pub extra_uv_offset: u32,
-    /// Number of UV pairs stored per vertex in the extra UV buffer.
-    pub extra_uv_count: u32,
     /// This primitive has per-vertex roughness and metalness data.
     pub has_vertex_pbr: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TextureUvSets {
-    pub base_color: u8,
-    pub metallic_roughness: u8,
-    pub normal: u8,
-    pub emissive: u8,
-    pub occlusion: u8,
-    pub transmission: u8,
-    pub thickness: u8,
 }
 
 impl Primitives {
@@ -186,25 +171,31 @@ impl MeshData {
                 (
                     source.vertex_offset,
                     source.vertex_count,
-                    source.extra_uv_offset,
-                    source.extra_uv_count,
+                    source.uv_sets.extra_offset,
+                    source.uv_sets.extra_count,
                     source.has_vertex_pbr,
                 )
             }
         };
 
+        let bounds = Aabb {
+            min: prims.position_bounds.min.into(),
+            max: prims.position_bounds.max.into(),
+        };
         self.primitives.push(Primitives {
             index_offset,
             index_count,
             vertex_offset,
             vertex_count,
-            position_bounds: prims.position_bounds,
+            bounds: bounds.is_valid().then_some(bounds),
             mode: prims.mode,
             attributes: prims.attributes,
             material: prims.material,
-            uv_sets: prims.uv_sets,
-            extra_uv_offset,
-            extra_uv_count,
+            uv_sets: TextureUvSets {
+                extra_offset: extra_uv_offset,
+                extra_count: extra_uv_count,
+                ..prims.uv_sets
+            },
             has_vertex_pbr,
         });
         Ok(())

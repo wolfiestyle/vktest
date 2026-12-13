@@ -222,8 +222,8 @@ fn generates_indices_normals_and_tangents_for_an_unindexed_triangle() {
     let data = GltfData::from_memory(model.as_bytes()).unwrap();
     let mesh = &data.meshes[0];
     let unindexed = &mesh.primitives[0];
-    assert_eq!(unindexed.position_bounds.min, [0.0, 0.0, 0.0]);
-    assert_eq!(unindexed.position_bounds.max, [1.0, 1.0, 0.0]);
+    assert_eq!(unindexed.bounds.unwrap().min.to_array(), [0.0, 0.0, 0.0]);
+    assert_eq!(unindexed.bounds.unwrap().max.to_array(), [1.0, 1.0, 0.0]);
     let Indices::U16(indices) = &mesh.indices else {
         panic!("small generated and u8 indices should share a u16 buffer");
     };
@@ -400,7 +400,7 @@ fn splits_corners_for_flat_normals_and_regenerates_tangents() {
         assert_eq!(primitive.vertex_range(), 0..6);
         assert!(!primitive.attributes.tangent);
         assert_eq!(primitive.uv_sets.normal, 2);
-        assert_eq!(primitive.extra_uv_count, 1);
+        assert_eq!(primitive.uv_sets.extra_count, 1);
         assert_eq!(mesh.indices, Indices::U16((0..6).collect()));
         assert_eq!(mesh.extra_uvs, corners.map(|source| uv2[source]));
         for (corner, (&source, vertex)) in corners.iter().zip(&mesh.vertices).enumerate() {
@@ -600,11 +600,11 @@ fn generates_tangents_from_the_transformed_normal_map_uv_set() {
             );
         let three_sets_data = GltfData::from_memory(three_sets.as_bytes()).unwrap();
         let mesh = &three_sets_data.meshes[0];
-        assert_eq!(mesh.primitives[0].extra_uv_count, 0);
+        assert_eq!(mesh.primitives[0].uv_sets.extra_count, 0);
         let primitive = &mesh.primitives[1];
         assert_eq!(primitive.vertex_offset, 3);
-        assert_eq!(primitive.extra_uv_offset, 0);
-        assert_eq!(primitive.extra_uv_count, 1);
+        assert_eq!(primitive.uv_sets.extra_offset, 0);
+        assert_eq!(primitive.uv_sets.extra_count, 1);
         assert_eq!(primitive.uv_sets.normal, 2);
         assert_eq!(primitive.uv_sets.occlusion, 2);
         assert_eq!(mesh.extra_uvs, [[0., 0.], [1., 0.], [0., 1.]]);

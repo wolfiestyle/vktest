@@ -1,8 +1,8 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
 use crate::model::{
-    self, Aabb, GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, MeshPrimitive, ModelData,
-    PrimitiveUvs, SceneData, TextureBinding, TextureData, TextureFormatSelection, TextureId, TextureImage, TextureMipSelection,
+    self, GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, MeshPrimitive, ModelData,
+    SceneData, TextureBinding, TextureData, TextureFormatSelection, TextureId, TextureImage, TextureMipSelection,
     TexturePixels, TextureSource, TextureUploadOptions,
 };
 use crate::scene::upload::upload_texture;
@@ -204,28 +204,14 @@ fn convert_primitive(source: &gltf_import::Primitives) -> VulkanResult<MeshPrimi
             "source",
             "primitive vertex range overflows",
         ))?;
-    let bounds = Aabb {
-        min: source.position_bounds.min.into(),
-        max: source.position_bounds.max.into(),
-    };
     let is_triangle = source.mode == PrimitiveMode::Triangles;
     Ok(MeshPrimitive {
         indices: source.index_offset..index_end,
         vertices: source.vertex_offset..vertex_end,
         topology: source.mode,
-        bounds: bounds.is_valid().then_some(bounds),
+        bounds: source.bounds,
         material: source.material,
-        uvs: PrimitiveUvs {
-            base_color: source.uv_sets.base_color,
-            metallic_roughness: source.uv_sets.metallic_roughness,
-            normal: source.uv_sets.normal,
-            emissive: source.uv_sets.emissive,
-            occlusion: source.uv_sets.occlusion,
-            transmission: source.uv_sets.transmission,
-            thickness: source.uv_sets.thickness,
-            extra_offset: source.extra_uv_offset,
-            extra_count: source.extra_uv_count,
-        },
+        uvs: source.uv_sets,
         // The importer fills missing normals and tangents for triangles.
         has_normals: is_triangle || source.attributes.normal,
         has_tangents: is_triangle || source.attributes.tangent,
@@ -609,7 +595,7 @@ mod tests {
     use crate::MeshRenderData;
     use crate::renderer::{DrawRecord, MaterialFactors, MeshPipelineVariant};
     use crate::scene::upload::resolve_draw;
-    use gltf_import::{BoundingBox, GltfData, Primitives, TextureInfo, VertexAttribs};
+    use gltf_import::{Aabb, GltfData, Primitives, TextureInfo, VertexAttribs};
 
     fn resolve_gltf_draw(prims: &gltf_import::Primitives, material: &gltf_import::Material) -> VulkanResult<(MeshRenderData, DrawRecord)> {
         let primitive = convert_primitive(prims)?;
@@ -617,9 +603,9 @@ mod tests {
         resolve_draw(&primitive, &material)
     }
 
-    const ZERO_BOUNDS: BoundingBox = BoundingBox {
-        min: [0.0; 3],
-        max: [0.0; 3],
+    const ZERO_BOUNDS: Aabb = Aabb {
+        min: Vec3::ZERO,
+        max: Vec3::ZERO,
     };
 
     #[test]
@@ -766,6 +752,7 @@ mod tests {
             occlusion: 63,
             transmission: 63,
             thickness: 12,
+            ..Default::default()
         };
         let material = MaterialData::from_gltf(&Material::DEFAULT, sets).unwrap();
         assert_eq!(bytemuck::cast::<_, u32>(material.uv_sets), 0x3FB6_25CC);
@@ -971,13 +958,11 @@ mod tests {
             index_count: 3,
             vertex_offset: 0,
             vertex_count: 3,
-            position_bounds: ZERO_BOUNDS,
+            bounds: Some(ZERO_BOUNDS),
             mode: PrimitiveMode::Triangles,
             attributes: VertexAttribs::default(),
             material: None,
             uv_sets: TextureUvSets::default(),
-            extra_uv_offset: 0,
-            extra_uv_count: 0,
             has_vertex_pbr: false,
         };
         let expected = [
@@ -1031,7 +1016,7 @@ mod tests {
                     index_count: 2,
                     vertex_offset: 0,
                     vertex_count: 2,
-                    position_bounds: ZERO_BOUNDS,
+                    bounds: Some(ZERO_BOUNDS),
                     mode,
                     attributes: VertexAttribs {
                         normal,
@@ -1043,8 +1028,6 @@ mod tests {
                         normal: 1,
                         ..TextureUvSets::default()
                     },
-                    extra_uv_offset: 0,
-                    extra_uv_count: 0,
                     has_vertex_pbr: false,
                 };
                 let (draw, record) = resolve_gltf_draw(&primitive, &material).unwrap();
@@ -1095,7 +1078,7 @@ mod tests {
                 index_count: 3,
                 vertex_offset: 0,
                 vertex_count: 3,
-                position_bounds: ZERO_BOUNDS,
+                bounds: Some(ZERO_BOUNDS),
                 mode,
                 attributes: VertexAttribs {
                     normal: true,
@@ -1104,8 +1087,6 @@ mod tests {
                 },
                 material: None,
                 uv_sets: TextureUvSets::default(),
-                extra_uv_offset: 0,
-                extra_uv_count: 0,
                 has_vertex_pbr: false,
             };
             let (draw, record) = resolve_gltf_draw(&primitive, material).unwrap();
@@ -1132,17 +1113,17 @@ mod tests {
                 index_count: 6,
                 vertex_offset: 7,
                 vertex_count: 4,
-                position_bounds: ZERO_BOUNDS,
+                bounds: Some(ZERO_BOUNDS),
                 mode,
                 attributes: VertexAttribs::default(),
                 material: None,
                 uv_sets: TextureUvSets {
                     base_color: 2,
                     emissive: 3,
+                    extra_offset: 11,
+                    extra_count: 2,
                     ..TextureUvSets::default()
                 },
-                extra_uv_offset: 11,
-                extra_uv_count: 2,
                 has_vertex_pbr: false,
             };
             let material = Material {
