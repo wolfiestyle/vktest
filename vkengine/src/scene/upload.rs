@@ -25,12 +25,12 @@ pub(super) struct ModelAssets {
 impl SceneModel {
     /// Upload native scenes using an existing engine.
     pub fn from_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Self> {
-        let (scenes, _) = upload_model(engine, data)?;
+        let (scenes, _) = upload_model(engine, data, ModelUploads::default())?;
         Ok(scenes)
     }
 }
 
-pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<(SceneModel, ModelAssets)> {
+pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, mut uploads: ModelUploads) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
     let validation = started.elapsed();
@@ -46,8 +46,12 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
     }
 
     let materials_started = Instant::now();
-    let mut resources = upload_materials(engine, data)?;
+    let early_images = uploads.images.len();
+    let early_upload_time = uploads.elapsed;
+    let mut resources = upload_materials(engine, data, &mut uploads)?;
     let materials = materials_started.elapsed();
+    let final_images = uploads.images.len() - early_images;
+    drop(uploads);
     let geometry_started = Instant::now();
     let default = MaterialDesc::default();
     let mut draw_records = Vec::with_capacity(primitive_count);
@@ -127,6 +131,9 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData) -> VulkanRes
         scenes = scenes.len(),
         meshes = meshes.len(),
         textures = data.textures.len(),
+        early_images,
+        final_images,
+        ?early_upload_time,
         ?validation,
         ?materials,
         ?geometry,
@@ -319,7 +326,7 @@ pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -
     Ok((draw, record))
 }
 
-pub(super) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<ModelResources> {
+fn upload_materials(engine: &VulkanEngine, data: &ModelData, uploaded_images: &mut ModelUploads) -> VulkanResult<ModelResources> {
     let mut usage = vec![[false; 2]; data.textures.len()];
     for material in &data.materials {
         for (texture, srgb) in material
@@ -335,7 +342,6 @@ pub(super) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
     let mut textures = Vec::with_capacity(data.textures.len());
     let mut texture_ids = Vec::with_capacity(data.textures.len());
     let mut missing_textures = HashSet::new();
-    let mut uploaded_images = UploadedImages::default();
     #[cfg(feature = "gltf")]
     let mut reported = HashSet::new();
     #[cfg(feature = "gltf")]
@@ -349,7 +355,7 @@ pub(super) fn upload_materials(engine: &VulkanEngine, data: &ModelData) -> Vulka
             id,
             texture,
             usage,
-            &mut uploaded_images,
+            uploaded_images,
             data,
             #[cfg(feature = "gltf")]
             &mut reported,
@@ -407,29 +413,83 @@ enum SourceFailure {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ImageUploadKey {
     Basis(ImageId),
-    Pixels(ImageId, vk::Format, u32),
+    Pixels {
+        address: usize,
+        size: [u32; 2],
+        source: vk::Format,
+        format: vk::Format,
+        levels: u32,
+        swizzle: Option<[vk::ComponentSwizzle; 4]>,
+    },
 }
 
+/// Per-model GPU images prepared while CPU import is still in progress.
 #[derive(Default)]
-struct UploadedImages(HashMap<ImageUploadKey, Texture>);
+pub struct ModelUploads {
+    pub(super) renderer: Option<u64>,
+    images: HashMap<ImageUploadKey, Texture>,
+    elapsed: std::time::Duration,
+    // Keep allocations alive so their addresses cannot be recycled before
+    // final upload. Final model ImageIds are assigned after decoding completes.
+    #[cfg(feature = "gltf")]
+    sources: Vec<bytes::Bytes>,
+}
 
-impl UploadedImages {
+#[cfg(feature = "gltf")]
+impl super::SceneRenderer {
+    /// Prepare one image using the same format selection and mip rules as final upload.
+    pub fn upload_gltf_texture(&self, uploads: &mut ModelUploads, request: crate::gltf::GltfTextureUpload) -> VulkanResult<()> {
+        if *uploads.renderer.get_or_insert(self.id) != self.id {
+            return Err(VkError::invalid_argument(
+                "texture upload",
+                "uploads",
+                "belongs to another renderer",
+            ));
+        }
+        uploads.prepare(&self.engine, request)
+    }
+}
+
+impl ModelUploads {
+    #[cfg(feature = "gltf")]
+    fn prepare(&mut self, engine: &VulkanEngine, request: crate::gltf::GltfTextureUpload) -> VulkanResult<()> {
+        let started = Instant::now();
+        let bytes = request.pixels.bytes.clone();
+        let before = self.images.len();
+        // Defer unsupported-format diagnostics to the model's strict/fallback policy.
+        upload_texture_source(
+            engine,
+            request.id,
+            &request.data,
+            &[TextureImage::Pixels(request.pixels)],
+            [false; 2],
+            self,
+            |_, _, _| Ok(()),
+        )?;
+        self.elapsed += started.elapsed();
+        if self.images.len() != before {
+            self.sources.push(bytes);
+            tracing::debug!(texture = request.id.0, elapsed = ?started.elapsed(), "Uploaded glTF texture during import");
+        }
+        Ok(())
+    }
+
     fn get(&self, key: ImageUploadKey) -> Option<&Texture> {
-        self.0.get(&key)
+        self.images.get(&key)
     }
 
     fn remember(&mut self, key: ImageUploadKey, texture: &Texture) {
-        self.0.insert(key, texture.with_sampler(texture.info().sampler));
+        self.images.insert(key, texture.with_sampler(texture.info().sampler));
     }
 }
 
 #[cfg(feature = "gltf")]
 pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage]) -> VulkanResult<Texture> {
-    upload_texture_strict(engine, id, data, images, [false, false], &mut UploadedImages::default())
+    upload_texture_strict(engine, id, data, images, [false, false], &mut ModelUploads::default())
 }
 
 fn upload_texture_strict(
-    engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage], usage: [bool; 2], uploaded: &mut UploadedImages,
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage], usage: [bool; 2], uploaded: &mut ModelUploads,
 ) -> VulkanResult<Texture> {
     upload_texture_source(engine, id, data, images, usage, uploaded, |_, failure, reason| {
         strict_source_failure(id, failure, reason)
@@ -449,7 +509,7 @@ fn strict_source_failure(id: TextureId, failure: SourceFailure, reason: String) 
 }
 
 fn upload_material_texture(
-    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], uploaded: &mut UploadedImages, model: &ModelData,
+    engine: &VulkanEngine, id: TextureId, data: &TextureData, usage: [bool; 2], uploaded: &mut ModelUploads, model: &ModelData,
     #[cfg(feature = "gltf")] reported: &mut HashSet<usize>,
 ) -> VulkanResult<Option<Texture>> {
     #[cfg(feature = "gltf")]
@@ -472,7 +532,7 @@ fn upload_material_texture(
 
 fn upload_texture_source(
     engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage], [linear, srgb]: [bool; 2],
-    uploaded: &mut UploadedImages, mut on_failure: impl FnMut(ImageId, SourceFailure, String) -> VulkanResult<()>,
+    uploaded: &mut ModelUploads, mut on_failure: impl FnMut(ImageId, SourceFailure, String) -> VulkanResult<()>,
 ) -> VulkanResult<Option<Texture>> {
     let device = engine.device();
     let source = data
@@ -561,7 +621,14 @@ fn upload_texture_source(
         gen_mipmaps: mip_levels > 1,
         ..pixels.options
     };
-    let key = ImageUploadKey::Pixels(image_id, format, mip_levels);
+    let key = ImageUploadKey::Pixels {
+        address: pixels.bytes.as_ptr() as usize,
+        size: pixels.size,
+        source: source_format,
+        format,
+        levels: mip_levels,
+        swizzle: pixels.options.swizzle.map(|s| [s.r, s.g, s.b, s.a]),
+    };
     if let Some(texture) = uploaded.get(key) {
         return Ok(Some(texture.with_sampler(device.get_sampler(data.sampler)?)));
     }
@@ -888,7 +955,7 @@ mod tests {
             ..Default::default()
         };
         model.validate()?;
-        let resources = upload_materials(&engine, &model)?;
+        let resources = upload_materials(&engine, &model, &mut ModelUploads::default())?;
         let [first, second, mipmapped] = resources._textures.as_slice() else {
             panic!("expected three texture entries");
         };
@@ -923,10 +990,28 @@ mod tests {
             }"#,
         )?;
         gltf.images[0].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2).into());
-        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?)?;
+        // Upload the first image before final model conversion. The second
+        // conversion produces a new Bytes owner over the same allocation.
+        let mut uploads = ModelUploads::default();
+        let early = ModelData::from_gltf(&gltf)?;
+        let TextureImage::Pixels(pixels) = early.images.into_iter().next().unwrap() else {
+            panic!("missing pixels")
+        };
+        uploads.prepare(
+            engine,
+            crate::gltf::GltfTextureUpload {
+                id: TextureId(0),
+                data: early.textures.into_iter().next().unwrap(),
+                pixels,
+            },
+        )?;
+        let handle = uploads.images.values().next().unwrap().image().handle();
+        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?, &mut uploads)?;
+        assert_eq!(uploads.images.len(), 3);
         let [base_color, emissive, mipmapped, linear] = resources._textures.as_slice() else {
             panic!("expected four texture entries")
         };
+        assert_eq!(base_color.image().handle(), handle);
         assert_eq!(base_color.image().handle(), emissive.image().handle());
         assert_eq!(base_color.info().image_view, emissive.info().image_view);
         assert_ne!(base_color.info().sampler, emissive.info().sampler);
@@ -944,7 +1029,7 @@ mod tests {
             }"#,
         )?;
         gltf.images[1].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2).into());
-        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?)?;
+        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?, &mut ModelUploads::default())?;
         assert_eq!(resources._textures[0].image().props().width, 4);
         Ok(())
     }

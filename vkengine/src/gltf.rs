@@ -154,20 +154,7 @@ impl VulkanEngine {
 }
 
 fn convert_materials_and_textures(gltf: &GltfData, policy: GltfImagePolicy) -> VulkanResult<ModelData> {
-    let mut usage = vec![[false; 2]; gltf.textures.len()];
-    for material in &gltf.materials {
-        for (binding, srgb) in material_texture_bindings(material) {
-            if let Some(binding) = binding {
-                let usage = usage.get_mut(binding.id).ok_or(VkError::invalid_argument(
-                    "glTF material conversion",
-                    "gltf.materials",
-                    "material references a missing texture",
-                ))?;
-                usage[usize::from(srgb)] = true;
-            }
-        }
-    }
-
+    let usage = texture_usage(&gltf.materials, gltf.textures.len())?;
     let mut images = ImagePayloads::default();
     let mut textures = gltf
         .textures
@@ -212,6 +199,74 @@ fn convert_materials_and_textures(gltf: &GltfData, policy: GltfImagePolicy) -> V
         gltf_image_diagnostics: images.diagnostics,
         ..ModelData::default()
     })
+}
+
+fn texture_usage(materials: &[Material], count: usize) -> VulkanResult<Vec<[bool; 2]>> {
+    let mut usage = vec![[false; 2]; count];
+    for material in materials {
+        for (binding, srgb) in material_texture_bindings(material) {
+            if let Some(binding) = binding {
+                let usage = usage.get_mut(binding.id).ok_or(VkError::invalid_argument(
+                    "glTF material conversion",
+                    "gltf.materials",
+                    "material references a missing texture",
+                ))?;
+                usage[usize::from(srgb)] = true;
+            }
+        }
+    }
+
+    Ok(usage)
+}
+
+/// A decoded texture eligible for upload before model conversion finishes.
+pub struct GltfTextureUpload {
+    pub(crate) id: TextureId,
+    pub(crate) data: TextureData,
+    pub(crate) pixels: TexturePixels,
+}
+
+/// Queue shared pixel allocations as they become available. Alternate sources
+/// requiring fallback decisions are resolved by normal model conversion.
+pub fn import_images_with_uploads(
+    import: &import::GltfImport, ready: impl Fn(GltfTextureUpload) + Sync,
+) -> VulkanResult<Vec<import::Image>> {
+    let usage = texture_usage(import.materials(), import.textures().len())?;
+    let mut by_image = HashMap::new();
+    for (index, texture) in import.textures().iter().enumerate() {
+        if texture.basis_image.is_none()
+            && texture.webp_image.is_none()
+            && let Some(image) = texture.image
+        {
+            by_image.entry(image).or_insert_with(Vec::new).push(index);
+        }
+    }
+    Ok(import.import_images_with(|id, image| {
+        let (Some(indices), import::ImageData::Decoded(decoded)) = (by_image.get(&id), &image.data) else {
+            return;
+        };
+        for &index in indices {
+            let texture = &import.textures()[index];
+            for srgb in [false, true] {
+                if !usage[index][usize::from(srgb)] {
+                    continue;
+                }
+                // A conversion allocating fresh bytes cannot be reused by identity.
+                if matches!(decoded.as_ref(), image::DynamicImage::ImageLumaA8(_)) && srgb {
+                    continue;
+                }
+                let pixels = decoded_pixels(decoded, srgb);
+                if !matches!(pixels.bytes, std::borrow::Cow::Borrowed(_)) {
+                    continue;
+                }
+                ready(GltfTextureUpload {
+                    id: TextureId(index),
+                    data: texture_data(texture, TextureSource::Pixels(ImageId(0))),
+                    pixels: shared_pixels(decoded, pixels),
+                });
+            }
+        }
+    }))
 }
 
 fn material_texture_bindings(material: &Material) -> [(Option<TextureInfo>, bool); 7] {
@@ -301,7 +356,11 @@ fn convert_texture(
         }
         Err(error) => return Err(error),
     };
-    Ok(TextureData {
+    Ok(texture_data(texture, source))
+}
+
+fn texture_data(texture: &import::Texture, source: TextureSource) -> TextureData {
+    TextureData {
         name: texture.name.clone(),
         sampler: SamplerOptions::from_gltf(texture),
         source,
@@ -309,7 +368,7 @@ fn convert_texture(
             format: TextureFormatSelection::Automatic,
             mipmaps: TextureMipSelection::FromSampler,
         },
-    })
+    }
 }
 
 // Keep the decoder allocation alive through upload, even for borrowed imports.
@@ -318,6 +377,24 @@ struct SharedPixels(std::sync::Arc<image::DynamicImage>);
 impl AsRef<[u8]> for SharedPixels {
     fn as_ref(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+}
+
+fn shared_pixels(decoded: &std::sync::Arc<image::DynamicImage>, pixels: crate::texture::DecodedPixels<'_>) -> TexturePixels {
+    TexturePixels {
+        size: pixels.size,
+        format: pixels.format,
+        bytes: match pixels.bytes {
+            std::borrow::Cow::Borrowed(raw) => {
+                debug_assert!(std::ptr::eq(raw, decoded.as_bytes()));
+                bytes::Bytes::from_owner(SharedPixels(decoded.clone()))
+            }
+            std::borrow::Cow::Owned(converted) => converted.into(),
+        },
+        options: TextureOptions {
+            gen_mipmaps: true,
+            swizzle: pixels.swizzle,
+        },
     }
 }
 
@@ -333,23 +410,10 @@ fn convert_texture_source(
             let source = decoded.color();
             let pixels = decoded_pixels(decoded, srgb);
             let image = ImageId(images.images.len());
-            images.images.push(TextureImage::Pixels(TexturePixels {
-                size: pixels.size,
-                format: pixels.format,
-                bytes: match pixels.bytes {
-                    std::borrow::Cow::Borrowed(raw) => {
-                        debug_assert!(std::ptr::eq(raw, decoded.as_bytes()));
-                        bytes::Bytes::from_owner(SharedPixels(decoded.clone()))
-                    }
-                    std::borrow::Cow::Owned(converted) => converted.into(),
-                },
-                options: TextureOptions {
-                    gen_mipmaps: true,
-                    swizzle: pixels.swizzle,
-                },
-            }));
+            let (format, size) = (pixels.format, pixels.size);
+            images.images.push(TextureImage::Pixels(shared_pixels(decoded, pixels)));
             images.diagnostics.original_indices.insert(image, id);
-            tracing::debug!(?id, ?source, format = ?pixels.format, size = ?pixels.size, elapsed = ?started.elapsed(), "Prepared glTF pixels");
+            tracing::debug!(?id, ?source, ?format, ?size, elapsed = ?started.elapsed(), "Prepared glTF pixels");
             image
         }))
     };

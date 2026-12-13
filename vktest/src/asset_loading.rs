@@ -6,17 +6,19 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
-use vkengine::gltf::GltfImagePolicy;
+use std::time::{Duration, Instant};
 use vkengine::gltf::import::GltfImport;
+use vkengine::gltf::{GltfImagePolicy, GltfTextureUpload, import_images_with_uploads};
 use vkengine::model::ModelData;
-use vkengine::scene::EnvironmentData;
+use vkengine::scene::{EnvironmentData, ModelUploads, SceneRenderer};
 use vkengine::{VkError, VulkanResult};
 
 // Count decoded models waiting for upload against the limit as well.
 const MAX_STARTUP_MODEL_DECODES: usize = 2;
+const TEXTURE_QUEUE_CAPACITY: usize = 32;
+const UPLOAD_BUDGET: Duration = Duration::from_millis(4);
 
 type DecodeTask = Pin<Box<dyn Future<Output = AssetResult>>>;
 type AssetResult = Result<DecodedAsset, Box<dyn Error>>;
@@ -32,11 +34,13 @@ pub(crate) struct AssetLoads {
 struct AssetLoad {
     request: AssetRequest,
     decode: Option<DecodeTask>,
+    textures: Option<mpsc::Receiver<GltfTextureUpload>>,
 }
 
 pub(crate) struct AssetRequest {
     pub path: PathBuf,
     pub source: AssetSource,
+    pub uploads: ModelUploads,
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +101,12 @@ impl AssetLoads {
 
     pub(crate) fn enqueue(&mut self, path: PathBuf, source: AssetSource) {
         self.queue.push_back(AssetLoad {
-            request: AssetRequest { path, source },
+            request: AssetRequest {
+                path,
+                source,
+                uploads: ModelUploads::default(),
+            },
+            textures: None,
             decode: None,
         });
     }
@@ -120,6 +129,34 @@ impl AssetLoads {
     pub(crate) fn frame_presented(&mut self) {
         if self.indicator == LoadingIndicator::Built {
             self.indicator = LoadingIndicator::Presented;
+        }
+    }
+
+    /// Keep uploads on the render thread. Check the time between images so
+    /// one large texture can exceed the budget without starving later frames.
+    pub(crate) fn upload_ready(&mut self, renderer: &SceneRenderer) {
+        if self.indicator != LoadingIndicator::Presented {
+            return;
+        }
+        let started = Instant::now();
+        for load in &mut self.queue {
+            let Some(queue) = &load.textures else { continue };
+            while let Ok(texture) = queue.try_recv() {
+                if let Err(error) = renderer.upload_gltf_texture(&mut load.request.uploads, texture) {
+                    // Preserve decoder errors and worker panics even when an
+                    // early upload fails before model validation completes.
+                    let decode = load.decode.take().expect("only active tasks have upload queues");
+                    load.decode = Some(Box::pin(async move {
+                        decode.await?;
+                        Err(error.into())
+                    }));
+                    load.textures = None;
+                    return;
+                }
+                if started.elapsed() >= UPLOAD_BUDGET {
+                    return;
+                }
+            }
         }
     }
 
@@ -194,13 +231,19 @@ impl AssetLoads {
 
 impl AssetLoad {
     fn start_decode(&mut self, executor: &Executor<'static>, image_policy: GltfImagePolicy, environment_limit: usize) {
-        self.decode
-            .get_or_insert_with(|| self.request.start_decode(executor, image_policy, environment_limit));
+        if self.decode.is_none() {
+            let (send, receive) = mpsc::sync_channel(TEXTURE_QUEUE_CAPACITY);
+            self.textures = Some(receive);
+            self.decode = Some(self.request.start_decode(executor, image_policy, environment_limit, send));
+        }
     }
 }
 
 impl AssetRequest {
-    fn start_decode(&self, executor: &Executor<'static>, image_policy: GltfImagePolicy, environment_limit: usize) -> DecodeTask {
+    fn start_decode(
+        &self, executor: &Executor<'static>, image_policy: GltfImagePolicy, environment_limit: usize,
+        textures: mpsc::SyncSender<GltfTextureUpload>,
+    ) -> DecodeTask {
         let kind = match self.source {
             AssetSource::PrimaryModel => AssetKind::Model("primary"),
             AssetSource::Placement(_) => AssetKind::Model("placement"),
@@ -213,7 +256,7 @@ impl AssetRequest {
         let path = self.path.clone();
         let task = executor.spawn(async move {
             match kind {
-                AssetKind::Model(role) => load_model(path, role, image_policy).await.map(DecodedAsset::Model),
+                AssetKind::Model(role) => load_model(path, role, image_policy, textures).await.map(DecodedAsset::Model),
                 AssetKind::Environment => {
                     compute(move || {
                         Ok(DecodedAsset::Environment(EnvironmentData::from_file_with_worker_limit(
@@ -270,7 +313,9 @@ impl AssetKind {
     }
 }
 
-async fn load_model(path: PathBuf, model_role: &'static str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
+async fn load_model(
+    path: PathBuf, model_role: &'static str, image_policy: GltfImagePolicy, textures: mpsc::SyncSender<GltfTextureUpload>,
+) -> VulkanResult<ModelData> {
     let started = Instant::now();
     let input = path.clone();
     let parsed = compute(move || Ok(Arc::new(GltfImport::from_file(input)?))).await?;
@@ -279,7 +324,13 @@ async fn load_model(path: PathBuf, model_role: &'static str, image_policy: GltfI
     let image_source = parsed.clone();
     let (meshes, images) = future::zip(
         compute(move || Ok(mesh_source.import_meshes()?)),
-        compute(move || Ok(image_source.import_images())),
+        compute(move || {
+            import_images_with_uploads(&image_source, |texture| {
+                // A full queue must never block a Rayon worker. Any missed uploads
+                // are handled by the normal model upload after import.
+                let _ = textures.try_send(texture);
+            })
+        }),
     )
     .await;
     let (images, meshes) = (images?, meshes?);
@@ -446,7 +497,7 @@ mod tests {
         let loads = AssetLoads::new().unwrap();
         let (send, receive) = std::sync::mpsc::channel();
         let task = loads.executor.spawn(async move {
-            let model = super::load_model(path, "test", GltfImagePolicy::Fallback).await;
+            let model = super::load_model(path, "test", GltfImagePolicy::Fallback, std::sync::mpsc::sync_channel(1).0).await;
             send.send(model.map(|model| model.scenes.len())).unwrap();
         });
         assert_eq!(receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap(), 1);
@@ -464,7 +515,10 @@ mod tests {
         let meshes = import.import_meshes().unwrap();
         let reference = super::ModelData::from_owned_gltf_with_image_policy(import.finish(images, meshes).unwrap(), policy).unwrap();
         let loads = AssetLoads::new().unwrap();
-        let actual = super::future::block_on(loads.executor.spawn(super::load_model(path, "test", policy))).unwrap();
+        // Intentionally leave a one-item queue full until decoding finishes.
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let actual = super::future::block_on(loads.executor.spawn(super::load_model(path, "test", policy, send))).unwrap();
+        assert_eq!(receive.try_iter().count(), 1);
         actual.validate().unwrap();
         assert!(actual.meshes == reference.meshes);
         assert_eq!(actual.default_scene, reference.default_scene);

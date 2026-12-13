@@ -120,9 +120,22 @@ impl GltfImport {
         })
     }
 
+    pub fn textures(&self) -> &[Texture] {
+        &self.textures
+    }
+
+    pub fn materials(&self) -> &[Material] {
+        &self.materials
+    }
+
     pub fn import_images(&self) -> Vec<Image> {
+        self.import_images_with(|_, _| {})
+    }
+
+    /// Report each decoded image on its worker, retaining document order in the result.
+    pub fn import_images_with(&self, ready: impl Fn(ImageId, &Image) + Sync) -> Vec<Image> {
         let started = Instant::now();
-        let images = Image::import_images(&self.document, &self.buffers, self.directory.as_ref());
+        let images = Image::import_images(&self.document, &self.buffers, self.directory.as_ref(), &ready);
         tracing::info!(images = images.len(), elapsed = ?started.elapsed(), "Imported glTF images");
         images
     }
@@ -407,7 +420,9 @@ pub struct Image {
 }
 
 impl Image {
-    fn import_images(document: &Document, buffers: &[BufferData], directory: Option<&ModelDirectory>) -> Vec<Self> {
+    fn import_images(
+        document: &Document, buffers: &[BufferData], directory: Option<&ModelDirectory>, ready: &(impl Fn(ImageId, &Image) + Sync),
+    ) -> Vec<Self> {
         use rayon::prelude::*;
         document
             .images()
@@ -415,12 +430,14 @@ impl Image {
             .into_par_iter()
             .map(|image_src| {
                 let (data, mime_type) = ImageData::load(&image_src, buffers, directory);
-                Image {
+                let image = Image {
                     data,
                     mime_type,
                     srgb: false,
                     name: image_src.name().map(str::to_string),
-                }
+                };
+                ready(ImageId(image_src.index()), &image);
+                image
             })
             .collect()
     }

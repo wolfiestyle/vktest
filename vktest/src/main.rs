@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::model::{ModelData, SceneData};
-use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, SceneId, SceneRenderer};
+use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, ModelUploads, SceneId, SceneRenderer};
 use vkengine::{Camera, ProceduralSky, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
@@ -290,7 +290,8 @@ fn initialize_renderer<'a>(
                 return;
             }
 
-            if let Some((AssetRequest { path, source }, mut decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
+            asset_loads.upload_ready(&renderer);
+            if let Some((AssetRequest { path, source, uploads }, mut decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
                 if let (Some(scale), Ok(DecodedAsset::Model(data))) = (args.gltf_light_scale, &mut decoded) {
                     for light in data.scenes.iter_mut().flat_map(|scene| &mut scene.lights) {
                         light.color *= scale;
@@ -304,7 +305,7 @@ fn initialize_renderer<'a>(
                 let mut new_view = None;
                 let result: Result<(), Box<dyn Error>> = match (source, decoded) {
                     (AssetSource::Placement(translation), Ok(DecodedAsset::Model(data))) => (|| {
-                        let placed = renderer.upload_model(&data)?;
+                        let placed = renderer.upload_model_with_textures(&data, uploads)?;
                         let scene = renderer.default_scene(placed)?;
                         renderer.place_scene(startup_scene, scene, Affine3A::from_translation(translation))?;
                         scene_models.push(placed);
@@ -316,7 +317,7 @@ fn initialize_renderer<'a>(
                     (_, Ok(DecodedAsset::Model(data))) => {
                         operation = "upload model";
                         let startup = source.is_startup().then_some(args);
-                        match upload_loaded_model(&mut renderer, &data, startup) {
+                        match upload_loaded_model(&mut renderer, &data, uploads, startup) {
                             Ok(loaded) => {
                                 if let Err(err) = renderer.unload_models(&scene_models) {
                                     *error = Some(err.into());
@@ -464,8 +465,10 @@ struct LoadedModel {
     camera_index: usize,
 }
 
-fn upload_loaded_model(renderer: &mut SceneRenderer, data: &ModelData, startup: Option<&Arguments>) -> VulkanResult<LoadedModel> {
-    let model = renderer.upload_model(data)?;
+fn upload_loaded_model(
+    renderer: &mut SceneRenderer, data: &ModelData, uploads: ModelUploads, startup: Option<&Arguments>,
+) -> VulkanResult<LoadedModel> {
+    let model = renderer.upload_model_with_textures(data, uploads)?;
     let scene = match startup.and_then(|args| args.scene) {
         Some(index) => renderer.scene_id(model, index)?,
         None => renderer.default_scene(model)?,

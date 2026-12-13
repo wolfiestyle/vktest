@@ -9,6 +9,7 @@ pub(crate) mod material;
 mod mesh;
 mod placement;
 pub(crate) mod upload;
+pub use upload::ModelUploads;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -359,7 +360,15 @@ impl SceneRenderer {
 
     /// Validate and upload a native asset package and its scenes.
     pub fn upload_model(&mut self, data: &ModelData) -> VulkanResult<ModelId> {
-        let (rendered, assets) = upload::upload_model(&self.engine, data)?;
+        self.upload_model_with_textures(data, ModelUploads::default())
+    }
+
+    /// Reuse previously uploaded textures and upload any remaining assets.
+    pub fn upload_model_with_textures(&mut self, data: &ModelData, uploads: ModelUploads) -> VulkanResult<ModelId> {
+        if uploads.renderer.is_some_and(|id| id != self.id) {
+            return Err(VkError::invalid_argument("model upload", "uploads", "belongs to another renderer"));
+        }
+        let (rendered, assets) = upload::upload_model(&self.engine, data, uploads)?;
         let placements = (0..rendered.scenes.len()).map(|_| Placements::default()).collect();
         let opaque_scenes = (0..rendered.scenes.len()).map(|_| None).collect();
         Ok(self.register_model(RegisteredModel {
