@@ -95,7 +95,7 @@ pub struct Camera {
 impl From<gltf::Camera<'_>> for Camera {
     fn from(camera: gltf::Camera) -> Self {
         Self {
-            projection: camera.projection().into(),
+            projection: projection(camera.projection()),
             name: camera.name().map(str::to_string),
         }
     }
@@ -104,38 +104,22 @@ impl From<gltf::Camera<'_>> for Camera {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CameraId(pub usize);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Projection {
-    Ortographic {
-        xmag: f32,
-        ymag: f32,
-        znear: f32,
-        zfar: f32,
-    },
-    Perspective {
-        aspect: Option<f32>,
-        yfov: f32,
-        znear: f32,
-        zfar: Option<f32>,
-    },
-}
+pub use vktest_shared::scene::CameraProjection as Projection;
 
-impl From<gltf::camera::Projection<'_>> for Projection {
-    fn from(proj: gltf::camera::Projection) -> Self {
-        match proj {
-            gltf::camera::Projection::Orthographic(ortho) => Projection::Ortographic {
-                xmag: ortho.xmag(),
-                ymag: ortho.ymag(),
-                znear: ortho.znear(),
-                zfar: ortho.zfar(),
-            },
-            gltf::camera::Projection::Perspective(persp) => Projection::Perspective {
-                aspect: persp.aspect_ratio(),
-                yfov: persp.yfov(),
-                znear: persp.znear(),
-                zfar: persp.zfar(),
-            },
-        }
+fn projection(proj: gltf::camera::Projection) -> Projection {
+    match proj {
+        gltf::camera::Projection::Orthographic(ortho) => Projection::Orthographic {
+            half_width: ortho.xmag(),
+            half_height: ortho.ymag(),
+            near: ortho.znear(),
+            far: ortho.zfar(),
+        },
+        gltf::camera::Projection::Perspective(persp) => Projection::Perspective {
+            aspect_ratio: persp.aspect_ratio(),
+            fov: persp.yfov(),
+            near: persp.znear(),
+            far: persp.zfar(),
+        },
     }
 }
 

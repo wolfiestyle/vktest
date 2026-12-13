@@ -556,20 +556,7 @@ impl Camera {
     pub fn from_gltf(camera: &gltf_import::Camera, node: &gltf_import::Node) -> Self {
         let mut this = Self::default();
         this.set_transform(node.transform);
-        this.projection = match camera.projection {
-            gltf_import::Projection::Perspective { aspect, yfov, znear, zfar } => crate::CameraProjection::Perspective {
-                fov: yfov,
-                aspect_ratio: aspect,
-                near: znear,
-                far: zfar,
-            },
-            gltf_import::Projection::Ortographic { xmag, ymag, znear, zfar } => crate::CameraProjection::Orthographic {
-                half_width: xmag,
-                half_height: ymag,
-                near: znear,
-                far: zfar,
-            },
-        };
+        this.projection = camera.projection;
         this
     }
 }
