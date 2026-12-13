@@ -6,17 +6,20 @@ use std::borrow::Cow;
 use std::io::{self, Read};
 use std::path::{Component, Path};
 
-pub(crate) struct ModelDirectory<'a> {
+pub(crate) struct ModelDirectory {
     dir: Dir,
-    path: &'a Path,
+    path: std::path::PathBuf,
 }
 
-impl<'a> ModelDirectory<'a> {
-    pub(crate) fn open(path: &'a Path) -> ImportResult<Self> {
+impl ModelDirectory {
+    pub(crate) fn open(path: &Path) -> ImportResult<Self> {
         // A model in the current directory can have an empty parent path.
         let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
         let dir = Dir::open_ambient_dir(path, ambient_authority()).map_err(|err| ImportError::Io(err, path.into()))?;
-        Ok(Self { dir, path })
+        Ok(Self {
+            dir,
+            path: path.to_owned(),
+        })
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> ImportResult<File> {
@@ -72,7 +75,7 @@ impl<'a> Uri<'a> {
         }
     }
 
-    pub fn read_contents(&self, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Vec<u8>> {
+    pub fn read_contents(&self, directory: Option<&ModelDirectory>) -> ImportResult<Vec<u8>> {
         match self {
             Self::Data(_, Encoding::Base64, data) => BASE64.decode(data).map_err(ImportError::Base64),
             Self::Data(_, Encoding::UrlEnc, data) => Ok(urlencoding::decode_binary(data.as_bytes()).into_owned()),

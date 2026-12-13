@@ -1,13 +1,16 @@
+use async_executor::Executor;
 use futures_channel::oneshot;
+use futures_lite::future;
 use glam::Vec3;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 use vkengine::gltf::GltfImagePolicy;
-use vkengine::gltf::import::GltfData;
+use vkengine::gltf::import::GltfImport;
 use vkengine::model::ModelData;
 use vkengine::scene::EnvironmentData;
 use vkengine::{VkError, VulkanResult};
@@ -18,8 +21,10 @@ const MAX_STARTUP_MODEL_DECODES: usize = 2;
 type DecodeTask = Pin<Box<dyn Future<Output = AssetResult>>>;
 type AssetResult = Result<DecodedAsset, Box<dyn Error>>;
 
-#[derive(Default)]
 pub(crate) struct AssetLoads {
+    executor: Arc<Executor<'static>>,
+    shutdown: Option<oneshot::Sender<()>>,
+    driver: Option<std::thread::JoinHandle<()>>,
     queue: VecDeque<AssetLoad>,
     indicator: LoadingIndicator,
 }
@@ -62,7 +67,34 @@ pub(crate) enum DecodedAsset {
     Environment(EnvironmentData),
 }
 
+impl Drop for AssetLoads {
+    fn drop(&mut self) {
+        // Stop scheduling continuations without waiting for outstanding file reads.
+        self.queue.clear();
+        self.shutdown.take();
+        if let Some(driver) = self.driver.take() {
+            let _ = driver.join();
+        }
+    }
+}
+
 impl AssetLoads {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        let executor = Arc::new(Executor::new());
+        let (shutdown, stop) = oneshot::channel();
+        let runner = executor.clone();
+        let driver = std::thread::Builder::new().name("asset coordinator".into()).spawn(move || {
+            let _ = future::block_on(runner.run(stop));
+        })?;
+        Ok(Self {
+            executor,
+            shutdown: Some(shutdown),
+            driver: Some(driver),
+            queue: VecDeque::new(),
+            indicator: LoadingIndicator::Idle,
+        })
+    }
+
     pub(crate) fn enqueue(&mut self, path: PathBuf, source: AssetSource) {
         self.queue.push_back(AssetLoad {
             request: AssetRequest { path, source },
@@ -97,7 +129,10 @@ impl AssetLoads {
             if startup {
                 self.start_startup_decodes(image_policy);
             } else {
-                self.queue.front_mut().unwrap().start_decode(image_policy, usize::MAX);
+                self.queue
+                    .front_mut()
+                    .unwrap()
+                    .start_decode(&self.executor, image_policy, usize::MAX);
             }
             self.indicator = if show_indicator {
                 LoadingIndicator::Pending
@@ -112,8 +147,8 @@ impl AssetLoads {
         if self.indicator != LoadingIndicator::Presented {
             return None;
         }
-        // The event loop polls every frame while loading, so no separate executor
-        // or wake-up thread is needed. Only poll tasks eligible for integration.
+        // CPU stages advance independently. Check only final results eligible
+        // for GPU integration on this frame.
         // The primary model replaces the scene; placements depend on it and must
         // retain their order. A startup environment has no such dependency.
         let mut cx = Context::from_waker(Waker::noop());
@@ -145,27 +180,27 @@ impl AssetLoads {
             .iter_mut()
             .find(|load| matches!(load.request.source, AssetSource::Skybox))
         {
-            skybox.start_decode(image_policy, if concurrent { 4 } else { usize::MAX });
+            skybox.start_decode(&self.executor, image_policy, if concurrent { 4 } else { usize::MAX });
         }
         let startup = self.queue.iter_mut().take_while(|load| load.request.source.is_startup());
         for load in startup
             .filter(|load| !matches!(load.request.source, AssetSource::Skybox))
             .take(MAX_STARTUP_MODEL_DECODES)
         {
-            load.start_decode(image_policy, usize::MAX);
+            load.start_decode(&self.executor, image_policy, usize::MAX);
         }
     }
 }
 
 impl AssetLoad {
-    fn start_decode(&mut self, image_policy: GltfImagePolicy, environment_limit: usize) {
+    fn start_decode(&mut self, executor: &Executor<'static>, image_policy: GltfImagePolicy, environment_limit: usize) {
         self.decode
-            .get_or_insert_with(|| self.request.start_decode(image_policy, environment_limit));
+            .get_or_insert_with(|| self.request.start_decode(executor, image_policy, environment_limit));
     }
 }
 
 impl AssetRequest {
-    fn start_decode(&self, image_policy: GltfImagePolicy, environment_limit: usize) -> DecodeTask {
+    fn start_decode(&self, executor: &Executor<'static>, image_policy: GltfImagePolicy, environment_limit: usize) -> DecodeTask {
         let kind = match self.source {
             AssetSource::PrimaryModel => AssetKind::Model("primary"),
             AssetSource::Placement(_) => AssetKind::Model("placement"),
@@ -176,29 +211,44 @@ impl AssetRequest {
             },
         };
         let path = self.path.clone();
-        decode_task(move || match kind {
-            AssetKind::Model(role) => load_model(&path, role, image_policy).map(DecodedAsset::Model),
-            AssetKind::Environment => EnvironmentData::from_file_with_worker_limit(&path, environment_limit).map(DecodedAsset::Environment),
-        })
+        let task = executor.spawn(async move {
+            match kind {
+                AssetKind::Model(role) => load_model(path, role, image_policy).await.map(DecodedAsset::Model),
+                AssetKind::Environment => {
+                    compute(move || {
+                        Ok(DecodedAsset::Environment(EnvironmentData::from_file_with_worker_limit(
+                            path,
+                            environment_limit,
+                        )?))
+                    })
+                    .await
+                }
+            }
+        });
+        Box::pin(async move { task.await.map_err(Into::into) })
     }
 }
 
-// Start eagerly so later placements can decode before earlier ones are applied.
-fn decode_task(work: impl FnOnce() -> VulkanResult<DecodedAsset> + Send + std::panic::UnwindSafe + 'static) -> DecodeTask {
+// Only the coordinator waits on this channel. Rayon workers never block on
+// another stage, even if the pool has just one thread.
+async fn compute<T: Send + 'static>(work: impl FnOnce() -> VulkanResult<T> + Send + 'static) -> VulkanResult<T> {
     let (send, receive) = oneshot::channel();
     rayon::spawn(move || {
-        // A panic must only cancel this request, never abort the pool.
-        let result = std::panic::catch_unwind(work);
-        if let Ok(result) = result {
-            let _ = send.send(result);
+        if !send.is_canceled() {
+            // An unwinding detached Rayon job would abort the process. Carry
+            // the original panic across the channel to the awaiting task.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = send.send(outcome);
         }
     });
-    Box::pin(async move {
-        receive
-            .await
-            .map_err(|_| "The asset loader stopped unexpectedly.")?
-            .map_err(Into::into)
-    })
+    match receive.await {
+        Ok(Ok(result)) => result,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(_) => Err(VkError::Internal {
+            operation: "asset loading",
+            reason: "worker stopped unexpectedly",
+        }),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -220,27 +270,47 @@ impl AssetKind {
     }
 }
 
-fn load_model(path: &Path, model_role: &str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
+async fn load_model(path: PathBuf, model_role: &'static str, image_policy: GltfImagePolicy) -> VulkanResult<ModelData> {
     let started = Instant::now();
-    let gltf = GltfData::from_file(path)?;
-    if gltf.scenes.is_empty() {
-        return Err(VkError::GltfNoScenes);
-    }
-    tracing::info!(
-        path = %path.display(),
-        model_role,
-        meshes = gltf.meshes.len(),
-        images = gltf.images.len(),
-        materials = gltf.materials.len(),
-        cameras = gltf.cameras.len(),
-        lights = gltf.lights.len(),
-        elapsed = ?started.elapsed(),
-        "Imported glTF model"
-    );
-    let started = Instant::now();
-    let model = ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)?;
-    tracing::info!(path = %path.display(), model_role, elapsed = ?started.elapsed(), "Converted glTF model");
-    Ok(model)
+    let input = path.clone();
+    let parsed = compute(move || Ok(Arc::new(GltfImport::from_file(input)?))).await?;
+    tracing::debug!(path = %path.display(), elapsed = ?started.elapsed(), "Parsed glTF document and buffers");
+    let mesh_source = parsed.clone();
+    let image_source = parsed.clone();
+    let (meshes, images) = future::zip(
+        compute(move || Ok(mesh_source.import_meshes()?)),
+        compute(move || Ok(image_source.import_images())),
+    )
+    .await;
+    let (images, meshes) = (images?, meshes?);
+    compute(move || {
+        // Both jobs have returned and released their references. Move the
+        // original buffers into the model without cloning them.
+        let import = Arc::try_unwrap(parsed).map_err(|_| VkError::Internal {
+            operation: "glTF import",
+            reason: "document still in use",
+        })?;
+        let gltf = import.finish(images, meshes)?;
+        if gltf.scenes.is_empty() {
+            return Err(VkError::GltfNoScenes);
+        }
+        tracing::info!(
+            path = %path.display(),
+            model_role,
+            meshes = gltf.meshes.len(),
+            images = gltf.images.len(),
+            materials = gltf.materials.len(),
+            cameras = gltf.cameras.len(),
+            lights = gltf.lights.len(),
+            elapsed = ?started.elapsed(),
+            "Imported glTF model"
+        );
+        let started = Instant::now();
+        let model = ModelData::from_owned_gltf_with_image_policy(gltf, image_policy)?;
+        tracing::info!(path = %path.display(), model_role, elapsed = ?started.elapsed(), "Converted glTF model");
+        Ok(model)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -266,7 +336,7 @@ mod tests {
         let invalid_model = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/invalid-index.gltf");
         let policy = GltfImagePolicy::Fallback;
         for show_indicator in [true, false] {
-            let mut loads = AssetLoads::default();
+            let mut loads = AssetLoads::new().unwrap();
             loads.enqueue(invalid_model.clone(), AssetSource::PrimaryModel);
             assert!(loads.startup_pending());
             assert!(loads.poll(policy, show_indicator).is_none());
@@ -286,7 +356,10 @@ mod tests {
                 std::thread::yield_now();
             };
             assert_eq!(request.path, invalid_model);
-            assert!(result.is_err());
+            assert!(matches!(
+                result.err().unwrap().downcast_ref::<super::VkError>(),
+                Some(super::VkError::GltfImport(_))
+            ));
             assert!(loads.loading_path().is_none());
             assert!(!loads.startup_pending());
         }
@@ -297,7 +370,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("primary.gltf");
         let skybox = dir.path().join("sky.hdr");
-        let mut loads = AssetLoads::default();
+        let mut loads = AssetLoads::new().unwrap();
         loads.enqueue(primary.clone(), AssetSource::PrimaryModel);
         loads.enqueue(dir.path().join("first.gltf"), AssetSource::Placement(glam::Vec3::ZERO));
         loads.enqueue(dir.path().join("second.gltf"), AssetSource::Placement(glam::Vec3::ZERO));
@@ -323,7 +396,7 @@ mod tests {
 
     #[test]
     fn only_the_skybox_can_bypass_a_pending_primary() {
-        let mut loads = AssetLoads::default();
+        let mut loads = AssetLoads::new().unwrap();
         for source in [
             AssetSource::PrimaryModel,
             AssetSource::Placement(glam::Vec3::ZERO),
@@ -345,5 +418,67 @@ mod tests {
         assert!(loads.poll(policy, true).is_none());
         loads.queue[0].decode = Some(Box::pin(async { Err("done".into()) }));
         assert!(matches!(loads.poll(policy, true).unwrap().0.source, AssetSource::PrimaryModel));
+    }
+
+    #[test]
+    fn worker_panic_reaches_the_task_caller_with_its_payload() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+        struct Marker(u32);
+        let loads = AssetLoads::new().unwrap();
+        let task = loads.executor.spawn(super::compute::<()>(|| {
+            rayon::join(|| panic_any(Marker(42)), || ());
+            Ok(())
+        }));
+        let payload = catch_unwind(AssertUnwindSafe(|| super::future::block_on(task))).unwrap_err();
+        assert_eq!(payload.downcast_ref::<Marker>().unwrap().0, 42);
+
+        // The coordinator must still be able to deliver normal errors.
+        let task = loads.executor.spawn(super::compute::<()>(|| Err(super::VkError::GltfNoScenes)));
+        assert!(matches!(super::future::block_on(task), Err(super::VkError::GltfNoScenes)));
+    }
+
+    #[test]
+    fn coordinator_finishes_model_without_frame_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.gltf");
+        std::fs::write(&path, r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[]}]}"#).unwrap();
+        let loads = AssetLoads::new().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let task = loads.executor.spawn(async move {
+            let model = super::load_model(path, "test", GltfImagePolicy::Fallback).await;
+            send.send(model.map(|model| model.scenes.len())).unwrap();
+        });
+        assert_eq!(receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap(), 1);
+        super::future::block_on(task);
+    }
+
+    #[test]
+    #[ignore = "compares the async loader with sequential import of data/model.glb"]
+    fn compare_staged_model() {
+        use vkengine::model::TextureImage;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/model.glb");
+        let policy = GltfImagePolicy::Fallback;
+        let import = super::GltfImport::from_file(&path).unwrap();
+        let images = import.import_images();
+        let meshes = import.import_meshes().unwrap();
+        let reference = super::ModelData::from_owned_gltf_with_image_policy(import.finish(images, meshes).unwrap(), policy).unwrap();
+        let loads = AssetLoads::new().unwrap();
+        let actual = super::future::block_on(loads.executor.spawn(super::load_model(path, "test", policy))).unwrap();
+        actual.validate().unwrap();
+        assert!(actual.meshes == reference.meshes);
+        assert_eq!(actual.default_scene, reference.default_scene);
+        assert_eq!(actual.images.len(), reference.images.len());
+        for (a, b) in actual.images.iter().zip(&reference.images) {
+            let (TextureImage::Pixels(a), TextureImage::Pixels(b)) = (a, b) else {
+                panic!("expected decoded images")
+            };
+            assert_eq!(a.format, b.format);
+            assert_eq!(a.size, b.size);
+            assert!(a.bytes == b.bytes);
+        }
+        assert_eq!(format!("{:?}", actual.materials), format!("{:?}", reference.materials));
+        assert_eq!(format!("{:?}", actual.textures), format!("{:?}", reference.textures));
+        assert_eq!(format!("{:?}", actual.scenes), format!("{:?}", reference.scenes));
     }
 }

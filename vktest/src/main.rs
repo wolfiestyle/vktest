@@ -174,7 +174,7 @@ fn initialize_renderer<'a>(
     let mut remaining_frames = args.frame_limit;
     let mut background = BackgroundControls::new(args.solid_background);
     let mut should_exit = false;
-    let mut asset_loads = AssetLoads::default();
+    let mut asset_loads = AssetLoads::new()?;
     if let Some(path) = &args.model {
         asset_loads.enqueue(path.clone(), AssetSource::PrimaryModel);
     }

@@ -66,16 +66,8 @@ pub(crate) fn import_meshes(document: &gltf::Document, buffers: &[BufferData], m
             // Preserve primitive order for shared vertex sources and deterministic errors.
             let prims = jobs
                 .into_par_iter()
-                .enumerate()
-                .map(|(primitive, (prim, layout, shared, index_source))| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source, nomad_pbr)
-                    }))
-                    .map_err(|_| ImportError::InvalidPrimitive {
-                        mesh: mesh_id,
-                        primitive,
-                        reason: "mesh import worker panicked".into(),
-                    })?
+                .map(|(prim, layout, shared, index_source)| {
+                    PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source, nomad_pbr)
                 })
                 .collect::<Vec<_>>();
             let mut data = MeshData {

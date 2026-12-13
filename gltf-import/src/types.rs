@@ -35,6 +35,9 @@ pub enum ImportError {
     #[error("Unsupported Uri: {0}")]
     UnsupportedUri(String),
 
+    #[error("glTF import requires one image and mesh result per document entry")]
+    IncompleteImport,
+
     #[error("Missing data blob")]
     MissingBlob,
 

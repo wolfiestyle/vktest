@@ -30,7 +30,17 @@ pub struct GltfData {
     pub lights: Vec<Light>,
 }
 
-impl GltfData {
+/// Validated document and buffers shared by the independent import stages.
+/// Retain the original directory handle until external images have been read.
+pub struct GltfImport {
+    document: Document,
+    directory: Option<ModelDirectory>,
+    buffers: Vec<BufferData>,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+}
+
+impl GltfImport {
     pub fn from_file(path: impl AsRef<Path>) -> ImportResult<Self> {
         let path = path.as_ref();
         if path.file_name().is_none() {
@@ -43,15 +53,10 @@ impl GltfData {
         // The caller selects the model path. Only URIs from the model are confined to its directory.
         let file = File::open(path).map_err(|err| ImportError::Io(err, path.into()))?;
         let gltf = gltf::Gltf::from_reader_without_validation(BufReader::new(file))?;
-        Self::import_gltf(gltf, Some(&directory))
+        Self::parse(gltf, Some(directory))
     }
 
-    pub fn from_memory(bytes: &[u8]) -> ImportResult<Self> {
-        let gltf = gltf::Gltf::from_slice_without_validation(bytes)?;
-        Self::import_gltf(gltf, None)
-    }
-
-    fn import_gltf(gltf: gltf::Gltf, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Self> {
+    fn parse(gltf: gltf::Gltf, directory: Option<ModelDirectory>) -> ImportResult<Self> {
         // gltf-json parses volume materials with the feature enabled, but omits
         // the extension from its required-extension allowlist.
         const EXTRA_SUPPORTED_EXTENSIONS: [&str; 2] = [DRACO_EXTENSION, "KHR_materials_volume"];
@@ -100,29 +105,58 @@ impl GltfData {
             .textures()
             .map(|texture| Texture::from_gltf(texture, image_count))
             .collect::<ImportResult<_>>()?;
-        let buffers = BufferData::import_buffers(&gltf.document, gltf.blob, directory)?;
-        let started = Instant::now();
-        let images = Image::import_images(&gltf.document, &buffers, directory);
-        tracing::info!(images = images.len(), elapsed = ?started.elapsed(), "Imported glTF images");
+        let buffers = BufferData::import_buffers(&gltf.document, gltf.blob, directory.as_ref())?;
         let materials = gltf
             .document
             .materials()
             .map(Material::try_from)
             .collect::<ImportResult<Vec<_>>>()?;
-        let started = Instant::now();
-        let meshes = crate::mesh::import_meshes(&gltf.document, &buffers, &materials)?;
-        tracing::info!(meshes = meshes.len(), elapsed = ?started.elapsed(), "Imported glTF meshes");
-        let nodes = gltf.document.nodes().map(From::from).collect();
-        let scenes = gltf.document.scenes().map(From::from).collect();
-        let cameras = gltf.document.cameras().map(From::from).collect();
-        let lights = gltf
-            .document
-            .lights()
-            .map(|iter| iter.map(From::from).collect())
-            .unwrap_or_default();
-
-        let mut this = Self {
+        Ok(Self {
             document: gltf.document,
+            directory,
+            buffers,
+            materials,
+            textures,
+        })
+    }
+
+    pub fn import_images(&self) -> Vec<Image> {
+        let started = Instant::now();
+        let images = Image::import_images(&self.document, &self.buffers, self.directory.as_ref());
+        tracing::info!(images = images.len(), elapsed = ?started.elapsed(), "Imported glTF images");
+        images
+    }
+
+    pub fn import_meshes(&self) -> ImportResult<Vec<MeshData>> {
+        let started = Instant::now();
+        let meshes = crate::mesh::import_meshes(&self.document, &self.buffers, &self.materials)?;
+        tracing::info!(meshes = meshes.len(), elapsed = ?started.elapsed(), "Imported glTF meshes");
+        Ok(meshes)
+    }
+
+    fn import(self) -> ImportResult<GltfData> {
+        let (images, meshes) = rayon::join(|| self.import_images(), || self.import_meshes());
+        self.finish(images, meshes?)
+    }
+
+    /// Assemble the images and meshes produced by this import in document order.
+    pub fn finish(self, images: Vec<Image>, meshes: Vec<MeshData>) -> ImportResult<GltfData> {
+        if images.len() != self.document.images().len() || meshes.len() != self.document.meshes().len() {
+            return Err(ImportError::IncompleteImport);
+        }
+        let Self {
+            document,
+            buffers,
+            materials,
+            textures,
+            ..
+        } = self;
+        let nodes = document.nodes().map(From::from).collect();
+        let scenes = document.scenes().map(From::from).collect();
+        let cameras = document.cameras().map(From::from).collect();
+        let lights = document.lights().map(|iter| iter.map(From::from).collect()).unwrap_or_default();
+        let mut this = GltfData {
+            document,
             buffers,
             images,
             meshes,
@@ -140,6 +174,17 @@ impl GltfData {
         this.set_srgb_images();
 
         Ok(this)
+    }
+}
+
+impl GltfData {
+    pub fn from_file(path: impl AsRef<Path>) -> ImportResult<Self> {
+        GltfImport::from_file(path)?.import()
+    }
+
+    pub fn from_memory(bytes: &[u8]) -> ImportResult<Self> {
+        let gltf = gltf::Gltf::from_slice_without_validation(bytes)?;
+        GltfImport::parse(gltf, None)?.import()
     }
 
     /// Check root and child references and reject cycles in the node graph.
@@ -313,7 +358,7 @@ pub struct BufferData {
 }
 
 impl BufferData {
-    fn import_buffers(document: &Document, mut blob: Option<Vec<u8>>, directory: Option<&ModelDirectory<'_>>) -> ImportResult<Vec<Self>> {
+    fn import_buffers(document: &Document, mut blob: Option<Vec<u8>>, directory: Option<&ModelDirectory>) -> ImportResult<Vec<Self>> {
         use gltf::buffer::Source;
 
         document
@@ -362,7 +407,7 @@ pub struct Image {
 }
 
 impl Image {
-    fn import_images(document: &Document, buffers: &[BufferData], directory: Option<&ModelDirectory<'_>>) -> Vec<Self> {
+    fn import_images(document: &Document, buffers: &[BufferData], directory: Option<&ModelDirectory>) -> Vec<Self> {
         use rayon::prelude::*;
         document
             .images()
@@ -391,7 +436,7 @@ pub enum ImageData {
 }
 
 impl ImageData {
-    fn load(image_src: &gltf::image::Image, buffers: &[BufferData], directory: Option<&ModelDirectory<'_>>) -> (Self, Option<String>) {
+    fn load(image_src: &gltf::image::Image, buffers: &[BufferData], directory: Option<&ModelDirectory>) -> (Self, Option<String>) {
         use gltf::image::Source;
 
         match image_src.source() {

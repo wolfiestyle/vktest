@@ -8,6 +8,8 @@ edition = "2024"
 gpu-markers = ["vkengine/gpu-markers"]
 
 [dependencies]
+async-executor = "1.13"
+futures-lite = "2.6"
 rayon = { workspace = true }
 futures-channel = "0.3"
 anstream = { workspace = true }
