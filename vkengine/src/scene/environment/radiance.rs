@@ -1,8 +1,8 @@
 use image::codecs::hdr::HdrDecoder;
 use image::error::DecodingError;
 use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageResult, Rgb32FImage};
+use rayon::prelude::*;
 use std::io::{Read, Seek};
-use std::thread;
 use std::time::Instant;
 
 fn decoder(mut reader: impl Read) -> ImageResult<HdrDecoder<impl Read>> {
@@ -24,7 +24,7 @@ fn invalid(message: &'static str) -> ImageError {
     ImageError::Decoding(DecodingError::new(ImageFormat::Hdr.into(), message))
 }
 
-pub(super) fn decode(mut reader: impl Read + Seek) -> ImageResult<DynamicImage> {
+pub(super) fn decode(mut reader: impl Read + Seek, worker_limit: usize) -> ImageResult<DynamicImage> {
     let header = decoder(&mut reader)?;
     let (width, height) = header.dimensions();
     if !(8..=32767).contains(&width) || height == 0 {
@@ -48,7 +48,7 @@ pub(super) fn decode(mut reader: impl Read + Seek) -> ImageResult<DynamicImage> 
     let index_time = start_index.elapsed();
     let start_decode = Instant::now();
     // Keep small images on the calling thread and leave cores for concurrent asset loads.
-    let max_workers = thread::available_parallelism().map_or(1, usize::from).min(8);
+    let max_workers = rayon::current_num_threads().min(8).min(worker_limit);
     let workers = max_workers.min((w * h).div_ceil(256 * 1024));
     let batch = h.div_ceil(workers);
     let image = expand(&rows, w, batch)?;
@@ -139,16 +139,9 @@ fn expand(rows: &[&[u8]], width: usize, batch: usize) -> ImageResult<Rgb32FImage
             }
         }
     };
-    thread::scope(|scope| -> ImageResult<()> {
-        let mut jobs = rows.chunks(batch).zip(pixels.chunks_mut(batch * width));
-        let (first, dest) = jobs.next().unwrap();
-        for (src, dst) in jobs {
-            let decode_rows = &decode_rows;
-            thread::Builder::new().spawn_scoped(scope, move || decode_rows(src, dst))?;
-        }
-        decode_rows(first, dest);
-        Ok(())
-    })?;
+    rows.par_chunks(batch)
+        .zip(pixels.par_chunks_mut(batch * width))
+        .for_each(|(src, dst)| decode_rows(src, dst));
     Rgb32FImage::from_raw(width as u32, rows.len() as u32, output).ok_or_else(|| invalid("invalid HDR dimensions"))
 }
 

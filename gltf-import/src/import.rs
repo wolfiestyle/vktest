@@ -363,23 +363,21 @@ pub struct Image {
 
 impl Image {
     fn import_images(document: &Document, buffers: &[BufferData], directory: Option<&ModelDirectory<'_>>) -> Vec<Self> {
-        std::thread::scope(|scope| {
-            let threads: Vec<_> = document
-                .images()
-                .map(|image_src| {
-                    scope.spawn(move || {
-                        let (data, mime_type) = ImageData::load(&image_src, buffers, directory);
-                        Image {
-                            data,
-                            mime_type,
-                            srgb: false,
-                            name: image_src.name().map(str::to_string),
-                        }
-                    })
-                })
-                .collect();
-            threads.into_iter().map(|jh| jh.join().unwrap()).collect()
-        })
+        use rayon::prelude::*;
+        document
+            .images()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|image_src| {
+                let (data, mime_type) = ImageData::load(&image_src, buffers, directory);
+                Image {
+                    data,
+                    mime_type,
+                    srgb: false,
+                    name: image_src.name().map(str::to_string),
+                }
+            })
+            .collect()
     }
 }
 

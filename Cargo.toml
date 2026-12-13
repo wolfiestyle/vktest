@@ -9,6 +9,7 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
+rayon = "1.12"
 anstream = "1.0.0"
 anstyle = "1.0.14"
 ash = "0.38.0"

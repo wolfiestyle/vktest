@@ -51,7 +51,7 @@ fn compare(bytes: &[u8], direct_first: bool) -> (Duration, Duration) {
     let decode = |direct| {
         let start = Instant::now();
         let image = if direct {
-            ExrImage::decode(Cursor::new(bytes))
+            ExrImage::decode(Cursor::new(bytes), usize::MAX)
         } else {
             ExrImage::decode_generic(Reader::read_from_buffered(Cursor::new(bytes), false).unwrap())
         }
@@ -94,7 +94,7 @@ fn direct_blocks_match_generic_decoder() {
 fn truncated_block_is_a_decode_error() {
     let mut bytes = fixture(Vec2(134, 67), Encoding::SMALL_LOSSLESS, true, true);
     bytes.truncate(bytes.len() - 8);
-    assert!(ExrImage::decode(Cursor::new(bytes)).is_err());
+    assert!(ExrImage::decode(Cursor::new(bytes), usize::MAX).is_err());
 }
 
 #[test]

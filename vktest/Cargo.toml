@@ -8,6 +8,8 @@ edition = "2024"
 gpu-markers = ["vkengine/gpu-markers"]
 
 [dependencies]
+rayon = { workspace = true }
+futures-channel = "0.3"
 anstream = { workspace = true }
 anstyle = { workspace = true }
 vkengine = { path = "../vkengine", features = ["winit", "gltf"] }

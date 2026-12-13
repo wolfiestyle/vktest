@@ -24,7 +24,7 @@ fn all_exponents_and_packet_boundaries_match_original() {
             data.extend(128..=255u8);
         }
         let expected = legacy(Cursor::new(&data)).unwrap();
-        assert_same(&decode(Cursor::new(&data)).unwrap(), &expected);
+        assert_same(&decode(Cursor::new(&data), 4).unwrap(), &expected);
         // Exercise multiple workers and a short final batch even on single-core CI.
         let mut payload = data.as_slice();
         let (w, h) = decoder(&mut payload).unwrap().dimensions();
@@ -39,7 +39,7 @@ fn legacy_pixels_after_modern_scanline_restart_the_decoder() {
     let mut data = b"#?RADIANCE\n\n-Y 2 +X 8\n".to_vec();
     data.extend_from_slice(&[2, 2, 0, 8, 136, 10, 136, 20, 136, 30, 136, 128]);
     data.extend_from_slice(&[128, 64, 32, 130, 1, 1, 1, 7]);
-    assert_same(&decode(Cursor::new(&data)).unwrap(), &legacy(Cursor::new(&data)).unwrap());
+    assert_same(&decode(Cursor::new(&data), 4).unwrap(), &legacy(Cursor::new(&data)).unwrap());
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn rejects_bad_width_empty_overlong_and_truncated_runs() {
     ] {
         let mut data = b"#?RADIANCE\n\n-Y 1 +X 8\n".to_vec();
         data.extend_from_slice(row);
-        assert!(decode(Cursor::new(data)).is_err());
+        assert!(decode(Cursor::new(data), 4).is_err());
     }
 }
 
@@ -82,7 +82,7 @@ fn profile_hdr() {
             let cursor = Cursor::new(&bytes);
             let start = Instant::now();
             let image = if direct {
-                decode(cursor)
+                decode(cursor, usize::MAX)
             } else {
                 DynamicImage::from_decoder(decoder(cursor).unwrap())
             }

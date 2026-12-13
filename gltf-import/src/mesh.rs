@@ -24,72 +24,70 @@ pub(crate) fn import_meshes(document: &gltf::Document, buffers: &[BufferData], m
         .as_deref()
         .and_then(|generator| generator.split_whitespace().next())
         .is_some_and(|name| name.eq_ignore_ascii_case("nomad"));
-    let meshes = std::thread::scope(|scope| {
-        let threads: Vec<_> = document
-            .meshes()
-            .map(|mesh| {
-                let mesh_id = mesh.index();
-                let mut vertex_sources = HashMap::new();
-                let mut index_sources = HashMap::new();
-                mesh.primitives()
-                    .map(|prim| {
-                        let layout = PrimitiveUvLayout::new(&prim, materials);
-                        let shared = layout
-                            .as_ref()
-                            .ok()
-                            .and_then(|layout| VertexSource::new(&prim, layout, nomad_pbr))
-                            .and_then(|source| match vertex_sources.entry(source) {
-                                Entry::Occupied(entry) => Some(*entry.get()),
-                                Entry::Vacant(entry) => {
-                                    entry.insert(prim.index());
-                                    None
-                                }
-                            });
-                        let index_source = IndexSource::key(&prim).map(|key| {
-                            index_sources
-                                .entry(key)
-                                .or_insert_with(|| IndexSource {
-                                    primitive: prim.index(),
-                                    data: Arc::new(OnceLock::new()),
-                                })
-                                .clone()
+    use rayon::prelude::*;
+    let meshes = document
+        .meshes()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|mesh| {
+            let mesh_id = mesh.index();
+            let mut vertex_sources = HashMap::new();
+            let mut index_sources = HashMap::new();
+            let jobs = mesh
+                .primitives()
+                .map(|prim| {
+                    let layout = PrimitiveUvLayout::new(&prim, materials);
+                    let shared = layout
+                        .as_ref()
+                        .ok()
+                        .and_then(|layout| VertexSource::new(&prim, layout, nomad_pbr))
+                        .and_then(|source| match vertex_sources.entry(source) {
+                            Entry::Occupied(entry) => Some(*entry.get()),
+                            Entry::Vacant(entry) => {
+                                entry.insert(prim.index());
+                                None
+                            }
                         });
-                        scope.spawn(move || {
-                            PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source, nomad_pbr)
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        threads
-            .into_iter()
-            .zip(document.meshes())
-            .map(|(prim_jhs, mesh)| {
-                // Join every worker even when a primitive failed, so a later
-                // worker panic cannot escape through the thread scope.
-                let prims: Vec<_> = prim_jhs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(primitive, jh)| {
-                        jh.join().map_err(|_| ImportError::InvalidPrimitive {
-                            mesh: mesh.index(),
-                            primitive,
-                            reason: "mesh import worker panicked".into(),
-                        })?
-                    })
-                    .collect();
-                let mut data = MeshData {
-                    name: mesh.name().map(str::to_string),
-                    ..Default::default()
-                };
-                for (primitive, primdata) in prims.into_iter().enumerate() {
-                    append_primitive(&mut data, primdata?, mesh.index(), primitive)?;
-                }
-                Ok(data)
-            })
-            .collect::<Vec<_>>()
-    });
+                    let index_source = IndexSource::key(&prim).map(|key| {
+                        index_sources
+                            .entry(key)
+                            .or_insert_with(|| IndexSource {
+                                primitive: prim.index(),
+                                data: Arc::new(OnceLock::new()),
+                            })
+                            .clone()
+                    });
+                    (prim, layout, shared, index_source)
+                })
+                .collect::<Vec<_>>();
+            // Release the lookup table's references before append_primitive
+            // takes ownership of the prepared indices.
+            drop(index_sources);
+            // Preserve primitive order for shared vertex sources and deterministic errors.
+            let prims = jobs
+                .into_par_iter()
+                .enumerate()
+                .map(|(primitive, (prim, layout, shared, index_source))| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        PrimData::read_primitive(document, buffers, mesh_id, prim, layout, shared, index_source, nomad_pbr)
+                    }))
+                    .map_err(|_| ImportError::InvalidPrimitive {
+                        mesh: mesh_id,
+                        primitive,
+                        reason: "mesh import worker panicked".into(),
+                    })?
+                })
+                .collect::<Vec<_>>();
+            let mut data = MeshData {
+                name: mesh.name().map(str::to_string),
+                ..Default::default()
+            };
+            for (primitive, primdata) in prims.into_iter().enumerate() {
+                append_primitive(&mut data, primdata?, mesh.index(), primitive)?;
+            }
+            Ok(data)
+        })
+        .collect::<Vec<_>>();
     meshes.into_iter().collect()
 }
 

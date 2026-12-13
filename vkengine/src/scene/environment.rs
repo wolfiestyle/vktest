@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
-use exr::block::reader::{ChunksReader, Reader};
+use exr::block::reader::Reader;
 use exr::meta::attribute::{Chromaticities, EnvironmentMap, SampleType};
 use exr::prelude::{ReadChannels, ReadLayers, RgbaChannels, Sample, Vec2, f16, read};
 use glam::{UVec2, Vec4};
@@ -48,14 +48,25 @@ enum ExrPixels {
 impl EnvironmentData {
     /// Decode an environment file. OpenEXR retains its native sample precision and Radiance HDR decodes to linear RGB32F.
     pub fn from_file(path: impl AsRef<Path>) -> VulkanResult<Self> {
+        Self::from_file_with_worker_limit(path, usize::MAX)
+    }
+
+    /// Limit parallel EXR block and HDR scanline decoding when sharing the pool
+    /// with other asset loads. A limit of zero requests one worker.
+    pub fn from_file_with_worker_limit(path: impl AsRef<Path>, workers: usize) -> VulkanResult<Self> {
         let started = Instant::now();
+        let workers = workers.max(1);
         let path = path.as_ref();
         let extension = path.extension().unwrap_or_default();
         let open = || File::open(path).map(BufReader::new).map_err(image::ImageError::IoError);
         let result = if extension.eq_ignore_ascii_case("exr") {
-            open().and_then(ExrImage::decode).map(EnvironmentPixels::Exr)
+            open()
+                .and_then(|reader| ExrImage::decode(reader, workers))
+                .map(EnvironmentPixels::Exr)
         } else if extension.eq_ignore_ascii_case("hdr") {
-            open().and_then(radiance::decode).map(EnvironmentPixels::Image)
+            open()
+                .and_then(|reader| radiance::decode(reader, workers))
+                .map(EnvironmentPixels::Image)
         } else {
             image::open(path).map(EnvironmentPixels::Image)
         };
@@ -79,7 +90,7 @@ impl EnvironmentData {
 }
 
 impl ExrImage {
-    fn decode(reader: impl BufRead + Seek) -> image::ImageResult<Self> {
+    fn decode(reader: impl BufRead + Seek + Send, worker_limit: usize) -> image::ImageResult<Self> {
         let chunks = Reader::read_from_buffered(reader, false).map_err(decode_error)?;
         let Some((sample, alpha)) = Self::block_layout(chunks.headers()) else {
             tracing::debug!("Using generic OpenEXR channel reader");
@@ -91,16 +102,34 @@ impl ExrImage {
         let mut image = PackedExr::with_size(header.layer_size, sample == SampleType::F16)?;
         let size = image.size;
         let started = Instant::now();
+        use rayon::prelude::*;
+        // exr's parallel reader creates a private pool. Stream chunks through the
+        // current pool and serialize writes since malformed blocks can overlap.
+        let metadata = chunks.meta_data().clone();
+        let pixels = std::sync::Mutex::new(&mut image.pixels);
         // Like largest_resolution_level(), only consume level zero for tiled files.
-        chunks
+        let chunks = chunks
             .filter_chunks(false, |_, _, block| block.level == Vec2(0, 0))
-            .map_err(decode_error)?
-            .decompress_parallel(false, |_, block| match &mut image.pixels {
-                ExrPixels::Half(pixels) => pack_block(pixels, size, &block, alpha, f16::ONE.to_bits()),
-                ExrPixels::Float(pixels) => pack_block(pixels, size, &block, alpha, 1.0),
+            .map_err(decode_error)?;
+        // Limit simultaneous block buffers and leave workers for model imports.
+        let workers = chunks.len().min(rayon::current_num_threads().min(worker_limit));
+        let chunks = std::sync::Mutex::new(chunks);
+        (0..workers)
+            .into_par_iter()
+            .try_for_each(|_| -> exr::error::UnitResult {
+                loop {
+                    let Some(chunk) = chunks.lock().unwrap().next() else {
+                        return Ok(());
+                    };
+                    let block = exr::block::UncompressedBlock::decompress_chunk(chunk?, &metadata, false)?;
+                    match &mut **pixels.lock().unwrap() {
+                        ExrPixels::Half(pixels) => pack_block(pixels, size, &block, alpha, f16::ONE.to_bits()),
+                        ExrPixels::Float(pixels) => pack_block(pixels, size, &block, alpha, 1.0),
+                    }?;
+                }
             })
             .map_err(decode_error)?;
-        tracing::debug!(?size, ?sample, alpha, elapsed = ?started.elapsed(), "Decoded OpenEXR blocks");
+        tracing::debug!(?size, ?sample, alpha, workers, elapsed = ?started.elapsed(), "Decoded OpenEXR blocks");
         Self::from_pixels(image, projection, chromaticities)
     }
 
@@ -141,6 +170,7 @@ impl ExrImage {
             )
             .first_valid_layer()
             .all_attributes()
+            .non_parallel()
             .from_chunks(chunks)
             .map_err(decode_error)?;
         let image = decoded.layer_data.channel_data.pixels?;
@@ -375,7 +405,7 @@ mod tests {
         for signature in ["#?RADIANCE", "#?RGBE"] {
             let mut encoded = format!("{signature}\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n").into_bytes();
             encoded.extend_from_slice(&[128, 8, 1, 133, 0, 0, 0, 0]);
-            let image::DynamicImage::ImageRgb32F(pixels) = radiance::decode(Cursor::new(encoded)).unwrap() else {
+            let image::DynamicImage::ImageRgb32F(pixels) = radiance::decode(Cursor::new(encoded), 4).unwrap() else {
                 panic!("expected linear RGB32F pixels");
             };
             assert_eq!(pixels.dimensions(), (2, 1));
@@ -387,7 +417,7 @@ mod tests {
     fn rejects_invalid_and_unsupported_radiance_headers() {
         for (signature, format) in [("#?INVALID", "32-bit_rle_rgbe"), ("#?RGBE", "32-bit_rle_xyze")] {
             let encoded = format!("{signature}\nFORMAT={format}\n\n-Y 1 +X 1\n\0\0\0\0");
-            assert!(radiance::decode(Cursor::new(encoded)).is_err());
+            assert!(radiance::decode(Cursor::new(encoded), 4).is_err());
         }
     }
 
@@ -404,7 +434,7 @@ mod tests {
         source.write().to_buffered(&mut encoded).unwrap();
         encoded.set_position(0);
 
-        let exr = ExrImage::decode(encoded).unwrap();
+        let exr = ExrImage::decode(encoded, 4).unwrap();
         assert_eq!(exr.image.size, UVec2::new(2, 1));
         assert_eq!(exr.projection, Some(EnvironmentMap::LatitudeLongitude));
         let ExrPixels::Half(pixels) = exr.image.pixels else {
@@ -423,7 +453,7 @@ mod tests {
 
         let reader = Reader::read_from_buffered(Cursor::new(encoded.get_ref()), false).unwrap();
         assert!(ExrImage::block_layout(reader.headers()).is_none());
-        let exr = ExrImage::decode(encoded).unwrap();
+        let exr = ExrImage::decode(encoded, 4).unwrap();
         let ExrPixels::Float(pixels) = exr.image.pixels else {
             panic!("expected FLOAT pixels");
         };
@@ -446,7 +476,7 @@ mod tests {
         source.write().to_buffered(&mut encoded).unwrap();
         encoded.set_position(0);
 
-        let exr = ExrImage::decode(encoded).unwrap();
+        let exr = ExrImage::decode(encoded, 4).unwrap();
         assert_eq!(exr.projection, Some(EnvironmentMap::Cube));
         assert_eq!(exr.image.size, UVec2::new(2, 12));
         let ExrPixels::Half(faces) = exr.image.pixels.into_cube_faces(2, 2).unwrap() else {
@@ -485,7 +515,7 @@ mod tests {
             let mut encoded = Cursor::new(Vec::new());
             source.write().to_buffered(&mut encoded).unwrap();
             encoded.set_position(0);
-            match ExrImage::decode(encoded) {
+            match ExrImage::decode(encoded, 4) {
                 Ok(exr) => assert!(exr.projection.is_none() && projection.is_none()),
                 Err(err) => assert!(!error.is_empty() && err.to_string().contains(error), "{err}"),
             }

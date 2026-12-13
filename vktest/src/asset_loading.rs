@@ -1,8 +1,10 @@
+use futures_channel::oneshot;
 use glam::Vec3;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::thread::{self, JoinHandle};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 use vkengine::gltf::GltfImagePolicy;
 use vkengine::gltf::import::GltfData;
@@ -13,7 +15,7 @@ use vkengine::{VkError, VulkanResult};
 // Count decoded models waiting for upload against the limit as well.
 const MAX_STARTUP_MODEL_DECODES: usize = 2;
 
-type DecodeWorker = JoinHandle<VulkanResult<DecodedAsset>>;
+type DecodeTask = Pin<Box<dyn Future<Output = AssetResult>>>;
 type AssetResult = Result<DecodedAsset, Box<dyn Error>>;
 
 #[derive(Default)]
@@ -24,7 +26,7 @@ pub(crate) struct AssetLoads {
 
 struct AssetLoad {
     request: AssetRequest,
-    decode: Option<Result<DecodeWorker, Box<dyn Error>>>,
+    decode: Option<DecodeTask>,
 }
 
 pub(crate) struct AssetRequest {
@@ -95,7 +97,7 @@ impl AssetLoads {
             if startup {
                 self.start_startup_decodes(image_policy);
             } else {
-                self.queue.front_mut().unwrap().start_decode(image_policy);
+                self.queue.front_mut().unwrap().start_decode(image_policy, usize::MAX);
             }
             self.indicator = if show_indicator {
                 LoadingIndicator::Pending
@@ -107,65 +109,96 @@ impl AssetLoads {
             };
         }
 
-        let decode = self.queue.front()?.decode.as_ref()?;
-        // Apply results in request order, after a frame has shown the indicator.
-        if decode
-            .as_ref()
-            .is_ok_and(|worker| self.indicator != LoadingIndicator::Presented || !worker.is_finished())
-        {
+        if self.indicator != LoadingIndicator::Presented {
             return None;
         }
-        let load = self.queue.pop_front().unwrap();
-        self.indicator = LoadingIndicator::Idle;
-        let result = load.decode.unwrap().and_then(|worker| match worker.join() {
-            Ok(result) => result.map_err(Into::into),
-            Err(_) => Err("The asset loader stopped unexpectedly.".into()),
-        });
+        // The event loop polls every frame while loading, so no separate executor
+        // or wake-up thread is needed. Only poll tasks eligible for integration.
+        // The primary model replaces the scene; placements depend on it and must
+        // retain their order. A startup environment has no such dependency.
+        let mut cx = Context::from_waker(Waker::noop());
+        let (index, result) = self.queue.iter_mut().enumerate().find_map(|(index, load)| {
+            if index != 0 && !matches!(load.request.source, AssetSource::Skybox) {
+                return None;
+            }
+            match load.decode.as_mut()?.as_mut().poll(&mut cx) {
+                Poll::Ready(result) => Some((index, result)),
+                Poll::Pending => None,
+            }
+        })?;
+        let load = self.queue.remove(index)?;
+        if index == 0 {
+            self.indicator = LoadingIndicator::Idle;
+        }
         Some((load.request, result))
     }
 
     fn start_startup_decodes(&mut self, image_policy: GltfImagePolicy) {
-        let startup = self.queue.iter_mut().take_while(|load| load.request.source.is_startup());
-        for load in startup
-            .filter(|load| !matches!(load.request.source, AssetSource::Skybox))
-            .take(MAX_STARTUP_MODEL_DECODES)
-        {
-            load.start_decode(image_policy);
-        }
+        // Keep the environment from monopolizing the pool during large PNG imports.
+        let concurrent = self
+            .queue
+            .iter()
+            .any(|load| matches!(load.request.source, AssetSource::PrimaryModel | AssetSource::Placement(_)));
         // The skybox can decode while any number of placements are still queued.
         if let Some(skybox) = self
             .queue
             .iter_mut()
             .find(|load| matches!(load.request.source, AssetSource::Skybox))
         {
-            skybox.start_decode(image_policy);
+            skybox.start_decode(image_policy, if concurrent { 4 } else { usize::MAX });
+        }
+        let startup = self.queue.iter_mut().take_while(|load| load.request.source.is_startup());
+        for load in startup
+            .filter(|load| !matches!(load.request.source, AssetSource::Skybox))
+            .take(MAX_STARTUP_MODEL_DECODES)
+        {
+            load.start_decode(image_policy, usize::MAX);
         }
     }
 }
 
 impl AssetLoad {
-    fn start_decode(&mut self, image_policy: GltfImagePolicy) {
-        self.decode.get_or_insert_with(|| self.request.spawn_worker(image_policy));
+    fn start_decode(&mut self, image_policy: GltfImagePolicy, environment_limit: usize) {
+        self.decode
+            .get_or_insert_with(|| self.request.start_decode(image_policy, environment_limit));
     }
 }
 
 impl AssetRequest {
-    fn spawn_worker(&self, image_policy: GltfImagePolicy) -> Result<DecodeWorker, Box<dyn Error>> {
+    fn start_decode(&self, image_policy: GltfImagePolicy, environment_limit: usize) -> DecodeTask {
         let kind = match self.source {
             AssetSource::PrimaryModel => AssetKind::Model("primary"),
             AssetSource::Placement(_) => AssetKind::Model("placement"),
             AssetSource::Skybox => AssetKind::Environment,
-            AssetSource::Interactive => AssetKind::from_path(&self.path).ok_or("Choose a .gltf, .glb, .exr, or .hdr file.")?,
+            AssetSource::Interactive => match AssetKind::from_path(&self.path) {
+                Some(kind) => kind,
+                None => return Box::pin(async { Err("Choose a .gltf, .glb, .exr, or .hdr file.".into()) }),
+            },
         };
         let path = self.path.clone();
-        thread::Builder::new()
-            .name("asset loader".to_owned())
-            .spawn(move || match kind {
-                AssetKind::Model(role) => load_model(&path, role, image_policy).map(DecodedAsset::Model),
-                AssetKind::Environment => EnvironmentData::from_file(&path).map(DecodedAsset::Environment),
-            })
-            .map_err(|error| format!("Could not start the asset loader. {error}").into())
+        decode_task(move || match kind {
+            AssetKind::Model(role) => load_model(&path, role, image_policy).map(DecodedAsset::Model),
+            AssetKind::Environment => EnvironmentData::from_file_with_worker_limit(&path, environment_limit).map(DecodedAsset::Environment),
+        })
     }
+}
+
+// Start eagerly so later placements can decode before earlier ones are applied.
+fn decode_task(work: impl FnOnce() -> VulkanResult<DecodedAsset> + Send + std::panic::UnwindSafe + 'static) -> DecodeTask {
+    let (send, receive) = oneshot::channel();
+    rayon::spawn(move || {
+        // A panic must only cancel this request, never abort the pool.
+        let result = std::panic::catch_unwind(work);
+        if let Ok(result) = result {
+            let _ = send.send(result);
+        }
+    });
+    Box::pin(async move {
+        receive
+            .await
+            .map_err(|_| "The asset loader stopped unexpectedly.")?
+            .map_err(Into::into)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -237,11 +270,6 @@ mod tests {
             loads.enqueue(invalid_model.clone(), AssetSource::PrimaryModel);
             assert!(loads.startup_pending());
             assert!(loads.poll(policy, show_indicator).is_none());
-            let worker = loads.queue.front().unwrap().decode.as_ref().unwrap().as_ref().unwrap();
-            while !worker.is_finished() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            assert!(loads.poll(policy, show_indicator).is_none());
             if show_indicator {
                 loads.frame_presented();
                 assert!(loads.poll(policy, show_indicator).is_none());
@@ -249,7 +277,14 @@ mod tests {
                 assert!(loads.poll(policy, show_indicator).is_none());
             }
             loads.frame_presented();
-            let (request, result) = loads.poll(policy, show_indicator).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let (request, result) = loop {
+                if let Some(done) = loads.poll(policy, show_indicator) {
+                    break done;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            };
             assert_eq!(request.path, invalid_model);
             assert!(result.is_err());
             assert!(loads.loading_path().is_none());
@@ -271,21 +306,44 @@ mod tests {
 
         let policy = GltfImagePolicy::Fallback;
         assert!(loads.poll(policy, false).is_none());
-        assert!(matches!(loads.queue[0].decode, Some(Ok(_))));
-        assert!(matches!(loads.queue[1].decode, Some(Ok(_))));
+        assert!(loads.queue[0].decode.is_some());
+        assert!(loads.queue[1].decode.is_some());
         assert!(loads.queue[2].decode.is_none());
-        assert!(matches!(loads.queue[3].decode, Some(Ok(_))));
+        assert!(loads.queue[3].decode.is_some());
         assert!(loads.queue[4].decode.is_none());
 
-        let worker = loads.queue[0].decode.as_ref().unwrap().as_ref().unwrap();
-        while !worker.is_finished() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        loads.queue[0].decode = Some(Box::pin(async { Err("primary".into()) }));
         loads.frame_presented();
         let (request, _) = loads.poll(policy, false).unwrap();
         assert_eq!(request.path, primary);
         assert!(loads.poll(policy, false).is_none());
-        assert!(matches!(loads.queue[1].decode, Some(Ok(_))));
+        assert!(loads.queue[1].decode.is_some());
         assert!(loads.queue[3].decode.is_none());
+    }
+
+    #[test]
+    fn only_the_skybox_can_bypass_a_pending_primary() {
+        let mut loads = AssetLoads::default();
+        for source in [
+            AssetSource::PrimaryModel,
+            AssetSource::Placement(glam::Vec3::ZERO),
+            AssetSource::Skybox,
+            AssetSource::Interactive,
+        ] {
+            loads.enqueue("test".into(), source);
+            loads.queue.back_mut().unwrap().decode = Some(Box::pin(async { Err("ready".into()) }));
+        }
+        loads.queue[0].decode = Some(Box::pin(std::future::pending()));
+        let policy = GltfImagePolicy::Fallback;
+        assert!(loads.poll(policy, true).is_none());
+        loads.indicator_built();
+        assert!(loads.poll(policy, true).is_none());
+        loads.frame_presented();
+        let (request, _) = loads.poll(policy, true).unwrap();
+        assert!(matches!(request.source, AssetSource::Skybox));
+        assert!(loads.startup_pending());
+        assert!(loads.poll(policy, true).is_none());
+        loads.queue[0].decode = Some(Box::pin(async { Err("done".into()) }));
+        assert!(matches!(loads.poll(policy, true).unwrap().0.source, AssetSource::PrimaryModel));
     }
 }
