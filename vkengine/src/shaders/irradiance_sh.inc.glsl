@@ -39,7 +39,7 @@ void irradiancePolynomial(vec3 n, out float basis[SH_L4_COUNT]) {
 
 vec3 evaluateIrradianceSH(sampler2D coefficients, vec3 n) {
     // Each stored sky coefficient includes the basis normalization for reconstruction.
-    // The last two texels contain hotspot energy and direction. Energy is zero when no hotspot was extracted.
+    // The last two texels contain hotspot energy, mean direction, and horizon width.
     float basis[SH_L4_COUNT];
     irradiancePolynomial(n, basis);
     vec3 diffuse = vec3(0.0);
@@ -47,6 +47,13 @@ vec3 evaluateIrradianceSH(sampler2D coefficients, vec3 n) {
         diffuse += texelFetch(coefficients, ivec2(i, 0), 0).rgb * basis[i];
     }
     vec3 energy = texelFetch(coefficients, ivec2(shCoefficientCount, 0), 0).rgb;
-    vec3 direction = texelFetch(coefficients, ivec2(shCoefficientCount + 1, 0), 0).rgb;
-    return max(diffuse, vec3(0.0)) + energy * max(dot(n, direction), 0.0);
+    vec4 hotspot = texelFetch(coefficients, ivec2(shCoefficientCount + 1, 0), 0);
+    float cosine = dot(n, hotspot.xyz);
+    float hotspotDiffuse = max(cosine, 0.0);
+    if (abs(cosine) < hotspot.w) {
+        // Approximate the partially visible solar disc, matching the value and slope at both ends.
+        float t = 0.5 * (1.0 + cosine / hotspot.w);
+        hotspotDiffuse = hotspot.w * t * t;
+    }
+    return max(diffuse, vec3(0.0)) + energy * hotspotDiffuse;
 }

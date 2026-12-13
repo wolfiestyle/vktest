@@ -9,11 +9,11 @@ layout(binding = 2, rgba32f) uniform writeonly image2D coefficients;
 layout(push_constant) uniform BakeParams {
     uint groupsPerLayer;
     uint projection;
-    uint reduce;
+    uint pass;
 };
 
 shared vec4 scratch[32][SH_L4_COUNT + 2];
-const float hotspotThreshold = 65504.0;
+const vec3 luminanceWeights = vec3(0.2126, 0.7152, 0.0722);
 
 void reduceScratch(uint lane, int terms) {
     barrier();
@@ -59,7 +59,50 @@ vec3 sampleDirection(uvec3 texel, uvec2 size, out float weight) {
                    : vec3(cos(phi) * sine, cos(theta), sin(phi) * sine);
 }
 
-void projectTile(uint lane, uvec2 sourceSize, uint partialCount) {
+uvec2 projectionSize(uvec2 sourceSize) {
+    // Subdivide small cube faces to integrate the higher bands accurately.
+    return projection == 0 ? sourceSize * max(uvec2(1), (31u + sourceSize) / sourceSize) : sourceSize;
+}
+
+vec3 sampleRadiance(uvec3 texel, uvec2 size, uvec2 sourceSize) {
+    uvec2 sourceXY = texel.xy * sourceSize / size;
+    return texelFetch(sourceImage, ivec3(sourceXY, texel.z), 0).rgb;
+}
+
+void measureLuminance(uint lane, uvec2 sourceSize, uint partialCount) {
+    uvec2 size = projectionSize(sourceSize);
+    uint step = groupsPerLayer * gl_WorkGroupSize.x;
+    vec2 total = vec2(0.0);
+    for (uint index = gl_GlobalInvocationID.x; index < size.x * size.y; index += step) {
+        uvec3 texel = uvec3(index % size.x, index / size.x, gl_WorkGroupID.z);
+        float weight;
+        sampleDirection(texel, size, weight);
+        float luminance = max(dot(sampleRadiance(texel, size, sourceSize), luminanceWeights), 0.0);
+        total += vec2(luminance, 1.0) * weight;
+    }
+    scratch[lane][0] = vec4(total, 0.0, 0.0);
+    reduceScratch(lane, 1);
+    if (lane == 0) {
+        uint tile = gl_WorkGroupID.z * groupsPerLayer + gl_WorkGroupID.x;
+        sums[tile * partialCount] = scratch[0][0];
+    }
+}
+
+void reduceLuminance(uint lane, uint tileCount, uint partialCount) {
+    vec4 total = vec4(0.0);
+    for (uint tile = lane; tile < tileCount; tile += gl_WorkGroupSize.x) {
+        total += sums[tile * partialCount];
+    }
+    scratch[lane][0] = total;
+    reduceScratch(lane, 1);
+    if (lane == 0) {
+        // Compare the source to its solid-angle-weighted average so exposure does not affect detection.
+        vec2 integrated = scratch[0][0].xy;
+        sums[tileCount * partialCount] = vec4(4.0 * integrated.x / integrated.y, 0.0, 0.0, 0.0);
+    }
+}
+
+void projectTile(uint lane, uvec3 sourceSize, uint partialCount) {
     const int count = shCoefficientCount;
     vec3 skySH[SH_L4_COUNT];
     vec3 excessSH[SH_L4_COUNT];
@@ -69,27 +112,28 @@ void projectTile(uint lane, uvec2 sourceSize, uint partialCount) {
         skySH[i] = vec3(0.0);
         excessSH[i] = vec3(0.0);
     }
-    // Subdivide very small cube faces so a constant one-texel cube also integrates the higher bands accurately.
-    uvec2 size = projection == 0 ? sourceSize * max(uvec2(1), (31u + sourceSize) / sourceSize) : sourceSize;
+    float hotspotThreshold = sums[groupsPerLayer * sourceSize.z * partialCount].x;
+    uvec2 size = projectionSize(sourceSize.xy);
     uint step = groupsPerLayer * gl_WorkGroupSize.x;
     for (uint index = gl_GlobalInvocationID.x; index < size.x * size.y; index += step) {
         uvec3 texel = uvec3(index % size.x, index / size.x, gl_WorkGroupID.z);
         float weight;
         vec3 direction = sampleDirection(texel, size, weight);
-        uvec2 sourceXY = texel.xy * sourceSize / size;
-        vec3 radiance = texelFetch(sourceImage, ivec3(sourceXY, texel.z), 0).rgb;
-        vec3 sky = min(radiance, vec3(hotspotThreshold));
+        vec3 radiance = sampleRadiance(texel, size, sourceSize.xy);
+        float luminance = dot(radiance, luminanceWeights);
+        bool bright = luminance > hotspotThreshold;
+        // Cap luminance with a common RGB scale to preserve the color of the sky and hotspot.
+        vec3 sky = bright ? radiance * (hotspotThreshold / luminance) : radiance;
         vec3 weightedSky = sky * weight;
         float basis[SH_L4_COUNT];
         irradiancePolynomial(direction, basis);
         for (int i = 0; i < count; ++i) {
             skySH[i] += weightedSky * basis[i];
         }
-        if (any(greaterThan(radiance, vec3(hotspotThreshold)))) {
+        if (bright) {
             vec3 excess = (radiance - sky) * weight;
             energy += excess;
-            float luminance = dot(excess, vec3(0.2126, 0.7152, 0.0722));
-            moment += vec4(direction, 1.0) * luminance;
+            moment += vec4(direction, 1.0) * ((luminance - hotspotThreshold) * weight);
             for (int i = 0; i < count; ++i) {
                 excessSH[i] += excess * basis[i];
             }
@@ -142,8 +186,9 @@ void reduceTiles(uint lane, uint layers, uint partialCount) {
         vec3 result = scratch[0][0].rgb;
         moment = scratch[0][2];
         float momentLength = length(moment.xyz);
-        // Reject diffuse excess and separated sources with a spread equivalent to more than two degrees.
-        bool compact = momentLength > 0.0 && momentLength >= moment.w * cos(radians(2.0));
+        // Reject diffuse excess and separated sources whose mean cosine implies more than a ten-degree spread.
+        bool compact = momentLength > 0.0 && momentLength >= moment.w * cos(radians(10.0));
+        float horizonWidth = 0.0;
         if (term < count) {
             if (!compact) {
                 result += scratch[0][1].rgb;
@@ -154,11 +199,20 @@ void reduceTiles(uint lane, uint layers, uint partialCount) {
             float normalization = SH_NORMALIZATION[term];
             result *= kernel * (normalization * normalization);
         } else if (compact) {
-            result = term == count ? result / PI : moment.xyz / momentLength;
+            if (term == count) {
+                result /= PI;
+            } else {
+                // A uniform spherical cap with angular radius a has mean cosine (1 + cos(a)) / 2.
+                // Store the mean direction vector and the width of its horizon transition.
+                float meanCos = min(momentLength / moment.w, 1.0);
+                float cosRadius = 2.0 * meanCos - 1.0;
+                result = (moment.xyz / momentLength) * meanCos;
+                horizonWidth = meanCos * sqrt(max(0.0, 1.0 - cosRadius * cosRadius));
+            }
         } else {
             result = vec3(0.0);
         }
-        imageStore(coefficients, ivec2(term, 0), vec4(result, 0.0));
+        imageStore(coefficients, ivec2(term, 0), vec4(result, horizonWidth));
     }
 }
 
@@ -166,9 +220,13 @@ void main() {
     uint lane = gl_LocalInvocationID.x;
     uvec3 sourceSize = uvec3(textureSize(sourceImage, 0));
     uint partialCount = 2u * shCoefficientCount + 2u;
-    if (reduce != 0) {
-        reduceTiles(lane, sourceSize.z, partialCount);
+    if (pass == 0) {
+        measureLuminance(lane, sourceSize.xy, partialCount);
+    } else if (pass == 1) {
+        reduceLuminance(lane, groupsPerLayer * sourceSize.z, partialCount);
+    } else if (pass == 2) {
+        projectTile(lane, sourceSize, partialCount);
     } else {
-        projectTile(lane, sourceSize.xy, partialCount);
+        reduceTiles(lane, sourceSize.z, partialCount);
     }
 }

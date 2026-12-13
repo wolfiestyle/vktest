@@ -22,7 +22,15 @@ impl DiffuseIrradiance {
 struct BakeParams {
     groups_per_layer: u32,
     projection: u32,
-    reduce: u32,
+    pass: u32,
+}
+
+#[repr(u32)]
+enum BakePass {
+    MeasureLuminance,
+    ReduceLuminance,
+    Project,
+    Reduce,
 }
 
 impl Baker {
@@ -57,8 +65,9 @@ impl Baker {
         // Store hotspot energy and direction after the sky coefficients. The partials also keep SH for the excess.
         let output_count = count + 2;
         let partial_count = output_count + count;
+        // The final vec4 stores the brightness threshold shared by all projection workgroups.
         let partials = device.allocate_gpu_buffer(
-            u64::from(groups_per_layer * props.layers * partial_count) * 16,
+            (u64::from(groups_per_layer * props.layers * partial_count) + 1) * 16,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         let source_view = source.array_view()?;
@@ -99,11 +108,6 @@ impl Baker {
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
             .bindings(&bindings);
         let shader_info = vk::ShaderModuleCreateInfo::default().code(include_spirv!("src/shaders/irradiance_sh.comp.glsl", comp, glsl));
-        let mut constants = BakeParams {
-            groups_per_layer,
-            projection,
-            reduce: 0,
-        };
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(size_of::<BakeParams>() as u32);
@@ -144,23 +148,31 @@ impl Baker {
                         .image_info(slice::from_ref(&coefficients.info)),
                 ],
             )?;
-            compute.push_constant_block(&constants)?;
-            compute.dispatch([groups_per_layer, 1, props.layers])?;
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            device.cmd_pipeline_barrier(
-                cmd_buffer,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
-            constants.reduce = 1;
-            compute.push_constant_block(&constants)?;
-            compute.dispatch([output_count, 1, 1])?;
+            let tile_groups = [groups_per_layer, 1, props.layers];
+            let passes = [
+                (BakePass::MeasureLuminance, tile_groups),
+                (BakePass::ReduceLuminance, [1, 1, 1]),
+                (BakePass::Project, tile_groups),
+                (BakePass::Reduce, [output_count, 1, 1]),
+            ];
+            for (index, (pass, groups)) in passes.into_iter().enumerate() {
+                if index != 0 {
+                    device.cmd_pipeline_barrier(
+                        cmd_buffer,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                }
+                compute.push_constant_block(&BakeParams { groups_per_layer, projection, pass: pass as u32 })?;
+                compute.dispatch(groups)?;
+            }
             coefficients.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
         drop(label);
