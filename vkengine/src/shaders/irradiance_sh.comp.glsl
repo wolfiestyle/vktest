@@ -13,6 +13,8 @@ layout(push_constant) uniform BakeParams {
 };
 
 shared vec4 scratch[32][SH_L4_COUNT + 2];
+// Empirical cutoff for separating unusually bright light from the surrounding sky.
+const float hotspotLuminanceMultiplier = 4.0;
 
 void reduceScratch(uint lane, int terms) {
     barrier();
@@ -55,7 +57,7 @@ void reduceLuminance(uint lane, uint tileCount, uint partialCount) {
     if (lane == 0) {
         // Compare the source to its solid-angle-weighted average so exposure does not affect detection.
         vec2 integrated = scratch[0][0].xy;
-        sums[tileCount * partialCount] = vec4(4.0 * integrated.x / integrated.y, 0.0, 0.0, 0.0);
+        sums[tileCount * partialCount] = vec4(hotspotLuminanceMultiplier * integrated.x / integrated.y, 0.0, 0.0, 0.0);
     }
 }
 
@@ -143,7 +145,7 @@ void reduceTiles(uint lane, uint layers, uint partialCount) {
         vec3 result = scratch[0][0].rgb;
         moment = scratch[0][2];
         float momentLength = length(moment.xyz);
-        // Reject diffuse excess and separated sources whose mean cosine implies more than a ten-degree spread.
+        // Limit acos(mean cosine) to 10 degrees, equivalent to a uniform disc radius of about 14.16 degrees.
         bool compact = momentLength > 0.0 && momentLength >= moment.w * cos(radians(10.0));
         float horizonWidth = 0.0;
         if (term < count) {
