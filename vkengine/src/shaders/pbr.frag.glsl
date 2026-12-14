@@ -33,10 +33,12 @@ layout(push_constant) uniform TransmissionPass {
 
 
 layout(location = 0) in FragIn {
-    vec3 Pos;
+    // At MSAA silhouettes the pixel center can lie outside the triangle.
+    // Keep the view vector and tangent frame at the same covered location.
+    centroid vec3 Pos;
     vec4 Color;
-    vec3 Normal;
-    vec4 Tangent;
+    centroid vec3 Normal;
+    centroid vec4 Tangent;
     vec2 uvColor;
 #ifdef VERTEX_PBR
     vec2 vertexMetalRough;
@@ -121,8 +123,16 @@ vec3 sampleTransmission(vec2 uv, float lod, int maxMip) {
 vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, float transmission) {
     // Parallel view rays for orthographic cameras, rays to the eye for perspective.
     vec3 V = normalize(view_vector - frag.Pos * perspective);
+    // Smooth or mapped normals can face away even on a visible triangle.
+    // Keep a positive view component for both reflection and BRDF evaluation.
+    float NdotV = dot(N, V);
+    if (NdotV < Epsilon) {
+        N = normalize(N + (Epsilon - NdotV) * V);
+        NdotV = dot(N, V);
+    }
+    // Unit vectors can round above one, making the Fresnel pow base negative.
+    NdotV = min(NdotV, 1.0);
     vec3 R = reflect(-V, N);
-    float NdotV = max(dot(N, V), Epsilon);
     float ior = material.ior;
     float iorRatio = (ior - 1.0) / (ior + 1.0);
     // IOR 0 gives F0 = 1 (legacy full reflection). For IOR 1, glTF's
@@ -190,7 +200,7 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
         float NdotL = max(dot(N, L), Epsilon);
         float NDF = distributionGGX(NdotH, directRoughSq);
         float G = geometrySmith(NdotL, NdotV, directRoughSq);
-        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+        vec3 F = fresnelSchlick(clamp(dot(H, V), 0.0, 1.0), F0);
         vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotL);
 
         vec3 kD = (1.0 - F) * dielectricWeight;
@@ -210,7 +220,10 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
         radiance *= probe.a;
     } else
         irradiance = evaluateIrradianceSH(irradianceSH, N);
-    vec2 envBRDF = texture(BRDF_lut, vec2(NdotV, roughness)).rg;
+    // The bake uses index / (size - 1), so map both endpoints to texel centers.
+    vec2 lutSize = vec2(textureSize(BRDF_lut, 0));
+    vec2 lutUV = (vec2(NdotV, roughness) * (lutSize - 1.0) + 0.5) / lutSize;
+    vec2 envBRDF = texture(BRDF_lut, lutUV).rg;
 
     vec3 kS = fresnelSchlickRoughness(NdotV, F0, roughness);
     vec3 FssEss = kS * envBRDF.x + envBRDF.y;

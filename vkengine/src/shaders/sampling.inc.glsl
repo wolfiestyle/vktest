@@ -21,7 +21,7 @@ vec3 sampleHemisphere(vec2 Xi) {
 
 vec3 importanceSampleGGX(vec2 Xi, float roughSq) {
     float phi = TwoPI * Xi.x;
-    float cosThetaSq = max((1.0 - Xi.y) / ((roughSq * roughSq - 1.0) * Xi.y + 1.0), 0.0);
+    float cosThetaSq = clamp((1.0 - Xi.y) / ((roughSq * roughSq - 1.0) * Xi.y + 1.0), 0.0, 1.0);
     float cosTheta = sqrt(cosThetaSq);
     float sinTheta = sqrt(1.0 - cosThetaSq);
     return vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
