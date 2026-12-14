@@ -12,6 +12,14 @@ const float SH_NORMALIZATION[SH_L4_COUNT] = float[SH_L4_COUNT](
     0.669046544, 0.473087348, 1.770130770, 0.625835736
 );
 
+float irradianceScale(int term) {
+    // Clamped-cosine convolution divided by pi, matching the cubemap bake.
+    float kernel = term == 0 ? 1.0 : term < 4 ? 2.0 / 3.0 : term < SH_L2_COUNT ? 0.25 : -1.0 / 24.0;
+    // Apply one normalization for projection and one for reconstruction.
+    float normalization = SH_NORMALIZATION[term];
+    return kernel * (normalization * normalization);
+}
+
 void irradiancePolynomial(vec3 n, out float basis[SH_L4_COUNT]) {
     float x = n.x, y = n.y, z = n.z;
     float xx = x * x, yy = y * y, zz = z * z;

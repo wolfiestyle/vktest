@@ -29,6 +29,23 @@ in the control panel to use your desktop's file picker, including on native
 Wayland. On Linux and BSD, the picker uses the desktop file chooser portal
 and can fall back to Zenity.
 
+## Experimental irradiance probes
+
+With a model and environment loaded, enable **Irradiance probes (experimental)**
+under **Background**. The viewer captures one probe per frame on a uniform
+grid fitted to the visible scene bounds. The longest axis has 12 probes.
+The six 16x16 faces per probe use up to 20.25 MiB in total for cached geometry.
+The progress indicator tracks capture, skylight projection and two diffuse
+bounces. Global lighting stays visible until the first pass finishes.
+
+Changing the environment reuses the captures. Changing opaque geometry or
+switching scenes restarts capture. Turning probes off releases the cache.
+Only opaque and alpha-masked surfaces participate in the bake. Dynamic lights
+keep their existing shading. The alpha channels of the probe coefficients store
+directional sky visibility, which attenuates the original HDR reflections.
+Blocked directions have no local reflection replacement. The low-order mask
+softens edges, and interpolation across walls can leak light between rooms.
+
 ## Known limitations
 
 All loaded models share one fixed-size bindless texture table. Its capacity

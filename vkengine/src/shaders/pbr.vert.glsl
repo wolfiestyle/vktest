@@ -47,6 +47,11 @@ void main() {
     mat4 model = transformMatrix(transform_offset);
     vec4 world_position = model * vec4(inPosition, 1.0);
     gl_Position = world_to_clip * world_position;
+#ifdef PROBE_CAPTURE
+    // Capture draws bypass camera culling, including its instance visibility test.
+    if (frame_records[transform_offset + 7u].y == 0u)
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+#endif
     gl_PointSize = 1.0;
     frag.Pos = world_position.xyz;
     frag.Color = linearVertexColor();

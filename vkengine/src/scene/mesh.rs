@@ -5,8 +5,7 @@ use crate::device::VkBuffer;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::{
-    IndirectBatch, IndirectDraw, IndirectDraws, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshLighting, MeshPipelineVariant,
-    MeshPipelines,
+    IndirectDraw, IndirectDraws, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshLighting, MeshPipelineVariant, MeshPipelines,
 };
 use crate::{
     Camera, CmdBufferRing, ComputePayload, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer,
@@ -286,7 +285,7 @@ struct OpaqueLayout {
     instances: Vec<OpaqueInstance>,
     draw_records: Vec<(u32, u32)>,
     representatives: Vec<usize>,
-    batches: Vec<IndirectBatch>,
+    indirect: IndirectDraws,
     counts: (usize, usize, usize),
     candidates: Arc<VkBuffer>,
     records: Arc<VkBuffer>,
@@ -391,7 +390,7 @@ impl OpaqueScene {
                 draw_records,
                 representatives,
                 counts: indirect.counts(),
-                batches: indirect.into_batches(),
+                indirect,
                 candidates,
                 records,
             })
@@ -518,49 +517,146 @@ impl SceneOpaqueRenderer {
             self.pipelines.clear();
             self.pipeline_key = Some(pipeline_key);
         }
+        let pass = OpaquePass {
+            engine,
+            target,
+            meshes,
+            lighting,
+        };
+        let (draw, pipeline_bind_count) = layout.draw(pass, &frame, culled.indirect, &mut self.pipelines, &mut self.commands)?;
+        Ok(Some(OpaqueFrame {
+            pipeline_bind_count,
+            draw,
+            compute: culled.pass,
+            visibility: culled.readback,
+            counts,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpaquePass<'a> {
+    engine: &'a VulkanEngine,
+    target: GraphicsPipelineTarget,
+    meshes: &'a [SceneMesh],
+    lighting: MeshLighting<'a>,
+}
+
+impl OpaqueLayout {
+    fn draw(
+        &self, pass: OpaquePass<'_>, frame: &MeshFrame, indirect: Arc<VkBuffer>, pipelines: &mut MeshPipelines,
+        commands: &mut CmdBufferRing,
+    ) -> VulkanResult<(DrawPayload, usize)> {
+        let OpaquePass {
+            engine,
+            target,
+            meshes,
+            lighting,
+        } = pass;
+        let sh_coefficient_count = lighting.sh_coefficient_count();
         {
             let mut cache = engine.mesh_pipelines.lock().unwrap();
-            for batch in &layout.batches {
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.pipelines.entry(batch.pipeline) {
+            for batch in &self.indirect.batches {
+                if let std::collections::hash_map::Entry::Vacant(entry) = pipelines.entry(batch.pipeline) {
                     entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false, sh_coefficient_count)?);
                 }
             }
         }
-        let mut recording = self.commands.begin_draw_for_target(engine, target)?;
+        let mut recording = commands.begin_draw_for_target(engine, target)?;
         let label = engine
             .device()
             .command_label(recording.command_buffer(), c"Opaque and masked geometry", [0.2, 0.6, 0.4, 1.0]);
         let mut state = MeshDrawState::default();
-        for batches in layout.batches.chunk_by(|a, b| a.group == b.group) {
-            let mesh = &meshes[layout.representatives[batches[0].group]];
+        for batches in self.indirect.batches.chunk_by(|a, b| a.group == b.group) {
+            let mesh = &meshes[self.representatives[batches[0].group]];
             recording.keep_alive(mesh.mesh.clone());
             // SAFETY: The batch builder validated the draw source. Each group shares its geometry
-            // and model resources, and the compute pass writes commands indexing these frame records.
+            // and model resources, and the indirect buffer contains commands indexing these frame records.
             unsafe {
                 mesh.renderer.record_indirect_group(
                     engine,
                     &mut recording,
                     target,
-                    &self.pipelines,
+                    pipelines,
                     batches,
-                    &culled.indirect,
+                    &indirect,
                     lighting,
                     mesh.mesh.materials.bindless_draw(),
-                    &frame,
+                    frame,
                     None,
                     &mut state,
                 )
             }?;
         }
-        recording.keep_alive(culled.indirect);
+        recording.keep_alive(indirect);
         drop(label);
-        Ok(Some(OpaqueFrame {
-            pipeline_bind_count: recording.pipeline_bind_count(),
-            draw: recording.finish()?,
-            compute: culled.pass,
-            visibility: culled.readback,
-            counts,
-        }))
+        let binds = recording.pipeline_bind_count();
+        Ok((recording.finish()?, binds))
+    }
+}
+
+impl OpaqueScene {
+    pub(super) fn geometry_key(&self) -> Option<&Arc<VkBuffer>> {
+        self.layout.as_ref().map(|layout| &layout.records)
+    }
+}
+
+pub(super) struct ProbeView {
+    pub index: u32,
+    pub position: Vec3,
+    pub matrices: [glam::Mat4; 6],
+}
+
+pub(super) struct ProbeRenderer {
+    indirect: Arc<VkBuffer>,
+    target: Arc<crate::engine::offscreen::ProbeTarget>,
+    faces: Vec<(CmdBufferRing, MeshFrameUpload)>,
+    pipelines: MeshPipelines,
+}
+
+impl ProbeRenderer {
+    pub(super) fn new(engine: &VulkanEngine, scene: &OpaqueScene) -> VulkanResult<Self> {
+        let layout = scene.layout.as_ref().unwrap();
+        Ok(Self {
+            indirect: layout.indirect.static_commands(engine)?,
+            target: Arc::new(crate::engine::offscreen::ProbeTarget::new(engine)?),
+            faces: (0..6)
+                .map(|_| Ok((CmdBufferRing::new(engine.device())?, MeshFrameUpload::default())))
+                .collect::<VulkanResult<_>>()?,
+            pipelines: MeshPipelines::new(),
+        })
+    }
+
+    pub(super) fn capture(
+        &mut self, engine: &VulkanEngine, scene: &OpaqueScene, meshes: &[SceneMesh], lighting: MeshLighting<'_>, view: ProbeView,
+        samples: Arc<VkBuffer>,
+    ) -> VulkanResult<crate::engine::offscreen::ProbeCapture> {
+        let layout = scene.layout.as_ref().unwrap();
+        let ProbeView {
+            index: probe,
+            position,
+            matrices,
+        } = view;
+        let pass = OpaquePass {
+            engine,
+            target: self.target.target,
+            meshes,
+            lighting,
+        };
+        let mut faces = Vec::with_capacity(6);
+        for ((commands, upload), matrix) in self.faces.iter_mut().zip(matrices) {
+            let frame = upload.probe_frame(engine, &layout.records, layout.instances.len(), position, matrix)?;
+            let (mut draw, _) = layout.draw(pass, &frame, self.indirect.clone(), &mut self.pipelines, commands)?;
+            draw.keep_alive(self.target.clone());
+            draw.keep_alive(samples.clone());
+            faces.push(draw);
+        }
+        Ok(crate::engine::offscreen::ProbeCapture {
+            target: self.target.clone(),
+            faces,
+            samples,
+            probe,
+        })
     }
 }
 

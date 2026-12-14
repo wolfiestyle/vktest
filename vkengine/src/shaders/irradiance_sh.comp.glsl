@@ -152,11 +152,7 @@ void reduceTiles(uint lane, uint layers, uint partialCount) {
             if (!compact) {
                 result += scratch[0][1].rgb;
             }
-            // Clamped-cosine convolution divided by pi, matching the cubemap bake.
-            float kernel = term == 0 ? 1.0 : term < 4 ? 2.0 / 3.0 : term < SH_L2_COUNT ? 0.25 : -1.0 / 24.0;
-            // Apply one normalization for projection and one for reconstruction.
-            float normalization = SH_NORMALIZATION[term];
-            result *= kernel * (normalization * normalization);
+            result *= irradianceScale(int(term));
         } else if (compact) {
             if (term == count) {
                 result /= PI;

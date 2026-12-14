@@ -35,7 +35,7 @@ pub enum MeshShading {
 
 #[cfg(feature = "scene")]
 impl MeshShading {
-    fn create_shader(self, device: &Arc<VulkanDevice>, scene_transmission: bool, vertex_pbr: bool) -> VulkanResult<Shader> {
+    fn create_shader(self, device: &Arc<VulkanDevice>, scene_transmission: bool, vertex_pbr: bool, capture: bool) -> VulkanResult<Shader> {
         macro_rules! pbr {
             ($($define:ident),*) => {
                 Shader::new(
@@ -47,6 +47,13 @@ impl MeshShading {
         }
         // SAFETY: All variants use stage modules compiled from the engine shaders.
         unsafe {
+            if capture {
+                return if vertex_pbr {
+                    pbr!(PROBE_CAPTURE, VERTEX_PBR)
+                } else {
+                    pbr!(PROBE_CAPTURE)
+                };
+            }
             match self {
                 Self::Pbr => match (scene_transmission, vertex_pbr) {
                     (false, false) => pbr!(),
@@ -135,7 +142,7 @@ struct MeshPipelineKey {
 pub(crate) struct MeshPipelineCache {
     // Keep pipelines alive for recorded draws, including across render target changes.
     pipelines: HashMap<MeshPipelineKey, Arc<Pipeline>>,
-    shaders: HashMap<(MeshShading, bool, bool), Shader>,
+    shaders: HashMap<(MeshShading, bool, bool, bool), Shader>,
     push_desc_layout: Option<VkOwned<vk::DescriptorSetLayout>>,
 }
 
@@ -194,7 +201,8 @@ impl MeshPipelineCache {
         }
         let mut bindings = vec![V::binding_desc(0)];
         let mut attributes = V::attr_desc(0);
-        if shading == MeshShading::Unlit {
+        let capture = target.color_format() == crate::engine::offscreen::PROBE_FORMAT;
+        if !capture && shading == MeshShading::Unlit {
             // Match the input locations in mesh_vertex.inc.glsl.
             const POSITION_LOCATION: u32 = 0;
             const TEXCOORD_LOCATION: u32 = 2;
@@ -245,11 +253,15 @@ impl MeshPipelineCache {
                     Some(layout) => **layout,
                     None => **self.push_desc_layout.insert(Self::create_push_desc_layout(engine)?),
                 };
-                let shader = match self.shaders.entry((shading, scene_transmission, vertex_pbr)) {
+                let shader = match self.shaders.entry((shading, scene_transmission, vertex_pbr, capture)) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device, scene_transmission, vertex_pbr)?),
+                    Entry::Vacant(entry) => entry.insert(shading.create_shader(&engine.device, scene_transmission, vertex_pbr, capture)?),
                 };
-                let layouts = [push_desc_layout, engine.bindless_materials.layout(), *engine.transmission_desc_layout];
+                let layouts = [
+                    push_desc_layout,
+                    engine.bindless_materials.layout(),
+                    *engine.transmission_desc_layout,
+                ];
                 let layout_count = if scene_transmission { 3 } else { 2 };
                 let push_constants = [vk::PushConstantRange {
                     stage_flags: vk::ShaderStageFlags::FRAGMENT,
@@ -646,6 +658,26 @@ impl MeshFrameUpload {
     }
 
     fn upload_uniforms(&mut self, engine: &VulkanEngine, draw_base: u32) -> VulkanResult<Arc<VkBuffer>> {
+        self.write_uniforms(engine, FrameUniforms::new(engine, draw_base))
+    }
+
+    pub(crate) fn probe_frame(
+        &mut self, engine: &VulkanEngine, records: &Arc<VkBuffer>, instances: usize, position: Vec3, matrix: Mat4,
+    ) -> VulkanResult<MeshFrame> {
+        let uniforms = FrameUniforms {
+            world_to_clip: matrix,
+            view_vector: position,
+            draw_base: Self::instance_offset(instances)?,
+            ..Default::default()
+        };
+        Ok(MeshFrame {
+            uniforms: self.write_uniforms(engine, uniforms)?,
+            records: records.clone(),
+            record_bytes: records.size(),
+        })
+    }
+
+    fn write_uniforms(&mut self, engine: &VulkanEngine, uniforms: FrameUniforms) -> VulkanResult<Arc<VkBuffer>> {
         let frame = engine.get_current_frame();
         if self.uniforms.is_none() {
             self.uniforms = Some(UploadBuffer::new(
@@ -656,10 +688,7 @@ impl MeshFrameUpload {
             )?);
         }
         let buffer = self.uniforms.as_mut().unwrap();
-        buffer
-            .for_overwrite(frame)?
-            .map()?
-            .write_object(&FrameUniforms::new(engine, draw_base), 0);
+        buffer.for_overwrite(frame)?.map()?.write_object(&uniforms, 0);
         Ok(buffer.shared_buffer(frame).clone())
     }
 
@@ -792,8 +821,12 @@ impl IndirectDraws {
         }
     }
 
-    pub(crate) fn into_batches(self) -> Vec<IndirectBatch> {
-        self.batches
+    pub(crate) fn static_commands(&self, engine: &VulkanEngine) -> VulkanResult<Arc<VkBuffer>> {
+        let mut buffer = engine
+            .device()
+            .allocate_cpu_buffer(size_of_val(self.commands.as_slice()) as u64, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+        buffer.map()?.write_slice(&self.commands, 0);
+        Ok(Arc::new(buffer))
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
@@ -1037,7 +1070,12 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
             state.transmission_bias_set = true;
         }
         unsafe {
-            let rect = engine.scene_rect();
+            let rect = if self.target.color_format() == crate::engine::offscreen::PROBE_FORMAT {
+                let size = crate::engine::offscreen::PROBE_SIZE;
+                vk::Rect2D::default().extent(vk::Extent2D { width: size, height: size })
+            } else {
+                engine.scene_rect()
+            };
             self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
             self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
             let obj_buffer_info = self.frame.uniforms.descriptor();
@@ -1134,9 +1172,15 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                     self.device.cmd_set_front_face(cmd_buffer, batch.front_face);
                     current_front_face = Some(batch.front_face);
                 }
-                if current_cull_mode != Some(batch.cull_mode) {
-                    self.device.cmd_set_cull_mode(cmd_buffer, batch.cull_mode);
-                    current_cull_mode = Some(batch.cull_mode);
+                // Thin architectural surfaces should block skylight from either side.
+                let cull = if self.target.color_format() == crate::engine::offscreen::PROBE_FORMAT {
+                    vk::CullModeFlags::NONE
+                } else {
+                    batch.cull_mode
+                };
+                if current_cull_mode != Some(cull) {
+                    self.device.cmd_set_cull_mode(cmd_buffer, cull);
+                    current_cull_mode = Some(cull);
                 }
                 self.device
                     .cmd_draw_indexed_indirect(cmd_buffer, indirect, batch.offset, batch.count, INDEXED_INDIRECT_STRIDE);

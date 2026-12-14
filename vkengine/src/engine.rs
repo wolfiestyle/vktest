@@ -57,6 +57,7 @@ enum FrameSkipReason {
 }
 
 struct FrameDraws {
+    capture: Option<offscreen::ProbeCapture>,
     scene: Vec<DrawPayload>,
     clear_color: Option<[f32; 4]>,
     composite: Option<CompositeFrame>,
@@ -482,6 +483,11 @@ impl VulkanEngine {
             unsafe { pool.cmd_reset(cmd_buffer) };
         }
 
+        if let Some(capture) = &draws.capture {
+            // SAFETY: Targets and secondary buffers are retained by the submitted frame.
+            unsafe { capture.record(self, cmd_buffer) };
+        }
+
         // SAFETY: This primary buffer is recording outside rendering on the passes' device.
         unsafe { ComputePayload::execute_passes(&self.device, cmd_buffer, compute_passes) };
 
@@ -755,12 +761,12 @@ impl VulkanEngine {
         &mut self, compute_passes: impl IntoIterator<Item = ComputePayload>, draw_commands: impl IntoIterator<Item = DrawPayload>,
         clear_color: Option<[f32; 4]>,
     ) -> VulkanResult<bool> {
-        self.submit_frame_passes(compute_passes, draw_commands, clear_color, None)
+        self.submit_frame_passes(compute_passes, draw_commands, clear_color, None, None)
     }
 
     pub(crate) fn submit_frame_passes(
         &mut self, compute_passes: impl IntoIterator<Item = ComputePayload>, draw_commands: impl IntoIterator<Item = DrawPayload>,
-        clear_color: Option<[f32; 4]>, composite: Option<CompositeFrame>,
+        clear_color: Option<[f32; 4]>, composite: Option<CompositeFrame>, capture: Option<offscreen::ProbeCapture>,
     ) -> VulkanResult<bool> {
         let preparation_started = self.cpu_preparation_started.take().unwrap_or_else(Instant::now);
         if !self.swapchain_rebuild_reasons.is_empty() {
@@ -773,6 +779,7 @@ impl VulkanEngine {
             return Ok(false);
         }
         let draws = FrameDraws {
+            capture,
             scene: draw_commands.into_iter().collect(),
             clear_color,
             composite,
@@ -782,6 +789,7 @@ impl VulkanEngine {
             .as_ref()
             .map_or_else(|| GraphicsPipelineTarget::from_engine(self), |frame| frame.scene.target);
         let passes = std::iter::once((draws.scene.as_slice(), scene_target))
+            .chain(draws.capture.iter().map(|pass| (pass.faces.as_slice(), pass.target.target)))
             .chain(
                 draws
                     .composite
@@ -882,6 +890,9 @@ impl VulkanEngine {
         self.frame_dependencies.clear();
         self.cpu_time = cpu_time;
         frame.payload = draws.scene;
+        if let Some(capture) = draws.capture {
+            frame.payload.extend(capture.faces);
+        }
         if let Some(composite) = draws.composite {
             if let Some(transmission) = composite.transmission {
                 frame.payload.extend(transmission.snapshot_blends);

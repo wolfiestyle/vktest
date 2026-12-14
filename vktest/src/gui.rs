@@ -549,6 +549,13 @@ impl BackgroundControls {
                 if mode != renderer.diffuse_irradiance() {
                     renderer.set_diffuse_irradiance(mode);
                 }
+                let mut probes = renderer.probes_enabled();
+                if ui.checkbox(&mut probes, "Irradiance probes (experimental)").changed() {
+                    renderer.set_probes_enabled(probes);
+                }
+                if let Some(status) = renderer.probe_status() {
+                    ui.label(status);
+                }
                 ui.checkbox(&mut self.solid_background, "Solid background");
             }
             if self.solid_background || !has_environment {

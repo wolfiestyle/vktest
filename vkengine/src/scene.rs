@@ -10,6 +10,7 @@ mod frustum;
 pub(crate) mod material;
 mod mesh;
 mod placement;
+mod probes;
 pub(crate) mod upload;
 pub use upload::ModelUploads;
 
@@ -289,6 +290,8 @@ pub struct SceneRenderer {
     blend_renderer: BlendRenderer,
     pool: yastl::Pool,
     opaque_renderer: mesh::SceneOpaqueRenderer,
+    probes_enabled: bool,
+    probes: Option<probes::ProbeBake>,
     mesh_visibility: Vec<bool>,
     last_scene_frame: Option<PresentedSceneFrame>,
     completed_visibility: Arc<Mutex<Option<CompletedVisibility>>>,
@@ -359,6 +362,8 @@ impl SceneRenderer {
             blend_renderer,
             pool: yastl::Pool::new(workers),
             opaque_renderer,
+            probes_enabled: false,
+            probes: None,
             mesh_visibility: Vec::new(),
             last_scene_frame: None,
             completed_visibility: Arc::new(Mutex::new(None)),
@@ -432,6 +437,7 @@ impl SceneRenderer {
             .is_some_and(|frame| models.contains(&frame.scene.model))
         {
             self.last_scene_frame = None;
+            self.probes = None;
         }
         let mut completed = self.completed_visibility.lock().unwrap();
         if completed.as_ref().is_some_and(|frame| models.contains(&frame.scene.model)) {
@@ -759,6 +765,22 @@ impl SceneRenderer {
         (0..=6).map(|i| 1 << i).filter(move |samples| samples & mask != 0)
     }
 
+    /// Enable progressive diffuse probes. Disabling releases the cached captures.
+    pub fn set_probes_enabled(&mut self, enabled: bool) {
+        self.probes_enabled = enabled;
+        if !enabled {
+            self.probes = None;
+        }
+    }
+
+    pub fn probes_enabled(&self) -> bool {
+        self.probes_enabled
+    }
+
+    pub fn probe_status(&self) -> Option<String> {
+        self.probes.as_ref().map(probes::ProbeBake::status)
+    }
+
     pub fn stats(&self) -> FrameStats {
         FrameStats {
             frame_count: self.engine.get_current_frame(),
@@ -896,7 +918,7 @@ impl SceneRenderer {
         engine.update();
         let engine = &*engine;
 
-        let lighting = environment.map_or(
+        let mut lighting = environment.map_or(
             MeshLighting {
                 irradiance: &self.black_cubemap,
                 prefiltered: &self.black_cubemap,
@@ -917,13 +939,29 @@ impl SceneRenderer {
             },
         );
         let model = self.models.get_mut(&frame.scene.model.index).unwrap();
-        let meshes = &mut model.rendered.scenes[frame.scene.index].meshes;
+        let scene = &mut model.rendered.scenes[frame.scene.index];
         let opaque = &mut model.opaque_scenes[frame.scene.index];
         if opaque.is_none() {
-            *opaque = Some(mesh::OpaqueScene::new(engine, meshes)?);
+            *opaque = Some(mesh::OpaqueScene::new(engine, &scene.meshes)?);
         }
         let opaque = opaque.as_mut().unwrap();
-        opaque.refresh(engine, meshes)?;
+        opaque.refresh(engine, &scene.meshes)?;
+        let mut capture = None;
+        let mut projection = None;
+        if self.probes_enabled
+            && let (Some(id), Some((env, _))) = (frame.environment, environment)
+        {
+            if self.probes.as_ref().is_none_or(|bake| !bake.matches(opaque)) {
+                self.probes = probes::ProbeBake::new(engine, scene, opaque, id)?;
+            }
+            if let Some(bake) = &mut self.probes {
+                (capture, projection) = bake.record(engine, scene, opaque, lighting, id, &env.skybox)?;
+                if let Some(volume) = bake.lighting() {
+                    lighting.sh = Some(volume);
+                }
+            }
+        }
+        let meshes = &mut scene.meshes;
 
         self.mesh_visibility.clear();
         let mut skybox_draw = None;
@@ -1059,8 +1097,16 @@ impl SceneRenderer {
             .chain(skybox_draw.and_then(log_draw))
             .chain(blended.scene)
             .chain(overlay_draw.and_then(log_draw));
-        let compute_passes = compute_passes.into_iter().chain(opaque_compute);
-        match self.engine.submit_frame_passes(compute_passes, draws, clear_color, composite)? {
+        let baking = capture.is_some() || projection.is_some();
+        let compute_passes = compute_passes.into_iter().chain(projection).chain(opaque_compute);
+        let presented_frame = self
+            .engine
+            .submit_frame_passes(compute_passes, draws, clear_color, composite, capture)?;
+        // An out-of-date present can still have submitted the bake. Acquisition skips cannot.
+        if baking && self.engine.get_current_frame() != frame_number {
+            self.probes.as_mut().unwrap().submitted();
+        }
+        match presented_frame {
             true => {
                 if let Some(presented) = presented {
                     presented.store(true, Ordering::Relaxed);

@@ -3,6 +3,7 @@
 #include "pbr.inc.glsl"
 #include "presentation.inc.glsl"
 #include "irradiance_sh.inc.glsl"
+#include "probe_volume.inc.glsl"
 
 layout(constant_id = 0) const bool targetIsSrgb = true;
 
@@ -55,6 +56,14 @@ layout(location = 0) in FragIn {
 
 #include "mesh_fragment.inc.glsl"
 
+#ifdef PROBE_CAPTURE
+layout(location = 0) out uvec2 surface;
+
+vec2 octEncode(vec3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    return n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * mix(vec2(-1), vec2(1), greaterThanEqual(n.xy, vec2(0)));
+}
+#else
 layout(location = 0) out vec4 outColor;
 
 void decodeLight(LightData light, vec3 position, out vec3 L, out vec3 radiance) {
@@ -192,8 +201,15 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     // IBL
     int maxLod = textureQueryLevels(prefilterMap) - 1;
     vec3 radiance = textureLod(prefilterMap, R, roughness * maxLod).rgb;
-    vec3 irradiance = shCoefficientCount > 0 ? evaluateIrradianceSH(irradianceSH, N)
-                                            : texture(irradianceMap, N).rgb;
+    vec3 irradiance;
+    if (shCoefficientCount == 0)
+        irradiance = texture(irradianceMap, N).rgb;
+    else if (textureSize(irradianceSH, 0).y > 1) {
+        vec4 probe = sampleProbeVolume(irradianceSH, frag.Pos, N, R, roughness);
+        irradiance = probe.rgb;
+        radiance *= probe.a;
+    } else
+        irradiance = evaluateIrradianceSH(irradianceSH, N);
     vec2 envBRDF = texture(BRDF_lut, vec2(NdotV, roughness)).rg;
 
     vec3 kS = fresnelSchlickRoughness(NdotV, F0, roughness);
@@ -227,6 +243,8 @@ vec3 pbrLight(vec3 N, vec3 albedo, float metallic, float roughness, float ao, fl
     return direct + ambient;
 }
 
+#endif
+
 void main() {
     vec4 albedo = texture(texColor, frag.uvColor) * material.base_color * frag.Color;
     applyAlphaMask(albedo.a);
@@ -235,6 +253,15 @@ void main() {
 #else
     vec2 metalrough = texture(texMetalRough, frag.uvMetalRough).bg * material.base_pbr.bg;
 #endif
+#ifdef PROBE_CAPTURE
+    vec3 toProbe = view_vector - frag.Pos;
+    vec3 n = normalize(frag.Normal);
+    if (dot(n, toProbe) < 0.0) n = -n;
+    // Distance zero denotes a miss. Store the normal in the upper two bytes.
+    uint distanceBits = packHalf2x16(vec2(clamp(length(toProbe), 0.000001, 65504.0), 0.0));
+    surface.x = distanceBits | (packSnorm4x8(vec4(octEncode(n), 0.0, 0.0)) << 16);
+    surface.y = packUnorm4x8(vec4(albedo.rgb * (1.0 - metalrough.r), 1.0));
+#else
     vec3 emissive = texture(texEmissive, frag.uvEmissive).rgb * material.emissive;
     float occlusion = (texture(texOcclusion, frag.uvOcclusion).r - 1.0) * material.base_pbr.r + 1.0;
     vec3 normal = normalize(frag.Normal);
@@ -256,5 +283,6 @@ void main() {
     vec3 radiance = pbrLight(normal, albedo.rgb, metalrough.r, metalrough.g, occlusion, 0.0) + emissive;
     vec3 color = linearHdr ? radiance : presentHdr(radiance, targetIsSrgb, tone_mapper, exposure_gain);
     outColor = meshOutputColor(color, albedo.a, metalrough.r, frag.uvTransmission);
+#endif
 #endif
 }

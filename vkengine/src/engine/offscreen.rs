@@ -343,7 +343,7 @@ mod compositor {
     }
 
     impl Attachment {
-        fn new(
+        pub(super) fn new(
             engine: &VulkanEngine, extent: vk::Extent2D, format: vk::Format, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags,
         ) -> VulkanResult<Self> {
             let params = ImageParams {
@@ -713,6 +713,109 @@ mod compositor {
                 draws: vec![draw.finish()?],
                 transmission: None,
             })
+        }
+    }
+}
+
+// The scratch pair is reused serially across all faces and submissions.
+#[cfg(feature = "scene")]
+pub(crate) const PROBE_FORMAT: vk::Format = vk::Format::R32G32_UINT;
+pub(crate) const PROBE_SIZE: u32 = 16;
+pub(crate) const FACE_BYTES: u64 = PROBE_SIZE as u64 * PROBE_SIZE as u64 * 8;
+
+pub(crate) struct ProbeTarget {
+    pub(crate) target: GraphicsPipelineTarget,
+    color: Attachment,
+    depth: Attachment,
+}
+
+impl ProbeTarget {
+    #[cfg(feature = "scene")]
+    pub(crate) fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
+        let extent = vk::Extent2D {
+            width: PROBE_SIZE,
+            height: PROBE_SIZE,
+        };
+        let samples = vk::SampleCountFlags::TYPE_1;
+        let depth = vk::Format::D16_UNORM;
+        Ok(Self {
+            target: GraphicsPipelineTarget::new(PROBE_FORMAT, depth, samples, false),
+            color: Attachment::new(
+                engine,
+                extent,
+                PROBE_FORMAT,
+                samples,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?,
+            depth: Attachment::new(engine, extent, depth, samples, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)?,
+        })
+    }
+}
+
+pub(crate) struct ProbeCapture {
+    pub(crate) target: Arc<ProbeTarget>,
+    pub(crate) faces: Vec<DrawPayload>,
+    pub(crate) samples: Arc<crate::device::VkBuffer>,
+    pub(crate) probe: u32,
+}
+
+impl ProbeCapture {
+    pub(super) unsafe fn record(&self, engine: &VulkanEngine, cmd: vk::CommandBuffer) {
+        let target = &self.target;
+        let device = engine.device();
+        let area = vk::Rect2D::default().extent(vk::Extent2D {
+            width: PROBE_SIZE,
+            height: PROBE_SIZE,
+        });
+        let color = crate::swapchain::rendering_color_attachment(*target.color.view, None, Some([0.0; 4]));
+        let depth = crate::swapchain::rendering_depth_attachment(*target.depth.view, false);
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1);
+        let extent = vk::Extent3D {
+            width: PROBE_SIZE,
+            height: PROBE_SIZE,
+            depth: 1,
+        };
+        let reuse = vk::MemoryBarrier2::default()
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COPY
+                    | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            )
+            .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS)
+            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+        for (face, draw) in self.faces.iter().enumerate() {
+            let offset = (6 * u64::from(self.probe) + face as u64) * FACE_BYTES;
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(layers)
+                .image_extent(extent)
+                .buffer_offset(offset);
+            // Discard both attachments after the previous copy and depth writes finish.
+            unsafe {
+                device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&[reuse]));
+                target
+                    .color
+                    .image
+                    .cmd_transition_layout(cmd, ImageState::UNDEFINED, ImageState::COLOR_ATTACHMENT);
+                target
+                    .depth
+                    .image
+                    .cmd_transition_layout(cmd, ImageState::UNDEFINED, ImageState::DEPTH_ATTACHMENT);
+                engine.record_draw_scope(cmd, area, slice::from_ref(draw), &color, Some(&depth));
+                target
+                    .color
+                    .image
+                    .cmd_transition_layout(cmd, ImageState::COLOR_ATTACHMENT, ImageState::COPY_SRC);
+                device.cmd_copy_image_to_buffer(
+                    cmd,
+                    target.color.image.handle(),
+                    ImageState::COPY_SRC.layout,
+                    self.samples.handle(),
+                    &[region],
+                );
+            }
         }
     }
 }
