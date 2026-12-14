@@ -108,7 +108,8 @@ impl VulkanDevice {
         if mips.is_none() && params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
             return Ok(None);
         }
-        let staging = batch.stage(self, size)?;
+        let producer = batch.compute_queue();
+        let staging = batch.stage(self, producer, size)?;
         let mut mapped = staging.map()?;
         mapped.write_bytes(bytes, 0);
         mapped.write_bytes(&[0; 3][..size as usize - bytes.len()], bytes.len());
@@ -126,8 +127,8 @@ impl VulkanDevice {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&output),
         ];
-        let cmd = batch.cmd;
-        // SAFETY: The graphics queue supports compute. The exclusive batch
+        let cmd = batch.command(producer);
+        // SAFETY: The selected queue supports compute. The exclusive batch
         // retains staging and the integer view until completion.
         unsafe {
             self.transition_image_layout(cmd, *image, base, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE);
@@ -135,15 +136,7 @@ impl VulkanDevice {
             self.pushdesc_fn
                 .cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, kernel.layout, 0, &writes);
             self.device.cmd_dispatch(cmd, x, y, 1);
-            if let Some(chain) = mips {
-                chain.record(&image, batch, ImageState::COMPUTE_STORAGE_WRITE);
-            } else {
-                if params.mip_levels > 1 {
-                    let rest = params.subresource_range().base_mip_level(1).level_count(params.mip_levels - 1);
-                    self.transition_image_layout(cmd, *image, rest, ImageState::UNDEFINED, ImageState::BLIT_DST);
-                }
-                image.cmd_generate_mipmaps(cmd, ImageState::COMPUTE_STORAGE_WRITE);
-            }
+            batch.finish(&image, producer, ImageState::COMPUTE_STORAGE_WRITE, mips);
         }
         batch.views.push(view);
         tracing::debug!(?storage, size = ?[params.width, params.height], elapsed = ?started.elapsed(), "Recorded GPU RGB expansion");

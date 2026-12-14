@@ -376,6 +376,10 @@ impl SceneRenderer {
         }
         let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads)?;
         #[cfg(feature = "gltf")]
+        if let Some(ring) = &mut uploads.ring {
+            ring.acquire_for_graphics()?;
+        }
+        #[cfg(feature = "gltf")]
         if let Some(point) = uploads.last_completion().cloned() {
             // Material textures are first sampled by fragment shaders. Keep the
             // cache alive independently of the handle held by the next frame.

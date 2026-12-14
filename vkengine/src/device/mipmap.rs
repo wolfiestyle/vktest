@@ -132,7 +132,7 @@ impl<'a> MipChain<'a> {
     /// The base level was just written in base, all other levels are unused.
     /// The image and batch must live until this submission completes.
     pub(super) unsafe fn record(self, image: &VkImage, batch: &mut TextureBatch, base: ImageState) {
-        let cmd = batch.cmd;
+        let cmd = batch.command(batch.compute_queue());
         let device = &image.device;
         let range = image.props.subresource_range();
         let rest = range.base_mip_level(1).level_count(image.props.mip_levels - 1);
@@ -143,7 +143,9 @@ impl<'a> MipChain<'a> {
         // SAFETY: Views select disjoint levels. Publish each level both for
         // the next dispatch and for subsequent sampling by the renderer.
         unsafe {
-            device.transition_image_layout(cmd, image.handle, range.level_count(1), base, ImageState::SAMPLED);
+            if base != ImageState::SAMPLED {
+                device.transition_image_layout(cmd, image.handle, range.level_count(1), base, ImageState::SAMPLED);
+            }
             device.transition_image_layout(cmd, image.handle, rest, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE);
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
             for (i, (source, target)) in self.pairs.into_iter().enumerate() {

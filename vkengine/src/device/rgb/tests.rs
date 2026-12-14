@@ -92,7 +92,25 @@ fn rgb_upload() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     #[cfg(feature = "gltf")]
-    check_batch_uploads(&gpu)?;
+    {
+        let graphics = gpu.dev_info.graphics_idx;
+        let compute = gpu.dev_info.compute_idx;
+        let transfer = gpu.dev_info.transfer_idx;
+        // Run on the actual families, then simulate each fallback independently.
+        for (c, t) in [(compute, transfer), (compute, graphics), (graphics, transfer), (graphics, graphics)] {
+            let info = &mut Arc::get_mut(&mut gpu).unwrap().dev_info;
+            info.compute_idx = c;
+            info.transfer_idx = t;
+            check_batch_uploads(&gpu)?;
+        }
+        // Force graphics blits after both a DMA copy and RGB expansion.
+        let device = Arc::get_mut(&mut gpu).unwrap();
+        device.dev_info.compute_idx = compute;
+        device.dev_info.transfer_idx = transfer;
+        device.mip_pipelines[1].take();
+        assert!(device.mip_pipelines[1].set(None).is_ok());
+        check_batch_uploads(&gpu)?;
+    }
     Ok(())
 }
 
@@ -102,6 +120,8 @@ fn check_batch_uploads(device: &Arc<VulkanDevice>) -> VulkanResult<()> {
     use crate::engine::QUEUE_DEPTH;
 
     let mut images = Vec::new();
+    let mut copy = None;
+    let mut expanded = None;
     let mut ring = UploadRing::new(device)?;
     // Exceed the ring depth twice, varying the source data on every wrap.
     let count = 2 * QUEUE_DEPTH + 1;
@@ -129,13 +149,52 @@ fn check_batch_uploads(device: &Arc<VulkanDevice>) -> VulkanResult<()> {
         }
     }
     assert_eq!(ring.submissions(), count as u64);
+    let expected_family = if matches!(device.mip_pipelines[1].get(), Some(Some(_))) {
+        device.dev_info.compute_idx
+    } else {
+        device.dev_info.graphics_idx
+    };
+    assert_eq!(ring.last_completion().unwrap().queue_family(), expected_family);
+
+    // Switch terminal timelines across batches. A single final acquire must
+    // cover all earlier releases, even after the command slots were recycled.
+    let params = ImageParams {
+        format: vk::Format::R8G8B8A8_UNORM,
+        ..Default::default()
+    };
+    while !ring.available()? {
+        std::thread::yield_now();
+    }
+    unsafe {
+        ring.record(|batch| {
+            copy = Some(device.record_image(params, ImageData::Single(&[3, 5, 9, 255]), vk::ImageCreateFlags::empty(), batch)?);
+            Ok(())
+        })?;
+    }
+    assert_eq!(ring.last_completion().unwrap().queue_family(), device.dev_info.transfer_idx);
+    while !ring.available()? {
+        std::thread::yield_now();
+    }
+    unsafe {
+        ring.record(|batch| {
+            expanded = device.record_rgb(params, &[1, 2, 3], batch)?;
+            Ok(())
+        })?;
+    }
+    assert_eq!(ring.last_completion().unwrap().queue_family(), device.dev_info.compute_idx);
+    ring.acquire_for_graphics()?;
+    assert_eq!(ring.last_completion().unwrap().queue_family(), device.dev_info.graphics_idx);
     while !ring.poll()? {
         std::thread::yield_now();
     }
+    assert_eq!(readback(&copy.unwrap())?, [3, 5, 9, 255]);
+    assert_eq!(readback(&expanded.unwrap())?, [1, 2, 3, 255]);
     for (expanded, copied, rgba) in &images {
         let result = readback(expanded)?;
         assert_eq!(&result[..rgba.as_raw().len()], rgba.as_raw());
         assert!(result == readback(copied)?, "batched mip chain differs");
+        let reference = device.create_image_from_data(*copied.props(), ImageData::Single(rgba.as_raw()), vk::ImageCreateFlags::empty())?;
+        assert!(result == readback(&reference)?, "graphics-only reference differs");
     }
     // Drop a pending ring without polling, as on cancellation.
     let mut last = None;
@@ -152,6 +211,7 @@ fn check_batch_uploads(device: &Arc<VulkanDevice>) -> VulkanResult<()> {
                 Ok(())
             })?;
         }
+        cancelled.acquire_for_graphics()?;
     }
     assert_eq!(readback(&last.unwrap())?, [7, 13, 29, 255]);
     Ok(())

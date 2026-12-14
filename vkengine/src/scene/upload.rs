@@ -433,7 +433,7 @@ enum ImageUploadKey {
 pub struct ModelUploads {
     // Drop first: cancellation must retire pending commands before their images.
     #[cfg(feature = "gltf")]
-    ring: Option<crate::device::upload::UploadRing>,
+    pub(super) ring: Option<crate::device::upload::UploadRing>,
     pub(super) renderer: Option<u64>,
     images: HashMap<ImageUploadKey, Texture>,
     elapsed: std::time::Duration,

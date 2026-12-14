@@ -631,23 +631,20 @@ impl VulkanDevice {
         if mips.is_none() && params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
             return VkError::UnsupportedMipmapBlit { format: params.format }.into();
         }
-        let cmd_buffer = batch.cmd;
-        let src_buffer = batch.stage(self, size as u64)?;
+        let producer = batch.copy_queue(mips.is_some());
+        let cmd_buffer = batch.command(producer);
+        let src_buffer = batch.stage(self, producer, size as u64)?;
         data.write_to_buffer(&mut src_buffer.map()?);
         let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
         // SAFETY: The batch exclusively owns the recording and this image is new.
         unsafe {
-            if mips.is_some() {
-                self.transition_image_layout(
-                    cmd_buffer,
-                    *tex_image,
-                    params.subresource_range().level_count(1),
-                    ImageState::UNDEFINED,
-                    ImageState::COPY_DST,
-                );
-            } else {
-                tex_image.cmd_transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::TRANSFER_DST);
-            }
+            self.transition_image_layout(
+                cmd_buffer,
+                *tex_image,
+                params.subresource_range().level_count(1),
+                ImageState::UNDEFINED,
+                ImageState::COPY_DST,
+            );
         }
         // SAFETY: The copy layout verifies the staging size and the image region. The image
         // is in transfer-dst layout and the batch retains staging until completion.
@@ -659,12 +656,7 @@ impl VulkanDevice {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 slice::from_ref(&region),
             );
-            // generate mipmaps and set image to the final layout
-            if let Some(chain) = mips {
-                chain.record(&tex_image, batch, ImageState::COPY_DST);
-            } else {
-                tex_image.cmd_generate_mipmaps(cmd_buffer, ImageState::COPY_DST);
-            }
+            batch.finish(&tex_image, producer, ImageState::COPY_DST, mips);
         }
         drop(label);
 
@@ -1359,7 +1351,10 @@ impl VkImage {
             let mut height = params.height;
             for i in 1..params.mip_levels {
                 // prepare source mip level for reading
-                transition(i - 1, source(i - 1), ImageState::BLIT_SRC);
+                // A cross-family acquire may already have transitioned level zero.
+                if i > 1 || base != ImageState::BLIT_SRC {
+                    transition(i - 1, source(i - 1), ImageState::BLIT_SRC);
+                }
                 // perform the blit on the destination mip level
                 let width_2 = 1.max(width / 2);
                 let height_2 = 1.max(height / 2);
