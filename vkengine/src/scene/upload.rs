@@ -26,12 +26,12 @@ pub(super) struct ModelAssets {
 impl SceneModel {
     /// Upload native scenes using an existing engine.
     pub fn from_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Self> {
-        let (scenes, _) = upload_model(engine, data, ModelUploads::default())?;
+        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default())?;
         Ok(scenes)
     }
 }
 
-pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, mut uploads: ModelUploads) -> VulkanResult<(SceneModel, ModelAssets)> {
+pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
     let validation = started.elapsed();
@@ -53,10 +53,9 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, mut uploads:
     let batches = uploads.ring.as_ref().map_or(0, |ring| ring.submissions());
     #[cfg(not(feature = "gltf"))]
     let batches = 0;
-    let mut resources = upload_materials(engine, data, &mut uploads)?;
+    let mut resources = upload_materials(engine, data, uploads)?;
     let materials = materials_started.elapsed();
     let final_images = uploads.images.len() - early_images;
-    drop(uploads);
     let geometry_started = Instant::now();
     let default = MaterialDesc::default();
     let mut draw_records = Vec::with_capacity(primitive_count);
@@ -459,8 +458,9 @@ impl super::SceneRenderer {
     }
 
     /// Pull at most one batch of ready textures. Leaves the iterator untouched
-    /// when all command slots are in flight. Poll ModelUploads::is_complete
-    /// before integration to avoid waiting on the GPU.
+    /// when all command slots are in flight. Pass the uploads to
+    /// [`super::SceneRenderer::upload_model_with_textures`] once all batches
+    /// have been submitted. The renderer handles the GPU dependency.
     pub fn upload_gltf_batch(
         &self, uploads: &mut ModelUploads, requests: &mut impl Iterator<Item = crate::gltf::GltfTextureUpload>,
     ) -> VulkanResult<()> {
@@ -476,6 +476,12 @@ impl super::SceneRenderer {
 }
 
 impl ModelUploads {
+    /// Last successfully submitted upload. Its signal covers all earlier batches.
+    #[cfg(feature = "gltf")]
+    pub fn last_completion(&self) -> Option<&crate::GpuCompletion> {
+        self.ring.as_ref()?.last_completion()
+    }
+
     /// Poll the GPU timeline without waiting. True when all submitted batches have retired.
     #[cfg(feature = "gltf")]
     pub fn is_complete(&mut self) -> VulkanResult<bool> {

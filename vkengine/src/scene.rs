@@ -272,6 +272,8 @@ pub struct SceneRenderer {
     id: u64,
     next_asset_index: usize,
     models: HashMap<usize, RegisteredModel>,
+    #[cfg(feature = "gltf")]
+    retiring_uploads: crate::GpuRetirementQueue<ModelUploads>,
     environments: HashMap<usize, Environment>,
     diffuse_irradiance: DiffuseIrradiance,
     bake_diffuse_irradiance_variants: bool,
@@ -338,6 +340,8 @@ impl SceneRenderer {
             id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
             next_asset_index: 0,
             models: HashMap::new(),
+            #[cfg(feature = "gltf")]
+            retiring_uploads: Default::default(),
             environments: HashMap::new(),
             diffuse_irradiance: DiffuseIrradiance::default(),
             bake_diffuse_irradiance_variants: false,
@@ -363,12 +367,22 @@ impl SceneRenderer {
         self.upload_model_with_textures(data, ModelUploads::default())
     }
 
-    /// Reuse previously uploaded textures and upload any remaining assets.
-    pub fn upload_model_with_textures(&mut self, data: &ModelData, uploads: ModelUploads) -> VulkanResult<ModelId> {
+    /// Reuse submitted textures and upload any remaining assets. The next
+    /// frame waits on the GPU for texture sampling. Other uploads including
+    /// geometry can still require synchronous transfers.
+    pub fn upload_model_with_textures(&mut self, data: &ModelData, mut uploads: ModelUploads) -> VulkanResult<ModelId> {
         if uploads.renderer.is_some_and(|id| id != self.id) {
             return Err(VkError::invalid_argument("model upload", "uploads", "belongs to another renderer"));
         }
-        let (rendered, assets) = upload::upload_model(&self.engine, data, uploads)?;
+        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads)?;
+        #[cfg(feature = "gltf")]
+        if let Some(point) = uploads.last_completion().cloned() {
+            // Material textures are first sampled by fragment shaders. Keep the
+            // cache alive independently of the handle held by the next frame.
+            self.engine.wait_before_frame(point.at(vk::PipelineStageFlags::FRAGMENT_SHADER))?;
+            self.retiring_uploads.retain_until(&point, uploads);
+            self.retiring_uploads.collect()?;
+        }
         let placements = (0..rendered.scenes.len()).map(|_| Placements::default()).collect();
         let opaque_scenes = (0..rendered.scenes.len()).map(|_| None).collect();
         Ok(self.register_model(RegisteredModel {
@@ -796,6 +810,16 @@ impl SceneRenderer {
         self.engine.device()
     }
 
+    /// Completion of the last submitted frame, independent of presentation.
+    pub fn last_frame_completion(&self) -> Option<&crate::GpuCompletion> {
+        self.engine.last_frame_completion()
+    }
+
+    /// Add a GPU dependency to the next submitted frame.
+    pub fn wait_before_frame(&mut self, dependency: crate::GpuDependency) -> VulkanResult<()> {
+        self.engine.wait_before_frame(dependency)
+    }
+
     pub fn render(&mut self, frame: Frame<'_>) -> VulkanResult<FrameOutcome> {
         self.render_with_compute(frame, [])
     }
@@ -810,6 +834,8 @@ impl SceneRenderer {
     pub fn render_with_compute(
         &mut self, frame: Frame<'_>, compute_passes: impl IntoIterator<Item = ComputePayload>,
     ) -> VulkanResult<FrameOutcome> {
+        #[cfg(feature = "gltf")]
+        self.retiring_uploads.collect()?;
         self.scene(frame.scene)?;
         let environment = frame
             .environment

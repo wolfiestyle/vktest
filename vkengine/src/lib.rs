@@ -20,7 +20,9 @@ pub use baker::{Baker, ProceduralSky};
 pub use camera::CameraInput;
 pub use camera::{Camera, CameraController, CameraProjection};
 pub use create::{CreateFromInfo, VkOwned};
-pub use device::{CubeData, ImageData, TimelineSemaphore, VkBuffer, VkImage, VulkanDevice};
+pub use device::{
+    CubeData, GpuCompletion, GpuDependency, GpuRetirementQueue, ImageData, TimelineSemaphore, VkBuffer, VkImage, VulkanDevice,
+};
 pub use engine::{
     CmdBufferRing, ComputeCommands, ComputeContext, ComputePayload, DrawPayload, MAX_LIGHTS, OverlayContext, RecordingDrawCommands,
     SamplerOptions, UploadBuffer, VulkanEngine,

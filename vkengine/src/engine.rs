@@ -1,6 +1,6 @@
 use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
-use crate::device::{CubeData, ImageData, MappedMemory, TimelineSemaphore, VkBuffer, VulkanDevice};
+use crate::device::{CubeData, GpuCompletion, GpuDependency, ImageData, MappedMemory, VkBuffer, VulkanDevice};
 use crate::instance::{DeviceSelection, VULKAN_VERSION, VkVersion};
 use crate::pipeline::{GraphicsPipelineBuilder, GraphicsPipelineTarget, Pipeline};
 use crate::renderer::LightData;
@@ -81,6 +81,7 @@ pub struct VulkanEngine {
     main_cmd_buffers: CmdBufferRing,
     frame_state: Vec<FrameState>,
     current_frame: u64,
+    frame_dependency: Option<GpuDependency>,
     default_texture: Texture,
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
     #[cfg(feature = "scene")]
@@ -203,6 +204,7 @@ impl VulkanEngine {
             main_cmd_buffers,
             frame_state,
             current_frame: 0,
+            frame_dependency: None,
             default_texture,
             pipeline_cache,
             #[cfg(feature = "scene")]
@@ -719,6 +721,24 @@ impl VulkanEngine {
         self.uploaded_light_count = lights.len() as u32;
     }
 
+    /// Queue a GPU wait for the next submitted frame. Skipped frames keep the dependency.
+    pub fn wait_before_frame(&mut self, dependency: GpuDependency) -> VulkanResult<()> {
+        dependency.validate(&self.device)?;
+        match &mut self.frame_dependency {
+            Some(wait) => wait.merge(&dependency),
+            None => self.frame_dependency = Some(dependency),
+        }
+        Ok(())
+    }
+
+    /// Completion of the last graphics frame submitted, independent of presentation.
+    pub fn last_frame_completion(&self) -> Option<&GpuCompletion> {
+        let frame = self.current_frame.checked_sub(1)?;
+        self.frame_state[(frame % self.frame_state.len() as u64) as usize]
+            .completion
+            .as_ref()
+    }
+
     pub fn submit_draw_commands(&mut self, draw_commands: impl IntoIterator<Item = DrawPayload>) -> VulkanResult<bool> {
         self.submit_draw_commands_with_clear(draw_commands, None)
     }
@@ -805,7 +825,6 @@ impl VulkanEngine {
         let frame_idx = (self.current_frame % self.frame_state.len() as u64) as usize;
         let frame = &self.frame_state[frame_idx];
         let image_avail_sem = *frame.image_avail_sem;
-        let in_flight_sem = frame.in_flight_sem.handle();
         let command_buffer = self.main_cmd_buffers[self.current_frame];
         let cpu_preparation = preparation_started.elapsed();
 
@@ -852,25 +871,17 @@ impl VulkanEngine {
         self.prev_frame_time = self.last_frame_time;
         self.last_frame_time = Instant::now();
 
-        // submit work for the next frame
-        let next_frame = self.current_frame + 1;
-        let signal_values = [0, next_frame];
-        let signal_sems = [render_finish_sem, in_flight_sem];
-        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
-        let submit_info = vk::SubmitInfo::default()
-            .wait_semaphores(slice::from_ref(&image_avail_sem))
-            .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
-            .command_buffers(slice::from_ref(&command_buffer))
-            .signal_semaphores(&signal_sems)
-            .push_next(&mut timeline_info);
-        unsafe {
-            self.device
-                .with_queues(|graphics, _| self.device.queue_submit(graphics, slice::from_ref(&submit_info), vk::Fence::null()))
-                .describe_err("Failed to submit draw command buffer")?
-        }
-
+        // SAFETY: The primary and its referenced payloads remain in this frame
+        // slot until completion. Presentation still uses binary WSI semaphores.
+        frame.completion = Some(unsafe {
+            self.device.submit_graphics_inner(
+                slice::from_ref(&command_buffer),
+                self.frame_dependency.as_ref(),
+                Some((image_avail_sem, render_finish_sem)),
+            )
+        }?);
+        self.frame_dependency = None;
         self.cpu_time = cpu_time;
-        frame.wait_frame = next_frame;
         frame.payload = draws.scene;
         if let Some(composite) = draws.composite {
             if let Some(transmission) = composite.transmission {
@@ -981,7 +992,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let window = events.create_window(Window::default_attributes().with_visible(false))?;
     let mut engine = VulkanEngine::new(Arc::new(window), "Draw lifetime test", Default::default())?;
     assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_none());
-    let timeline = &engine.frame_state[0].in_flight_sem;
+    let timeline = engine.device.make_timeline_semaphore()?;
     timeline.wait_on_host(0, 0)?;
     assert!(matches!(
         timeline.wait_on_host(1, 0),
@@ -1084,10 +1095,17 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     ));
     assert!(foreign_recording.resources.is_empty());
     drop(foreign_recording);
+    // SAFETY: The empty submission only signals the other device's own timeline.
+    let foreign = unsafe { other_engine.device().submit_graphics(&[], &[]) }?;
+    assert!(engine.wait_before_frame(foreign.at(vk::PipelineStageFlags::TRANSFER)).is_err());
+    drop(foreign);
     drop((other_ring, other_engine, pipeline, next_pipeline, vertices, indices));
     let next = renderer.render(&engine, &cube)?;
     assert_ne!(delayed.cmd_buffer, next.cmd_buffer);
     assert!(engine.submit_draw_commands([next])?);
+    let first_frame = engine.last_frame_completion().unwrap().clone();
+    engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags::VERTEX_INPUT))?;
+    engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags::FRAGMENT_SHADER))?;
     if engine.device.dev_info().timestamp_valid_bits != 0 {
         assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_some());
     }
@@ -1095,6 +1113,7 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
         let draw = renderer.render(&engine, &cube)?;
         assert!(engine.submit_draw_commands([draw])?);
     }
+    assert!(engine.last_frame_completion().unwrap().value() > first_frame.value());
     drop(renderer);
     drop(cube);
     assert!(engine.submit_draw_commands([delayed, recorded])?);
@@ -1753,9 +1772,7 @@ struct CompletedFrame<'a> {
 
 impl CompletedFrame<'_> {
     fn timestamps(&self) -> Option<[u64; TimestampQueryPool::COUNT]> {
-        if self.state.wait_frame == 0 {
-            return None;
-        }
+        self.state.completion.as_ref()?;
         let pool = self.state.time_query.as_ref()?;
         // SAFETY: The wait succeeded for the nonzero value set by the submission that wrote this pool.
         unsafe { pool.read_completed() }
@@ -1764,9 +1781,8 @@ impl CompletedFrame<'_> {
 
 struct FrameState {
     image_avail_sem: VkOwned<vk::Semaphore>, // present -> image acquired
-    in_flight_sem: TimelineSemaphore,        // queue submit -> frame finished
+    completion: Option<GpuCompletion>,
     time_query: Option<TimestampQueryPool>,
-    wait_frame: u64,
     payload: Vec<DrawPayload>,
     compute_passes: Vec<ComputePayload>,
 }
@@ -1774,14 +1790,11 @@ struct FrameState {
 impl FrameState {
     fn new(device: &Arc<VulkanDevice>, gpu_timing: bool) -> VulkanResult<Self> {
         let mut image_avail_sem = device.make_semaphore(vk::SemaphoreType::BINARY)?;
-        let mut in_flight_sem = device.make_timeline_semaphore()?;
         let time_query = gpu_timing.then(|| TimestampQueryPool::new(device)).transpose()?;
         image_avail_sem.set_debug_name("Image available semaphore");
-        in_flight_sem.set_debug_name("In-flight semaphore");
         Ok(Self {
             image_avail_sem,
-            in_flight_sem,
-            wait_frame: 0,
+            completion: None,
             payload: vec![],
             compute_passes: vec![],
             time_query,
@@ -1789,14 +1802,16 @@ impl FrameState {
     }
 
     fn wait_for_completion(&self) -> VulkanResult<CompletedFrame<'_>> {
-        self.in_flight_sem.wait_on_host(self.wait_frame, u64::MAX)?;
+        if let Some(completion) = &self.completion {
+            completion.wait()?;
+        }
         Ok(CompletedFrame { state: self })
     }
 
     fn execute_on_finish(&mut self) {
         for pl in self.payload.drain(..) {
             if let Some(f) = pl.on_frame_finish {
-                f(self.in_flight_sem.device())
+                f(self.image_avail_sem.device())
             }
         }
         self.compute_passes.clear();
@@ -1807,8 +1822,7 @@ impl std::fmt::Debug for FrameState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrameState")
             .field("image_avail_sem", &self.image_avail_sem)
-            .field("in_flight_sem", &self.in_flight_sem)
-            .field("wait_frame", &self.wait_frame)
+            .field("completion", &self.completion)
             .field("time_query", &self.time_query)
             .finish_non_exhaustive()
     }

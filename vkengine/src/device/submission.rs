@@ -1,0 +1,242 @@
+//! Completion points on the graphics queue, shared by frames and transfers.
+use super::*;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+/// A submitted point on one device's graphics timeline. Clones identify the
+/// same submission. Dropping the handle neither waits nor cancels work.
+#[derive(Clone, Debug)]
+pub struct GpuCompletion {
+    device: Arc<VulkanDevice>,
+    value: u64,
+}
+
+impl GpuCompletion {
+    /// Values are comparable only on the same device and queue.
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
+    pub fn device(&self) -> &Arc<VulkanDevice> {
+        &self.device
+    }
+
+    pub fn is_complete(&self) -> VulkanResult<bool> {
+        Ok(self.device.completed_value()? >= self.value)
+    }
+
+    /// Returns false on timeout, including a zero-duration poll.
+    pub fn wait_timeout(&self, timeout: Duration) -> VulkanResult<bool> {
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        match self.device.wait_value(self.value, nanos) {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn wait(&self) -> VulkanResult<()> {
+        self.device
+            .wait_value(self.value, u64::MAX)
+            .describe_err("Failed to wait for GPU completion")
+    }
+
+    /// Wait in a later GPU submission at the first stage consuming the result.
+    /// Image layout transitions remain the caller's responsibility.
+    pub fn at(&self, stages: vk::PipelineStageFlags) -> GpuDependency {
+        GpuDependency {
+            completion: self.clone(),
+            stages,
+        }
+    }
+
+    // A failed host wait alone never permits freeing pending Vulkan resources.
+    pub(crate) fn retire(&self) -> VulkanResult<()> {
+        self.device.retire_value(self.value)
+    }
+}
+
+/// A GPU-side wait. Submissions combine waits on the graphics timeline.
+#[derive(Clone, Debug)]
+pub struct GpuDependency {
+    completion: GpuCompletion,
+    stages: vk::PipelineStageFlags,
+}
+
+impl GpuDependency {
+    pub(crate) fn validate(&self, device: &VulkanDevice) -> VulkanResult<()> {
+        use vk::PipelineStageFlags as S;
+        if !std::ptr::eq(self.completion.device.as_ref(), device) {
+            return Err(VkError::invalid_argument(
+                "graphics submit",
+                "dependency",
+                "completion belongs to another device",
+            ));
+        }
+        let supported = S::TOP_OF_PIPE
+            | S::DRAW_INDIRECT
+            | S::VERTEX_INPUT
+            | S::VERTEX_SHADER
+            | S::FRAGMENT_SHADER
+            | S::EARLY_FRAGMENT_TESTS
+            | S::LATE_FRAGMENT_TESTS
+            | S::COLOR_ATTACHMENT_OUTPUT
+            | S::COMPUTE_SHADER
+            | S::TRANSFER
+            | S::BOTTOM_OF_PIPE
+            | S::ALL_GRAPHICS
+            | S::ALL_COMMANDS;
+        if self.stages.is_empty() || !supported.contains(self.stages) {
+            return Err(VkError::invalid_argument(
+                "graphics submit",
+                "stages",
+                "unsupported or empty destination stages",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        debug_assert!(Arc::ptr_eq(&self.completion.device, &other.completion.device));
+        self.completion.value = self.completion.value.max(other.completion.value);
+        self.stages |= other.stages;
+    }
+}
+
+impl VulkanDevice {
+    pub(crate) fn completed_value(&self) -> VulkanResult<u64> {
+        // SAFETY: This timeline is private and lives as long as the device.
+        Ok(unsafe { self.get_semaphore_counter_value(self.graphics_timeline) }?)
+    }
+
+    fn wait_value(&self, value: u64, timeout: u64) -> ash::prelude::VkResult<()> {
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(slice::from_ref(&self.graphics_timeline))
+            .values(slice::from_ref(&value));
+        // SAFETY: Only successfully submitted values are exposed to callers.
+        unsafe { self.wait_semaphores(&info, timeout) }
+    }
+
+    pub(super) fn retire_value(&self, value: u64) -> VulkanResult<()> {
+        wait_for_transfer(self.wait_value(value, u64::MAX), || {
+            // SAFETY: Same queue as the original submission, under its host lock.
+            self.with_queues(|graphics, _| unsafe { self.queue_wait_idle(graphics) })
+        })
+        .describe_err("Device lost while retiring GPU resources")
+    }
+
+    /// Submit executable primary command buffers on the graphics queue.
+    ///
+    /// # Safety
+    /// Command buffers must belong to this device and queue family and satisfy
+    /// Vulkan submission and synchronization requirements. Retain their pools
+    /// and all referenced objects through completion, even if the handle is dropped.
+    pub unsafe fn submit_graphics(
+        self: &Arc<Self>, commands: &[vk::CommandBuffer], waits: &[GpuDependency],
+    ) -> VulkanResult<GpuCompletion> {
+        let mut dependency: Option<GpuDependency> = None;
+        for wait in waits {
+            wait.validate(self)?;
+            match &mut dependency {
+                Some(merged) => merged.merge(wait),
+                None => dependency = Some(wait.clone()),
+            }
+        }
+        // SAFETY: Caller supplies valid commands. No WSI semaphores are used.
+        unsafe { self.submit_graphics_inner(commands, dependency.as_ref(), None) }
+    }
+
+    /// # Safety
+    /// As for submit_graphics. The optional binary semaphore pair must be
+    /// the live acquire and presentation semaphores for the current image.
+    pub(crate) unsafe fn submit_graphics_inner(
+        self: &Arc<Self>, commands: &[vk::CommandBuffer], wait: Option<&GpuDependency>, wsi: Option<(vk::Semaphore, vk::Semaphore)>,
+    ) -> VulkanResult<GpuCompletion> {
+        let mut waits = [vk::Semaphore::null(); 2];
+        let mut stages = [vk::PipelineStageFlags::empty(); 2];
+        let mut values = [0; 2];
+        let mut n = 0;
+        let mut signals = [self.graphics_timeline, vk::Semaphore::null()];
+        if let Some((acquire, present)) = wsi {
+            waits[n] = acquire;
+            stages[n] = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            n += 1;
+            signals[1] = present;
+        }
+        if let Some(wait) = wait {
+            wait.validate(self)?;
+            waits[n] = self.graphics_timeline;
+            stages[n] = wait.stages;
+            values[n] = wait.completion.value;
+            n += 1;
+        }
+        let m = 1 + usize::from(wsi.is_some());
+        // Assign and publish in actual queue order, including across threads.
+        let mut queues = self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = queues
+            .submitted
+            .checked_add(1)
+            .ok_or(VkError::internal("graphics submit", "timeline exhausted"))?;
+        let signal_values = [value, 0];
+        let mut info = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&values[..n])
+            .signal_semaphore_values(&signal_values[..m]);
+        let submit = vk::SubmitInfo::default()
+            .command_buffers(commands)
+            .wait_semaphores(&waits[..n])
+            .wait_dst_stage_mask(&stages[..n])
+            .signal_semaphores(&signals[..m])
+            .push_next(&mut info);
+        // SAFETY: The queue is locked, wait values were previously submitted,
+        // and the signal strictly increases. The caller owns command lifetimes.
+        unsafe { self.queue_submit(queues.graphics, &[submit], vk::Fence::null()) }.describe_err("Failed to submit graphics commands")?;
+        queues.submitted = value;
+        Ok(GpuCompletion {
+            device: self.clone(),
+            value,
+        })
+    }
+}
+
+/// Retains resources independently of the caller's completion handle.
+/// Collect regularly from the owning thread. Shutdown drains outstanding work.
+pub struct GpuRetirementQueue<T> {
+    pending: VecDeque<(GpuCompletion, T)>,
+}
+
+impl<T> Default for GpuRetirementQueue<T> {
+    fn default() -> Self {
+        Self { pending: VecDeque::new() }
+    }
+}
+
+impl<T> GpuRetirementQueue<T> {
+    /// Add the last use of a resource. Register in submission order for prompt reclamation.
+    pub fn retain_until(&mut self, completion: &GpuCompletion, resource: T) {
+        self.pending.push_back((completion.clone(), resource));
+    }
+
+    /// Retire the completed prefix, in insertion order.
+    pub fn collect(&mut self) -> VulkanResult<usize> {
+        let mut count = 0;
+        while let Some((completion, _)) = self.pending.front() {
+            if !completion.is_complete()? {
+                break;
+            }
+            self.pending.pop_front();
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+impl<T> Drop for GpuRetirementQueue<T> {
+    fn drop(&mut self) {
+        for (completion, _) in &self.pending {
+            let _ = completion.retire();
+        }
+    }
+}
+
+#[cfg(all(test, feature = "winit", any(target_os = "windows", target_os = "linux")))]
+mod tests;

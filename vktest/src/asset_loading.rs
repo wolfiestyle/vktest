@@ -161,9 +161,7 @@ impl AssetLoads {
                 }
             });
             let uploads = &mut load.request.uploads;
-            let result = renderer
-                .upload_gltf_batch(uploads, &mut requests)
-                .and_then(|()| if drained { uploads.is_complete() } else { Ok(false) });
+            let result = renderer.upload_gltf_batch(uploads, &mut requests).map(|()| drained);
             if !matches!(result, Ok(false)) {
                 let stream = load.textures.take().unwrap();
                 let _ = stream.complete.send(result.map(|_| ()));
@@ -254,8 +252,8 @@ impl AssetLoad {
             });
             let decode = self.request.start_decode(executor, image_policy, environment_limit, send);
             self.decode = Some(Box::pin(async move {
-                // Preserve worker panics and import errors. Only successful models
-                // depend on the final timeline signal for their queued textures.
+                // Only wait until all accepted textures have been submitted.
+                // The renderer orders sampling on the GPU and retires staging.
                 let asset = decode.await?;
                 if matches!(asset, DecodedAsset::Model(_)) {
                     completion.await.map_err(|_| "texture upload queue closed")??;

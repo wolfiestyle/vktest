@@ -16,6 +16,8 @@ use std::slice;
 use std::sync::{Arc, Mutex};
 
 mod compute;
+mod submission;
+pub use submission::{GpuCompletion, GpuDependency, GpuRetirementQueue};
 pub(crate) mod upload;
 use upload::TextureBatch;
 #[cfg(feature = "image")]
@@ -30,6 +32,12 @@ const IMAGE_ATTACHMENT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_ra
         | vk::ImageUsageFlags::INPUT_ATTACHMENT.as_raw(),
 );
 
+struct QueueState {
+    graphics: vk::Queue,
+    present: vk::Queue,
+    submitted: u64,
+}
+
 pub struct VulkanDevice {
     pub(crate) instance: Arc<VulkanInstance>,
     dev_info: DeviceInfo,
@@ -38,7 +46,8 @@ pub struct VulkanDevice {
     rgb_pipelines: [std::sync::OnceLock<Option<rgb::ExpansionPipeline>>; 3],
     format_properties: Mutex<HashMap<vk::Format, vk::FormatProperties>>,
     // The two roles can identify the same Vulkan queue.
-    queues: Mutex<(vk::Queue, vk::Queue)>,
+    queues: Mutex<QueueState>,
+    graphics_timeline: vk::Semaphore,
     // Immutable samplers must survive their layouts, including layouts held after engine drop.
     samplers: Mutex<HashMap<SamplerOptions, vk::Sampler>>,
     // Held from command buffer allocation through completion and release.
@@ -68,8 +77,11 @@ impl VulkanDevice {
             .queue_family_index(dev_info.graphics_idx);
         // SAFETY: Logical device creation enabled this graphics queue family.
         let transfer_pool = guard_device_handle(&device, unsafe { pool_info.create(&device) }?);
-        // SAFETY: The default fence info contains no pointers or handles.
-        let transfer_fence = guard_device_handle(&device, unsafe { vk::FenceCreateInfo::default().create(&device) }?);
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        // SAFETY: Timeline semaphores are enabled at device creation. Own the
+        // raw handle here to avoid an Arc cycle from the device to itself.
+        let timeline = guard_device_handle(&device, unsafe { info.create(&device) }?);
 
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: (**instance).clone(),
@@ -80,7 +92,7 @@ impl VulkanDevice {
             allocation_sizes: Default::default(),
         })?;
 
-        let transfer_fence = transfer_fence.take();
+        let graphics_timeline = timeline.take();
         let transfer_pool = transfer_pool.take();
         let device = device.take();
         let this = Self {
@@ -92,12 +104,14 @@ impl VulkanDevice {
             format_properties: Default::default(),
             dev_info,
             device,
-            queues: Mutex::new((graphics_queue, present_queue)),
-            samplers: Default::default(),
-            transfer: Mutex::new(TransferState {
-                pool: transfer_pool,
-                fence: Some(transfer_fence),
+            queues: Mutex::new(QueueState {
+                graphics: graphics_queue,
+                present: present_queue,
+                submitted: 0,
             }),
+            graphics_timeline,
+            samplers: Default::default(),
+            transfer: Mutex::new(TransferState { pool: transfer_pool }),
             swapchain_fn,
             pushdesc_fn,
             allocator: ManuallyDrop::new(allocator.into()),
@@ -105,7 +119,7 @@ impl VulkanDevice {
 
         this.debug(|d| unsafe {
             d.set_object_name(transfer_pool, "One-time command pool");
-            d.set_object_name(transfer_fence, "One-time fence");
+            d.set_object_name(graphics_timeline, "Graphics queue completion");
         });
 
         Ok(this)
@@ -157,7 +171,7 @@ impl VulkanDevice {
     /// call engine operations that acquire the transfer pool (the transfer pool is locked first).
     pub fn with_queues<R>(&self, operation: impl FnOnce(vk::Queue, vk::Queue) -> R) -> R {
         let queues = self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        operation(queues.0, queues.1)
+        operation(queues.graphics, queues.present)
     }
 
     /// Waits for all queues while excluding concurrent host submissions and presentation.
@@ -200,7 +214,7 @@ impl VulkanDevice {
         self.make_semaphore(vk::SemaphoreType::TIMELINE).map(TimelineSemaphore)
     }
 
-    pub(crate) fn begin_one_time_commands(&self) -> VulkanResult<TransferCommands<'_>> {
+    pub(crate) fn begin_one_time_commands(self: &Arc<Self>) -> VulkanResult<TransferCommands<'_>> {
         let state = self.transfer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(state.pool)
@@ -834,10 +848,6 @@ impl TimelineSemaphore {
     pub fn set_debug_name(&mut self, name: &str) {
         self.0.set_debug_name(name);
     }
-
-    pub(crate) fn device(&self) -> &Arc<VulkanDevice> {
-        self.0.device()
-    }
 }
 
 impl VkOwned<vk::CommandPool> {
@@ -868,6 +878,10 @@ impl VkOwned<vk::DescriptorPool> {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
+        let submitted = self.queues.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).submitted;
+        if submitted != 0 {
+            let _ = self.retire_value(submitted);
+        }
         unsafe {
             #[cfg(feature = "image")]
             for slot in &mut self.rgb_pipelines {
@@ -880,9 +894,7 @@ impl Drop for VulkanDevice {
             ManuallyDrop::drop(&mut self.allocator);
             let transfer = self.transfer.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.device.destroy_command_pool(transfer.pool, None);
-            if let Some(fence) = transfer.fence {
-                self.device.destroy_fence(fence, None);
-            }
+            self.device.destroy_semaphore(self.graphics_timeline, None);
             self.device.destroy_device(None);
         }
     }
@@ -901,12 +913,11 @@ impl std::fmt::Debug for VulkanDevice {
 #[derive(Debug)]
 struct TransferState {
     pool: vk::CommandPool,
-    fence: Option<vk::Fence>,
 }
 
 #[must_use = "call submit_and_wait to execute the transfer, or drop the guard to discard it"]
 pub(crate) struct TransferCommands<'a> {
-    device: &'a VulkanDevice,
+    device: &'a Arc<VulkanDevice>,
     state: std::sync::MutexGuard<'a, TransferState>,
     buffer: vk::CommandBuffer,
     pending: bool,
@@ -930,56 +941,13 @@ impl TransferCommands<'_> {
         let device = self.device;
         // SAFETY: The guard keeps this buffer and its pool exclusively accessed.
         unsafe { device.end_command_buffer(self.buffer) }.describe_err("Failed to end recording command buffer")?;
-        let fence = match self.state.fence {
-            Some(fence) => fence,
-            None => {
-                // SAFETY: The default fence info creates an unsignaled fence on this device.
-                let fence = unsafe { vk::FenceCreateInfo::default().create(device) }?;
-                self.state.fence = Some(fence);
-                // SAFETY: The newly created fence is exclusively accessed by this transfer.
-                device.debug(|debug| unsafe { debug.set_object_name(fence, "One-time fence") });
-                fence
-            }
-        };
-        let info = vk::SubmitInfo::default().command_buffers(slice::from_ref(&self.buffer));
-        // SAFETY: The buffer is executable, the fence is unsignaled, and queue access is locked.
-        // The transfer caller owns the referenced resources until this method returns.
-        let result = device.with_queues(|graphics, _| unsafe { device.queue_submit(graphics, slice::from_ref(&info), fence) });
-        if result == Err(vk::Result::ERROR_DEVICE_LOST) {
-            self.discard_fence();
-        }
-        result.describe_err("Failed to submit transfer")?;
+        // SAFETY: The pool guard and all borrowed transfer resources remain
+        // live until the completion retires, even on a host wait failure.
+        let point = unsafe { device.submit_graphics(slice::from_ref(&self.buffer), &[]) }?;
         self.pending = true;
-
-        // SAFETY: The transfer state lock excludes other host access to this fence.
-        let wait = unsafe { device.wait_for_fences(slice::from_ref(&fence), true, u64::MAX) };
-        let completion = wait_for_transfer(wait, || {
-            // SAFETY: The fallback waits on the same graphics queue under its host lock.
-            device.with_queues(|graphics, _| unsafe { device.queue_wait_idle(graphics) })
-        });
-        // Device loss also ends Vulkan's pending-resource lifetime requirements.
+        let result = point.retire();
         self.pending = false;
-        if let Err(error) = completion {
-            self.discard_fence();
-            return Err(VkError::VulkanMsg("Transfer device lost while waiting for completion", error));
-        }
-
-        // SAFETY: The transfer has completed and the fence is still exclusively accessed.
-        if let Err(error) = unsafe { device.reset_fences(slice::from_ref(&fence)) } {
-            self.discard_fence();
-            if error == vk::Result::ERROR_DEVICE_LOST {
-                return Err(VkError::VulkanMsg("Transfer device lost while resetting its fence", error));
-            }
-            // The copy completed. The next transfer will allocate a new unsignaled fence.
-        }
-        Ok(())
-    }
-
-    fn discard_fence(&mut self) {
-        if let Some(fence) = self.state.fence.take() {
-            // SAFETY: The transfer completed or Vulkan reported device loss.
-            unsafe { self.device.destroy_fence(fence, None) };
-        }
+        result
     }
 }
 
@@ -996,16 +964,16 @@ impl Drop for TransferCommands<'_> {
 
 /// Returns only after completion or device loss, so the transfer's borrowed resources can be released.
 fn wait_for_transfer(
-    fence_result: ash::prelude::VkResult<()>, wait_idle: impl FnOnce() -> ash::prelude::VkResult<()>,
+    wait_result: ash::prelude::VkResult<()>, wait_idle: impl FnOnce() -> ash::prelude::VkResult<()>,
 ) -> ash::prelude::VkResult<()> {
-    match fence_result {
-        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => fence_result,
+    match wait_result {
+        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => wait_result,
         Err(wait_error) => match wait_idle() {
             result @ (Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) => result,
             Err(idle_error) => {
                 // Resources may still be in use. A subscriber panic must not bypass the abort.
                 let _report = std::panic::catch_unwind(|| {
-                    tracing::error!(fence_error = ?wait_error, queue_error = ?idle_error, "Cannot establish Vulkan transfer completion");
+                    tracing::error!(wait_error = ?wait_error, queue_error = ?idle_error, "Cannot establish Vulkan transfer completion");
                 });
                 std::process::abort();
             }
@@ -2065,7 +2033,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transfer_wait_uses_queue_idle_when_the_fence_wait_fails() {
+    fn transfer_wait_uses_queue_idle_when_the_timeline_wait_fails() {
         let failure = Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
         assert_eq!(wait_for_transfer(failure, || Ok(())), Ok(()));
         assert_eq!(

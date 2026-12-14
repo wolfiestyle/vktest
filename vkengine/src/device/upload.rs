@@ -68,16 +68,15 @@ mod ring {
 
     struct Slot {
         batch: TextureBatch,
-        signal: u64,
+        completion: Option<GpuCompletion>,
     }
 
     pub(crate) struct UploadRing {
-        _pool: VkOwned<vk::CommandPool>,
-        timeline: TimelineSemaphore,
+        pool: VkOwned<vk::CommandPool>,
+        last: Option<GpuCompletion>,
         slots: Vec<Slot>,
         free: Vec<VkBuffer>,
         submitted: u64,
-        completed: u64,
     }
 
     impl UploadRing {
@@ -92,36 +91,45 @@ mod ring {
                 .into_iter()
                 .map(|cmd| Slot {
                     batch: TextureBatch::new(cmd),
-                    signal: 0,
+                    completion: None,
                 })
                 .collect();
             Ok(Self {
-                _pool: pool,
-                timeline: device.make_timeline_semaphore()?,
+                pool: pool,
+                last: None,
                 slots,
                 free: Vec::new(),
                 submitted: 0,
-                completed: 0,
             })
         }
 
+        pub(crate) fn last_completion(&self) -> Option<&GpuCompletion> {
+            self.last.as_ref()
+        }
+
         pub(crate) fn poll(&mut self) -> VulkanResult<bool> {
-            if self.completed != self.submitted {
-                // SAFETY: This semaphore is live, timeline-typed and signaled only by this ring.
-                self.completed = unsafe { self.timeline.device().get_semaphore_counter_value(self.timeline.handle()) }?;
-                for slot in &mut self.slots {
-                    if slot.signal <= self.completed {
-                        slot.batch.views.clear();
-                        self.free.append(&mut slot.batch.staging);
+            if self.slots.iter().all(|slot| slot.completion.is_none()) {
+                return Ok(true);
+            }
+            let completed = self.pool.device().completed_value()?;
+            let mut idle = true;
+            for slot in &mut self.slots {
+                if let Some(point) = &slot.completion {
+                    if point.value() > completed {
+                        idle = false;
+                        continue;
                     }
+                    slot.completion = None;
+                    slot.batch.views.clear();
+                    self.free.append(&mut slot.batch.staging);
                 }
             }
-            Ok(self.completed == self.submitted)
+            Ok(idle)
         }
 
         pub(crate) fn available(&mut self) -> VulkanResult<bool> {
             self.poll()?;
-            Ok(self.slots[self.submitted as usize % QUEUE_DEPTH].signal <= self.completed)
+            Ok(self.slots[self.submitted as usize % QUEUE_DEPTH].completion.is_none())
         }
 
         pub(crate) fn submissions(&self) -> u64 {
@@ -133,11 +141,11 @@ mod ring {
         /// The caller must retain the destination images until completion or ring drop.
         pub(crate) unsafe fn record(&mut self, record: impl FnOnce(&mut TextureBatch) -> VulkanResult<()>) -> VulkanResult<bool> {
             let index = self.submitted as usize % QUEUE_DEPTH;
-            if self.slots[index].signal > self.completed && !self.available()? {
+            if self.slots[index].completion.is_some() && !self.available()? {
                 return Ok(false);
             }
             let slot = &mut self.slots[index];
-            let device = self.timeline.device();
+            let device = self.pool.device();
             let batch = &mut slot.batch;
             batch.pooled = true;
             batch.used = 0;
@@ -154,21 +162,12 @@ mod ring {
             if batch.used == 0 {
                 return Ok(true);
             }
-            let next = self
-                .submitted
-                .checked_add(1)
-                .ok_or(VkError::internal("texture upload", "timeline exhausted"))?;
-            let values = [next];
-            let signals = [self.timeline.handle()];
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-            let submit = vk::SubmitInfo::default()
-                .command_buffers(slice::from_ref(&cmd))
-                .signal_semaphores(&signals)
-                .push_next(&mut timeline);
-            // SAFETY: The queue lock serializes submissions. No fallible work
-            // intervenes between a successful submit and tracking its signal.
-            device.with_queues(|graphics, _| unsafe { device.queue_submit(graphics, &[submit], vk::Fence::null()) })?;
-            slot.signal = next;
+            let next = self.submitted + 1;
+            // SAFETY: The private pool and temporary resources live until the
+            // returned point retires. Callers retain all destination images.
+            let completion = unsafe { device.submit_graphics(&[cmd], &[]) }?;
+            slot.completion = Some(completion.clone());
+            self.last = Some(completion);
             self.submitted = next;
             tracing::debug!(batch = next, images = batch.used, reused = batch.reused, "Submitted texture batch");
             Ok(true)
@@ -177,20 +176,12 @@ mod ring {
 
     impl Drop for UploadRing {
         fn drop(&mut self) {
-            if self.completed == self.submitted {
-                return;
+            // All slots use the same queue. Its last signal covers earlier batches.
+            if self.slots.iter().any(|slot| slot.completion.is_some())
+                && let Some(last) = &self.last
+            {
+                let _ = last.retire();
             }
-            // Cancellation and synchronous consumers must also retire pending commands.
-            let device = self.timeline.device();
-            let handles = [self.timeline.handle()];
-            let values = [self.submitted];
-            let info = vk::SemaphoreWaitInfo::default().semaphores(&handles).values(&values);
-            // SAFETY: All signals were submitted to this queue. As with one-time
-            // transfers, never release pending resources on an inconclusive wait.
-            let wait = unsafe { device.wait_semaphores(&info, u64::MAX) };
-            let _ = wait_for_transfer(wait, || {
-                device.with_queues(|graphics, _| unsafe { device.queue_wait_idle(graphics) })
-            });
         }
     }
 }
