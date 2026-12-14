@@ -217,7 +217,7 @@ impl SceneCulling {
             // SAFETY: The frame ring reuses this query pool after its previous submission completes.
             unsafe {
                 timing.cmd_reset(cmd, 0, 2);
-                timing.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, 0);
+                timing.cmd_write_timestamp(cmd, vk::PipelineStageFlags2::TOP_OF_PIPE, 0);
             }
         }
         // SAFETY: All descriptors match the shader, and the pass retains their buffers.
@@ -225,20 +225,14 @@ impl SceneCulling {
         unsafe {
             commands.push_descriptor_set(0, &writes)?;
             commands.dispatch([groups_x, groups_y, 1])?;
-            let host_barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ);
-            device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                slice::from_ref(&host_barrier),
-                &[],
-                &[],
-            );
+            let host_barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ);
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&[host_barrier]));
             if let Some(timing) = &slot.timing {
-                timing.cmd_write_timestamp(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, 1);
+                timing.cmd_write_timestamp(cmd, vk::PipelineStageFlags2::COMPUTE_SHADER, 1);
             }
         }
         drop(label);

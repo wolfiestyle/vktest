@@ -379,7 +379,7 @@ impl SceneRenderer {
         if let Some(point) = uploads.last_completion().cloned() {
             // Material textures are first sampled by fragment shaders. Keep the
             // cache alive independently of the handle held by the next frame.
-            self.engine.wait_before_frame(point.at(vk::PipelineStageFlags::FRAGMENT_SHADER))?;
+            self.engine.wait_before_frame(point.at(vk::PipelineStageFlags2::FRAGMENT_SHADER))?;
             self.retiring_uploads.retain_until(&point, uploads);
             self.retiring_uploads.collect()?;
         }

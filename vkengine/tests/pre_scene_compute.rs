@@ -164,23 +164,17 @@ fn pre_scene_dispatches_execute_and_retain_resources() -> Result<(), Box<dyn std
             commands.bind_descriptor_sets(1, &[input_set], &[input_offset])?;
             commands.dispatch([1, 1, 1])?;
             if query == 1 {
-                let barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ);
-                device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[barrier],
-                    &[],
-                    &[],
-                );
+                let barrier = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ);
+                device.cmd_pipeline_barrier2(command_buffer, &vk::DependencyInfo::default().memory_barriers(&[barrier]));
             }
             if let Some(pool) = &queries {
                 commands.keep_alive(pool.clone());
                 pool.cmd_reset(command_buffer, query, 1);
-                pool.cmd_write_timestamp(command_buffer, vk::PipelineStageFlags::BOTTOM_OF_PIPE, query);
+                pool.cmd_write_timestamp(command_buffer, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, query);
             }
         }
         passes.push(commands.finish()?);

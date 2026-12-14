@@ -33,27 +33,23 @@ fn readback(image: &VkImage) -> VulkanResult<Vec<u8>> {
     // SAFETY: Freshly uploaded textures have no other users. All levels are
     // shader-readable and each region writes a disjoint part of the buffer.
     unsafe {
-        device.transition_image_layout_with_src_scope(
+        device.transition_image_layout(
             cmd,
             **image,
             params.subresource_range(),
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            (vk::AccessFlags::MEMORY_WRITE, vk::PipelineStageFlags::ALL_COMMANDS),
+            ImageState {
+                access: vk::AccessFlags2::MEMORY_WRITE,
+                ..ImageState::SAMPLED
+            },
+            ImageState::COPY_SRC,
         );
         device.cmd_copy_image_to_buffer(cmd, **image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *output, &regions);
-        let barrier = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ);
-        device.cmd_pipeline_barrier(
-            cmd,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::HOST,
-            vk::DependencyFlags::empty(),
-            &[barrier],
-            &[],
-            &[],
-        );
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ);
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&[barrier]));
     }
     commands.submit_and_wait()?;
     let mut bytes = vec![0; len];

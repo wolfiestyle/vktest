@@ -1,3 +1,4 @@
+use crate::ImageState;
 use crate::create::VkOwned;
 use crate::device::upload::TextureBatch;
 use crate::device::{ImageData, ImageParams, VkImage, VulkanDevice};
@@ -339,14 +340,11 @@ impl Texture {
     /// No other texture may share this image when recording a transition.
     /// This records the new tracked layout immediately. The caller must submit the transition
     /// in order on the graphics queue before any later use of this texture.
-    pub unsafe fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, new_layout: vk::ImageLayout) {
+    pub unsafe fn transition_layout(&mut self, cmd_buffer: vk::CommandBuffer, src: ImageState, dst: ImageState) {
+        debug_assert_eq!(self.info.image_layout, src.layout);
         // SAFETY: The caller controls the recording and this texture owns the image and range.
-        unsafe {
-            self.storage
-                .image
-                .cmd_transition_layout(cmd_buffer, self.info.image_layout, new_layout)
-        };
-        self.info.image_layout = new_layout;
+        unsafe { self.storage.image.cmd_transition_layout(cmd_buffer, src, dst) };
+        self.info.image_layout = dst.layout;
     }
 }
 

@@ -1,6 +1,7 @@
 #[cfg(feature = "scene")]
 use super::downsample::FilteredMipChain;
 use super::{DrawPayload, VulkanEngine};
+use crate::ImageState;
 use crate::VulkanResult;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{VkImage, VulkanDevice};
@@ -91,30 +92,30 @@ impl OpaqueSnapshot {
     }
 
     /// The base level contains the transmission background. The remaining mip levels may be discarded.
-    pub(super) unsafe fn prepare_mips(
-        &self, device: &VulkanDevice, commands: vk::CommandBuffer, base_layout: vk::ImageLayout,
-    ) -> VulkanResult<()> {
+    pub(super) unsafe fn prepare_mips(&self, device: &VulkanDevice, commands: vk::CommandBuffer, base: ImageState) -> VulkanResult<()> {
         let _label = device.command_label(commands, c"Prepare transmission snapshot mips", [0.20, 0.55, 0.55, 1.0]);
         #[cfg(feature = "scene")]
         if let Some(filtered) = &self.filtered_mips {
-            return unsafe { filtered.record(device, commands, &self.image, *self.base_view, base_layout) };
+            return unsafe { filtered.record(device, commands, &self.image, *self.base_view, base) };
         }
 
-        let transfer_dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         let base_range = self.base_range();
         unsafe {
-            if base_layout != transfer_dst {
-                device.transition_image_layout(commands, self.image.handle(), base_range, base_layout, transfer_dst);
-            }
             if self.image.props().mip_levels > 1 {
                 let remaining = vk::ImageSubresourceRange {
                     base_mip_level: 1,
                     level_count: self.image.props().mip_levels - 1,
                     ..base_range
                 };
-                device.transition_image_layout(commands, self.image.handle(), remaining, vk::ImageLayout::UNDEFINED, transfer_dst);
+                device.transition_image_layout(
+                    commands,
+                    self.image.handle(),
+                    remaining,
+                    ImageState::UNDEFINED,
+                    ImageState::BLIT_DST,
+                );
             }
-            self.image.cmd_generate_mipmaps(commands);
+            self.image.cmd_generate_mipmaps(commands, base);
         }
         Ok(())
     }
@@ -176,8 +177,8 @@ impl HdrTarget {
     pub(super) unsafe fn capture_opaque(
         &self, device: &VulkanDevice, commands: vk::CommandBuffer, snapshot: &OpaqueSnapshot,
     ) -> VulkanResult<()> {
-        let color_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let transfer_dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let color_layout = ImageState::COLOR_ATTACHMENT;
+        let transfer_dst = ImageState::COPY_DST;
         unsafe {
             let base_layout = if let Some(msaa) = &self.msaa {
                 msaa.image.cmd_transition_layout(commands, color_layout, color_layout);
@@ -211,8 +212,8 @@ impl HdrTarget {
                 commands,
                 destination.handle(),
                 range,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ImageState::COPY_DST,
+                ImageState::COLOR_ATTACHMENT,
             );
             self.prepare_opaque_resolve(device, commands, snapshot);
             self.reuse_depth(commands);
@@ -222,9 +223,9 @@ impl HdrTarget {
     unsafe fn copy_scene_color(
         device: &VulkanDevice, commands: vk::CommandBuffer, source: &VkImage, destination: &VkImage, range: vk::ImageSubresourceRange,
     ) {
-        let color = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let transfer_src = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-        let transfer_dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let color = ImageState::COLOR_ATTACHMENT;
+        let transfer_src = ImageState::COPY_SRC;
+        let transfer_dst = ImageState::COPY_DST;
         let layers = vk::ImageSubresourceLayers::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .layer_count(1);
@@ -234,13 +235,13 @@ impl HdrTarget {
             .extent(source.props().extent());
         unsafe {
             source.cmd_transition_layout(commands, color, transfer_src);
-            device.transition_image_layout(commands, destination.handle(), range, vk::ImageLayout::UNDEFINED, transfer_dst);
+            device.transition_image_layout(commands, destination.handle(), range, ImageState::UNDEFINED, transfer_dst);
             device.cmd_copy_image(
                 commands,
                 source.handle(),
-                transfer_src,
+                transfer_src.layout,
                 destination.handle(),
-                transfer_dst,
+                transfer_dst.layout,
                 slice::from_ref(&region),
             );
             source.cmd_transition_layout(commands, transfer_src, color);
@@ -248,7 +249,7 @@ impl HdrTarget {
     }
 
     pub(super) unsafe fn reuse_depth(&self, commands: vk::CommandBuffer) {
-        let layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        let layout = ImageState::DEPTH_ATTACHMENT;
         unsafe { self.depth.image.cmd_transition_layout(commands, layout, layout) };
     }
 
@@ -260,8 +261,8 @@ impl HdrTarget {
                     commands,
                     snapshot.image.handle(),
                     snapshot.base_range(),
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    ImageState::UNDEFINED,
+                    ImageState::COLOR_ATTACHMENT,
                 );
             }
         }
@@ -269,28 +270,24 @@ impl HdrTarget {
 
     /// The submitting frame slot has completed, so all previous accesses to these images are finished.
     pub(super) unsafe fn begin_rendering(&self, commands: vk::CommandBuffer) {
-        let color = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let color = ImageState::COLOR_ATTACHMENT;
         unsafe {
-            self.color.image.cmd_transition_layout(commands, vk::ImageLayout::UNDEFINED, color);
+            self.color.image.cmd_transition_layout(commands, ImageState::UNDEFINED, color);
             if let Some(msaa) = &self.msaa {
-                msaa.image.cmd_transition_layout(commands, vk::ImageLayout::UNDEFINED, color);
+                msaa.image.cmd_transition_layout(commands, ImageState::UNDEFINED, color);
             }
-            self.depth.image.cmd_transition_layout(
-                commands,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            );
+            self.depth
+                .image
+                .cmd_transition_layout(commands, ImageState::UNDEFINED, ImageState::DEPTH_ATTACHMENT);
         }
     }
 
     /// Publish the single-sampled color attachment after the HDR rendering scope ends.
     pub(super) unsafe fn finish_rendering(&self, commands: vk::CommandBuffer) {
         unsafe {
-            self.color.image.cmd_transition_layout(
-                commands,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
+            self.color
+                .image
+                .cmd_transition_layout(commands, ImageState::COLOR_ATTACHMENT, ImageState::FRAGMENT_SAMPLED);
         }
     }
 }

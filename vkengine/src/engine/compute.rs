@@ -157,14 +157,16 @@ impl ComputePayload {
         if passes.is_empty() {
             return;
         }
-        let access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
-        let memory = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        let access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+        let stages = vk::PipelineStageFlags2::ALL_COMMANDS;
+        let memory = vk::MemoryBarrier2::default()
+            .src_stage_mask(stages)
+            .dst_stage_mask(stages)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
             .dst_access_mask(access);
-        let stages = vk::PipelineStageFlags::ALL_COMMANDS;
         // The barriers cover prior queue work, boundaries between passes, and later scene reads.
         // The recording API leaves image layout transitions to the caller.
-        let barrier = || unsafe { device.cmd_pipeline_barrier(primary, stages, stages, vk::DependencyFlags::empty(), &[memory], &[], &[]) };
+        let barrier = || unsafe { device.cmd_pipeline_barrier2(primary, &vk::DependencyInfo::default().memory_barriers(&[memory])) };
         barrier();
         for pass in passes {
             // SAFETY: The payload owns an executable, one-shot secondary for this device.

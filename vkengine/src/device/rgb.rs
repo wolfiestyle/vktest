@@ -194,16 +194,16 @@ impl VulkanDevice {
         // SAFETY: The graphics queue supports compute. The exclusive batch
         // retains staging and the integer view until completion.
         unsafe {
-            self.transition_image_layout(cmd, *image, base, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            self.transition_image_layout(cmd, *image, base, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE);
             if params.mip_levels > 1 {
                 let rest = params.subresource_range().base_mip_level(1).level_count(params.mip_levels - 1);
-                self.transition_image_layout(cmd, *image, rest, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                self.transition_image_layout(cmd, *image, rest, ImageState::UNDEFINED, ImageState::BLIT_DST);
             }
             self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
             self.pushdesc_fn
                 .cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, kernel.layout, 0, &writes);
             self.device.cmd_dispatch(cmd, x, y, 1);
-            image.finish_mipmaps(cmd, vk::ImageLayout::GENERAL);
+            image.cmd_generate_mipmaps(cmd, ImageState::COMPUTE_STORAGE_WRITE);
         }
         batch.views.push(view);
         tracing::debug!(?storage, size = ?[params.width, params.height], elapsed = ?started.elapsed(), "Recorded GPU RGB expansion");

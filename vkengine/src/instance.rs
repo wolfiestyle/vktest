@@ -261,6 +261,10 @@ impl VulkanInstance {
             tracing::debug!(device = %name, required_feature = "timelineSemaphore", "Skipping device missing a required feature");
             return Err(VkError::UnsuitableDevice);
         }
+        if features13.synchronization2 == vk::FALSE {
+            tracing::debug!(device = %name, required_feature = "synchronization2", "Skipping device missing a required feature");
+            return Err(VkError::UnsuitableDevice);
+        }
         if features13.dynamic_rendering == vk::FALSE {
             tracing::debug!(device = %name, required_feature = "dynamicRendering", "Skipping device missing a required feature");
             return Err(VkError::UnsuitableDevice);
@@ -432,7 +436,9 @@ impl VulkanInstance {
                 .descriptor_binding_partially_bound(true)
                 .descriptor_binding_update_unused_while_pending(true);
         }
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
 
         let extensions: Vec<_> = DEVICE_EXTENSIONS
             .into_iter()

@@ -124,7 +124,7 @@ impl Baker {
         let label = device.command_label(cmd_buffer, c"Bake diffuse irradiance SH", BAKE_LABEL_COLOR);
         // SAFETY: The recording is exclusive and the resource bindings remain live until submission completes.
         unsafe {
-            coefficients.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
+            coefficients.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE);
             let mut compute = commands.compute();
             compute.bind_pipeline(&pipeline)?;
             compute.push_descriptor_set(
@@ -144,9 +144,11 @@ impl Baker {
                         .image_info(slice::from_ref(&coefficients.info)),
                 ],
             )?;
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            let barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
             let tile_groups = [groups_per_layer, 1, props.layers];
             let passes = [
                 (BakePass::MeasureLuminance, tile_groups),
@@ -156,20 +158,12 @@ impl Baker {
             ];
             for (index, (pass, groups)) in passes.into_iter().enumerate() {
                 if index != 0 {
-                    device.cmd_pipeline_barrier(
-                        cmd_buffer,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[barrier],
-                        &[],
-                        &[],
-                    );
+                    device.cmd_pipeline_barrier2(cmd_buffer, &vk::DependencyInfo::default().memory_barriers(&[barrier]));
                 }
                 compute.push_constant_block(&BakeParams { groups_per_layer, projection, pass: pass as u32 })?;
                 compute.dispatch(groups)?;
             }
-            coefficients.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            coefficients.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED);
         }
         drop(label);
         commands.submit_and_wait()?;

@@ -20,14 +20,13 @@ fn graphics_timeline_completion() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the queue behind a host-controlled wait to test a guaranteed
     // pending point, even on drivers that finish empty submissions immediately.
     let gate = device.make_timeline_semaphore()?;
-    let handles = [gate.handle()];
-    let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&[1]);
-    let wait = vk::SubmitInfo::default()
-        .wait_semaphores(&handles)
-        .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
-        .push_next(&mut timeline);
+    let gate_wait = [vk::SemaphoreSubmitInfo::default()
+        .semaphore(gate.handle())
+        .value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+    let wait = vk::SubmitInfo2::default().wait_semaphore_infos(&gate_wait);
     // SAFETY: The externally synchronized queue waits on the live gate below.
-    device.with_queues(|queue, _| unsafe { device.queue_submit(queue, &[wait], vk::Fence::null()) })?;
+    device.with_queues(|queue, _| unsafe { device.queue_submit2(queue, &[wait], vk::Fence::null()) })?;
     let mut retirements = GpuRetirementQueue::default();
     let resource = Arc::new(());
     let weak = Arc::downgrade(&resource);
@@ -39,8 +38,8 @@ fn graphics_timeline_completion() -> Result<(), Box<dyn std::error::Error>> {
             device.submit_graphics(
                 &[],
                 &[
-                    first.at(vk::PipelineStageFlags::TRANSFER),
-                    second.at(vk::PipelineStageFlags::COMPUTE_SHADER),
+                    first.at(vk::PipelineStageFlags2::TRANSFER),
+                    second.at(vk::PipelineStageFlags2::COMPUTE_SHADER),
                 ],
             )
         }?;
@@ -64,7 +63,7 @@ fn graphics_timeline_completion() -> Result<(), Box<dyn std::error::Error>> {
     assert!(joined.wait_timeout(Duration::ZERO)?);
     assert_eq!(retirements.collect()?, 1);
     assert!(weak.upgrade().is_none());
-    for invalid in [vk::PipelineStageFlags::empty(), vk::PipelineStageFlags::HOST] {
+    for invalid in [vk::PipelineStageFlags2::empty(), vk::PipelineStageFlags2::HOST] {
         assert!(unsafe { device.submit_graphics(&[], &[joined.at(invalid)]) }.is_err());
     }
 
@@ -107,8 +106,9 @@ fn benchmark(device: &Arc<VulkanDevice>) -> VulkanResult<()> {
             let start = Instant::now();
             for _ in 0..128 {
                 if index == 0 {
-                    let submit = vk::SubmitInfo::default().command_buffers(&commands);
-                    device.with_queues(|q, _| unsafe { device.queue_submit(q, &[submit], *fence) })?;
+                    let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(commands[0])];
+                    let submit = vk::SubmitInfo2::default().command_buffer_infos(&infos);
+                    device.with_queues(|q, _| unsafe { device.queue_submit2(q, &[submit], *fence) })?;
                     let result = unsafe { device.wait_for_fences(&[*fence], true, u64::MAX) };
                     wait_for_transfer(result, || device.with_queues(|q, _| unsafe { device.queue_wait_idle(q) }))?;
                     unsafe { device.reset_fences(&[*fence]) }?;

@@ -1,7 +1,8 @@
 use super::{SamplerOptions, VulkanEngine};
+use crate::ImageState;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ComputeRecording, VkImage, VulkanDevice};
-use crate::{Pipeline, VkError, VulkanResult};
+use crate::{Pipeline, VulkanResult};
 use ash::vk;
 use inline_spirv::include_spirv;
 use std::{slice, sync::Arc};
@@ -69,46 +70,26 @@ impl FilteredMipChain {
     /// image has been retained with this chain, and only its base level has live
     /// contents. Base writes must come from a transfer or color attachment resolve.
     pub(super) unsafe fn record(
-        &self, device: &VulkanDevice, commands: vk::CommandBuffer, image: &VkImage, base_view: vk::ImageView, base_layout: vk::ImageLayout,
+        &self, device: &VulkanDevice, commands: vk::CommandBuffer, image: &VkImage, base_view: vk::ImageView, base: ImageState,
     ) -> VulkanResult<()> {
-        let (source_stage, source_access) = match base_layout {
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL => (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE),
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            ),
-            _ => {
-                return Err(VkError::invalid_argument(
-                    "FilteredMipChain::record",
-                    "base_layout",
-                    "expected a copied or resolved image",
-                ));
-            }
-        };
         let _label = device.command_label(commands, c"Filter HDR mip chain", [0.24, 0.58, 0.48, 1.0]);
         let readable = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         let writable = vk::ImageLayout::GENERAL;
-        let readers = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER;
-        let barrier = vk::ImageMemoryBarrier::default()
-            .image(image.handle())
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        let sampled = ImageState {
+            stages: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            ..ImageState::FRAGMENT_SAMPLED
+        };
         let initial = [
-            barrier
-                .old_layout(base_layout)
-                .new_layout(readable)
-                .src_access_mask(source_access)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .subresource_range(mip_range(0, 1)),
-            barrier
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(writable)
-                .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .subresource_range(mip_range(1, self.views.len() as u32)),
+            base.barrier_to(sampled, image.handle(), mip_range(0, 1)),
+            ImageState::UNDEFINED.barrier_to(
+                ImageState::COMPUTE_STORAGE_WRITE,
+                image.handle(),
+                mip_range(1, self.views.len() as u32),
+            ),
         ];
         // SAFETY: The first barrier publishes the opaque color to the filter and later sampling.
         // All other levels can be discarded because this frame will rewrite them.
-        unsafe { device.cmd_pipeline_barrier(commands, source_stage, readers, vk::DependencyFlags::empty(), &[], &[], &initial) };
+        unsafe { device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(&initial)) };
         let mut source_view = base_view;
         let mut size = image.props().size();
         let mut compute = unsafe { ComputeRecording::new(device, commands) };
@@ -127,25 +108,15 @@ impl FilteredMipChain {
                     .image_info(slice::from_ref(&target)),
             ];
             size = (size / 2).max(glam::UVec2::ONE);
-            let written = barrier
-                .old_layout(writable)
-                .new_layout(readable)
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .subresource_range(mip_range(index as u32 + 1, 1));
+            let written = ImageState::COMPUTE_STORAGE_WRITE.barrier_to(sampled, image.handle(), mip_range(index as u32 + 1, 1));
             // SAFETY: The views select disjoint levels. Publish this level before the next
             // dispatch reads it, and before the transmission fragment shader samples it.
             unsafe {
                 compute.push_descriptor_set(0, &writes)?;
                 compute.dispatch([size.x.div_ceil(8), size.y.div_ceil(8), 1])?;
-                device.cmd_pipeline_barrier(
+                device.cmd_pipeline_barrier2(
                     commands,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    readers,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    slice::from_ref(&written),
+                    &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&written)),
                 );
             }
             source_view = **target_view;

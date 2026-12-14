@@ -1,3 +1,4 @@
+use crate::ImageState;
 use crate::camera::Camera;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{CubeData, GpuCompletion, GpuDependency, ImageData, MappedMemory, VkBuffer, VulkanDevice};
@@ -487,13 +488,15 @@ impl VulkanEngine {
         // SAFETY: The primary command buffer is exclusively recording on this device,
         // and the source stage matches the acquire semaphore's wait stage for this image.
         unsafe {
-            self.device.transition_image_layout_with_src_scope(
+            self.device.transition_image_layout(
                 cmd_buffer,
                 self.swapchain.images[image_idx],
                 Swapchain::SUBRESOURCE_RANGE,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                (vk::AccessFlags::empty(), vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT),
+                ImageState {
+                    stages: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    ..ImageState::UNDEFINED
+                },
+                ImageState::COLOR_ATTACHMENT,
             );
         }
         let clear_color = draws
@@ -504,9 +507,9 @@ impl VulkanEngine {
                 composite.scene.begin_rendering(cmd_buffer);
             } else {
                 let depth_image = self.swapchain.depth_image.as_ref().expect("missing depth image");
-                depth_image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                depth_image.cmd_attachment_reuse_barrier(cmd_buffer, ImageState::DEPTH_ATTACHMENT);
                 if let Some(image) = &self.swapchain.msaa_image {
-                    image.cmd_attachment_reuse_barrier(cmd_buffer, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                    image.cmd_attachment_reuse_barrier(cmd_buffer, ImageState::COLOR_ATTACHMENT);
                 }
             }
             if let Some(pool) = time_query {
@@ -537,11 +540,9 @@ impl VulkanEngine {
                     }
                     if let Some(snapshot_blends) = &transmission.snapshot_blends {
                         {
-                            let _rendering = self.device.command_label(
-                                cmd_buffer,
-                                c"Blend alpha into transmission snapshot",
-                                [0.20, 0.55, 0.55, 1.0],
-                            );
+                            let _rendering =
+                                self.device
+                                    .command_label(cmd_buffer, c"Blend alpha into transmission snapshot", [0.20, 0.55, 0.55, 1.0]);
                             composite.scene.prepare_snapshot_blends(&self.device, cmd_buffer, snapshot);
                             self.record_draw_scope(
                                 cmd_buffer,
@@ -549,14 +550,16 @@ impl VulkanEngine {
                                 slice::from_ref(snapshot_blends),
                                 &snapshot.blend_color_attachment(composite.scene.target.samples()),
                                 Some(
-                                    &composite.scene.depth_attachment()
+                                    &composite
+                                        .scene
+                                        .depth_attachment()
                                         .load_op(vk::AttachmentLoadOp::LOAD)
                                         .store_op(vk::AttachmentStoreOp::STORE),
                                 ),
                             );
                         }
                         composite.scene.reuse_depth(cmd_buffer);
-                        snapshot.prepare_mips(&self.device, cmd_buffer, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+                        snapshot.prepare_mips(&self.device, cmd_buffer, ImageState::COLOR_ATTACHMENT)?;
                     } else {
                         composite.scene.capture_opaque(&self.device, cmd_buffer, snapshot)?;
                     }
@@ -612,8 +615,8 @@ impl VulkanEngine {
                 cmd_buffer,
                 self.swapchain.images[image_idx],
                 Swapchain::SUBRESOURCE_RANGE,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::PRESENT_SRC_KHR,
+                ImageState::COLOR_ATTACHMENT,
+                ImageState::PRESENT,
             );
             drop(frame_label);
             self.device
@@ -1097,15 +1100,15 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     drop(foreign_recording);
     // SAFETY: The empty submission only signals the other device's own timeline.
     let foreign = unsafe { other_engine.device().submit_graphics(&[], &[]) }?;
-    assert!(engine.wait_before_frame(foreign.at(vk::PipelineStageFlags::TRANSFER)).is_err());
+    assert!(engine.wait_before_frame(foreign.at(vk::PipelineStageFlags2::TRANSFER)).is_err());
     drop(foreign);
     drop((other_ring, other_engine, pipeline, next_pipeline, vertices, indices));
     let next = renderer.render(&engine, &cube)?;
     assert_ne!(delayed.cmd_buffer, next.cmd_buffer);
     assert!(engine.submit_draw_commands([next])?);
     let first_frame = engine.last_frame_completion().unwrap().clone();
-    engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags::VERTEX_INPUT))?;
-    engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags::FRAGMENT_SHADER))?;
+    engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags2::VERTEX_INPUT))?;
+    engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags2::FRAGMENT_SHADER))?;
     if engine.device.dev_info().timestamp_valid_bits != 0 {
         assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_some());
     }
@@ -1701,9 +1704,9 @@ impl VkOwned<vk::QueryPool> {
 
     /// # Safety
     /// The command buffer must be recording on this device, and the query and stage
-    /// must satisfy `vkCmdWriteTimestamp`. Keep the pool alive through execution.
-    pub unsafe fn cmd_write_timestamp(&self, commands: vk::CommandBuffer, stage: vk::PipelineStageFlags, query: u32) {
-        unsafe { self.device().cmd_write_timestamp(commands, stage, **self, query) };
+    /// must satisfy `vkCmdWriteTimestamp2`. Keep the pool alive through execution.
+    pub unsafe fn cmd_write_timestamp(&self, commands: vk::CommandBuffer, stage: vk::PipelineStageFlags2, query: u32) {
+        unsafe { self.device().cmd_write_timestamp2(commands, stage, **self, query) };
     }
 
     /// # Safety
@@ -1746,8 +1749,8 @@ impl TimestampQueryPool {
     /// timestamps. The query must have been reset, and the pool must outlive the submission.
     unsafe fn cmd_write(&self, commands: vk::CommandBuffer, timestamp: FrameTimestamp) {
         let stage = match timestamp {
-            FrameTimestamp::Start => vk::PipelineStageFlags::TOP_OF_PIPE,
-            FrameTimestamp::End => vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            FrameTimestamp::Start => vk::PipelineStageFlags2::TOP_OF_PIPE,
+            FrameTimestamp::End => vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
         };
         unsafe { self.0.cmd_write_timestamp(commands, stage, timestamp as u32) };
     }

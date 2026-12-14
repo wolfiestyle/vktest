@@ -43,7 +43,7 @@ impl GpuCompletion {
 
     /// Wait in a later GPU submission at the first stage consuming the result.
     /// Image layout transitions remain the caller's responsibility.
-    pub fn at(&self, stages: vk::PipelineStageFlags) -> GpuDependency {
+    pub fn at(&self, stages: vk::PipelineStageFlags2) -> GpuDependency {
         GpuDependency {
             completion: self.clone(),
             stages,
@@ -60,12 +60,12 @@ impl GpuCompletion {
 #[derive(Clone, Debug)]
 pub struct GpuDependency {
     completion: GpuCompletion,
-    stages: vk::PipelineStageFlags,
+    stages: vk::PipelineStageFlags2,
 }
 
 impl GpuDependency {
     pub(crate) fn validate(&self, device: &VulkanDevice) -> VulkanResult<()> {
-        use vk::PipelineStageFlags as S;
+        use vk::PipelineStageFlags2 as S;
         if !std::ptr::eq(self.completion.device.as_ref(), device) {
             return Err(VkError::invalid_argument(
                 "graphics submit",
@@ -83,6 +83,13 @@ impl GpuDependency {
             | S::COLOR_ATTACHMENT_OUTPUT
             | S::COMPUTE_SHADER
             | S::TRANSFER
+            | S::COPY
+            | S::BLIT
+            | S::CLEAR
+            | S::RESOLVE
+            | S::INDEX_INPUT
+            | S::VERTEX_ATTRIBUTE_INPUT
+            | S::PRE_RASTERIZATION_SHADERS
             | S::BOTTOM_OF_PIPE
             | S::ALL_GRAPHICS
             | S::ALL_COMMANDS;
@@ -152,22 +159,39 @@ impl VulkanDevice {
     pub(crate) unsafe fn submit_graphics_inner(
         self: &Arc<Self>, commands: &[vk::CommandBuffer], wait: Option<&GpuDependency>, wsi: Option<(vk::Semaphore, vk::Semaphore)>,
     ) -> VulkanResult<GpuCompletion> {
-        let mut waits = [vk::Semaphore::null(); 2];
-        let mut stages = [vk::PipelineStageFlags::empty(); 2];
-        let mut values = [0; 2];
+        let command = |&buffer| vk::CommandBufferSubmitInfo::default().command_buffer(buffer);
+        // Keep single-buffer uploads and frames allocation-free.
+        let single;
+        let multiple;
+        let buffers: &[_] = match commands {
+            [] => &[],
+            [buffer] => {
+                single = command(buffer);
+                slice::from_ref(&single)
+            }
+            _ => {
+                multiple = commands.iter().map(command).collect::<Vec<_>>();
+                &multiple
+            }
+        };
+        let mut waits = [vk::SemaphoreSubmitInfo::default(); 2];
         let mut n = 0;
-        let mut signals = [self.graphics_timeline, vk::Semaphore::null()];
+        // Retirement and presentation must cover the entire submission.
+        let signal = vk::SemaphoreSubmitInfo::default().stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let mut signals = [signal; 2];
         if let Some((acquire, present)) = wsi {
-            waits[n] = acquire;
-            stages[n] = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            waits[n] = waits[n]
+                .semaphore(acquire)
+                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
             n += 1;
-            signals[1] = present;
+            signals[1] = signal.semaphore(present);
         }
         if let Some(wait) = wait {
             wait.validate(self)?;
-            waits[n] = self.graphics_timeline;
-            stages[n] = wait.stages;
-            values[n] = wait.completion.value;
+            waits[n] = waits[n]
+                .semaphore(self.graphics_timeline)
+                .value(wait.completion.value)
+                .stage_mask(wait.stages);
             n += 1;
         }
         let m = 1 + usize::from(wsi.is_some());
@@ -177,19 +201,14 @@ impl VulkanDevice {
             .submitted
             .checked_add(1)
             .ok_or(VkError::internal("graphics submit", "timeline exhausted"))?;
-        let signal_values = [value, 0];
-        let mut info = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&values[..n])
-            .signal_semaphore_values(&signal_values[..m]);
-        let submit = vk::SubmitInfo::default()
-            .command_buffers(commands)
-            .wait_semaphores(&waits[..n])
-            .wait_dst_stage_mask(&stages[..n])
-            .signal_semaphores(&signals[..m])
-            .push_next(&mut info);
+        signals[0] = signal.semaphore(self.graphics_timeline).value(value);
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(buffers)
+            .wait_semaphore_infos(&waits[..n])
+            .signal_semaphore_infos(&signals[..m]);
         // SAFETY: The queue is locked, wait values were previously submitted,
         // and the signal strictly increases. The caller owns command lifetimes.
-        unsafe { self.queue_submit(queues.graphics, &[submit], vk::Fence::null()) }.describe_err("Failed to submit graphics commands")?;
+        unsafe { self.queue_submit2(queues.graphics, &[submit], vk::Fence::null()) }.describe_err("Failed to submit graphics commands")?;
         queues.submitted = value;
         Ok(GpuCompletion {
             device: self.clone(),

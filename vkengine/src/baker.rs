@@ -1,3 +1,4 @@
+use crate::ImageState;
 use crate::create::{CreateFromInfo, VkOwned};
 use crate::device::{ComputeRecording, ImageParams, VulkanDevice};
 use crate::engine::{SamplerOptions, VulkanEngine};
@@ -316,7 +317,7 @@ impl Baker {
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-        unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
+        unsafe { irrmap.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE) };
         // SAFETY: This bake records outside rendering and keeps the pipeline and images live until the wait.
         unsafe {
             let mut compute = commands.compute();
@@ -344,24 +345,19 @@ impl Baker {
                 bins_per_layer.y.div_ceil(IRRMAP_WG_SIZE),
                 source_props.layers,
             ])?;
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ);
-            self.device.cmd_pipeline_barrier(
-                cmd_buffer,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
+            let barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ);
+            self.device
+                .cmd_pipeline_barrier2(cmd_buffer, &vk::DependencyInfo::default().memory_barriers(&[barrier]));
             constants.integrate = 1;
             compute.push_constant_block(&constants)?;
             compute.dispatch([IRRMAP_SIZE / IRRMAP_WG_SIZE, IRRMAP_SIZE / IRRMAP_WG_SIZE, 6])?;
         }
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-        unsafe { irrmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
+        unsafe { irrmap.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED) };
         drop(label);
         commands.submit_and_wait()?;
         tracing::info!(elapsed = ?started.elapsed(), "Generated irradiance map");
@@ -403,7 +399,7 @@ impl Baker {
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-        unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
+        unsafe { prefmap.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE) };
         // SAFETY: The pipeline and mip views live through the wait. Each dispatch writes its own mip.
         unsafe {
             let mut compute = commands.compute();
@@ -434,7 +430,7 @@ impl Baker {
             }
         }
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-        unsafe { prefmap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
+        unsafe { prefmap.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED) };
         drop(label);
         commands.submit_and_wait()?;
         tracing::info!(elapsed = ?started.elapsed(), "Generated prefiltered environment map");
@@ -454,7 +450,7 @@ impl Baker {
         let cmd_buffer = commands.buffer();
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-        unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL) };
+        unsafe { brdf_lut.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE) };
         // SAFETY: The initialized storage image and pipeline remain live until the wait.
         unsafe {
             let mut compute = commands.compute();
@@ -469,7 +465,7 @@ impl Baker {
             compute.dispatch([BRDFLUT_WG, BRDFLUT_WG, 1])?;
         }
         // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
-        unsafe { brdf_lut.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) };
+        unsafe { brdf_lut.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED) };
         drop(label);
         commands.submit_and_wait()?;
         tracing::info!(elapsed = ?started.elapsed(), "Generated BRDF lookup table");
@@ -632,17 +628,30 @@ unsafe fn write_cubemap(
     // SAFETY: The image and recording are exclusive to this bake. The caller binds
     // the resources used by the dispatch, and the blits use the checked format.
     unsafe {
-        cubemap.transition_layout(cmd_buffer, vk::ImageLayout::GENERAL);
+        cubemap.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE);
         let mut compute = commands.compute();
         bind(&mut compute, &cubemap.info)?;
         let workgroups = face_size.div_ceil(CUBEMAP_WG_SIZE);
         compute.dispatch([workgroups, workgroups, 6])?;
         if gen_mipmaps {
-            cubemap.transition_layout(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-            cubemap.image().cmd_generate_mipmaps(cmd_buffer);
+            if params.mip_levels > 1 {
+                let rest = vk::ImageSubresourceRange {
+                    base_mip_level: 1,
+                    level_count: params.mip_levels - 1,
+                    ..params.subresource_range()
+                };
+                device.transition_image_layout(
+                    cmd_buffer,
+                    cubemap.image().handle(),
+                    rest,
+                    ImageState::COMPUTE_STORAGE_WRITE,
+                    ImageState::BLIT_DST,
+                );
+            }
+            cubemap.image().cmd_generate_mipmaps(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE);
             cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         } else {
-            cubemap.transition_layout(cmd_buffer, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            cubemap.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED);
         }
     }
     drop(label);

@@ -16,6 +16,8 @@ use std::slice;
 use std::sync::{Arc, Mutex};
 
 mod compute;
+mod image_state;
+pub use image_state::ImageState;
 mod submission;
 pub use submission::{GpuCompletion, GpuDependency, GpuRetirementQueue};
 pub(crate) mod upload;
@@ -463,71 +465,14 @@ impl VulkanDevice {
         }
     }
 
-    fn layout_to_access_and_stage(layout: vk::ImageLayout, is_dst: bool) -> (vk::AccessFlags, vk::PipelineStageFlags) {
-        match layout {
-            vk::ImageLayout::UNDEFINED if !is_dst => (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE),
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (vk::AccessFlags::TRANSFER_READ, vk::PipelineStageFlags::TRANSFER),
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL => (vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TRANSFER),
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::FRAGMENT_SHADER),
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL if is_dst => (
-                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            ),
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            ),
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-            ),
-            vk::ImageLayout::GENERAL => (vk::AccessFlags::SHADER_WRITE, vk::PipelineStageFlags::COMPUTE_SHADER),
-            vk::ImageLayout::PRESENT_SRC_KHR if is_dst => (vk::AccessFlags::empty(), vk::PipelineStageFlags::BOTTOM_OF_PIPE),
-            _ => panic!("Unsupported layout transition"),
-        }
-    }
-
     /// # Safety
-    /// The command buffer must be recording on this device with exclusive host access to it and
-    /// its pool. The image, subresources, layouts and synchronization must be valid for the barrier.
+    /// The command buffer must be recording with exclusive host access. The range
+    /// and scopes must cover the actual prior and subsequent uses on this queue.
     pub unsafe fn transition_image_layout(
-        &self, cmd_buffer: vk::CommandBuffer, image: vk::Image, subresource: vk::ImageSubresourceRange, old_layout: vk::ImageLayout,
-        new_layout: vk::ImageLayout,
+        &self, cmd_buffer: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, src: ImageState, dst: ImageState,
     ) {
-        let src_scope = Self::layout_to_access_and_stage(old_layout, false);
-        // SAFETY: The caller guarantees the transition and its synchronization are valid.
-        unsafe { self.transition_image_layout_with_src_scope(cmd_buffer, image, subresource, old_layout, new_layout, src_scope) };
-    }
-
-    /// # Safety
-    /// The requirements of `transition_image_layout` apply. The source stages must support
-    /// the supplied access mask, and the source scope must cover the prior uses being synchronized.
-    pub(crate) unsafe fn transition_image_layout_with_src_scope(
-        &self, cmd_buffer: vk::CommandBuffer, image: vk::Image, subresource: vk::ImageSubresourceRange, old_layout: vk::ImageLayout,
-        new_layout: vk::ImageLayout, (src_access, src_stage): (vk::AccessFlags, vk::PipelineStageFlags),
-    ) {
-        let (dst_access, dst_stage) = Self::layout_to_access_and_stage(new_layout, true);
-
-        let barrier = vk::ImageMemoryBarrier::default()
-            .image(image)
-            .old_layout(old_layout)
-            .new_layout(new_layout)
-            .src_access_mask(src_access)
-            .dst_access_mask(dst_access)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .subresource_range(subresource);
-        unsafe {
-            self.device.cmd_pipeline_barrier(
-                cmd_buffer,
-                src_stage,
-                dst_stage,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                slice::from_ref(&barrier),
-            );
-        }
+        let barriers = [src.barrier_to(dst, image, range)];
+        unsafe { self.cmd_pipeline_barrier2(cmd_buffer, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) };
     }
 
     pub(crate) fn create_image_from_mips(self: &Arc<Self>, size: UVec2, format: vk::Format, mips: &[&[u8]]) -> VulkanResult<VkImage> {
@@ -557,28 +502,11 @@ impl VulkanDevice {
         let cmd = commands.buffer();
         let label = self.command_label(cmd, c"Upload texture mip levels", TRANSFER_LABEL_COLOR);
         // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
-        unsafe { image.cmd_transition_layout(cmd, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
+        unsafe { image.cmd_transition_layout(cmd, ImageState::UNDEFINED, ImageState::COPY_DST) };
         unsafe {
             self.device
                 .cmd_copy_buffer_to_image(cmd, *staging, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
-            let barrier = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(*image)
-                .subresource_range(params.subresource_range());
-            self.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                slice::from_ref(&barrier),
-            );
+            image.cmd_transition_layout(cmd, ImageState::COPY_DST, ImageState::SAMPLED);
         }
         drop(label);
         commands.submit_and_wait()?;
@@ -666,7 +594,7 @@ impl VulkanDevice {
         data.write_to_buffer(&mut src_buffer.map()?);
         let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
         // SAFETY: The batch exclusively owns the recording and this image is new.
-        unsafe { tex_image.cmd_transition_layout(cmd_buffer, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
+        unsafe { tex_image.cmd_transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::TRANSFER_DST) };
         // SAFETY: The copy layout verifies the staging size and the image region. The image
         // is in transfer-dst layout and the batch retains staging until completion.
         unsafe {
@@ -678,7 +606,7 @@ impl VulkanDevice {
                 slice::from_ref(&region),
             );
             // generate mipmaps and set image to the final layout
-            tex_image.cmd_generate_mipmaps(cmd_buffer);
+            tex_image.cmd_generate_mipmaps(cmd_buffer, ImageState::COPY_DST);
         }
         drop(label);
 
@@ -1199,23 +1127,18 @@ impl MemoryObject<vk::Buffer, BufferParams> {
             self.device
                 .cmd_copy_buffer(cmd_buffer, self.handle(), dst_buffer.handle(), slice::from_ref(&copy_region));
             if dst_buffer.props().usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) {
-                let barrier = vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                let barrier = vk::BufferMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .buffer(dst_buffer.handle())
                     .offset(dst_offset)
                     .size(copy_region.size);
-                self.device.cmd_pipeline_barrier(
-                    cmd_buffer,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    slice::from_ref(&barrier),
-                    &[],
-                );
+                self.device
+                    .cmd_pipeline_barrier2(cmd_buffer, &vk::DependencyInfo::default().buffer_memory_barriers(&[barrier]));
             }
         }
         drop(label);
@@ -1332,97 +1255,46 @@ impl VkImage {
     /// # Safety
     /// The command buffer must be recording on this device with exclusive host access.
     /// Both layouts and synchronization must be valid for every subresource of this image.
-    pub(crate) unsafe fn cmd_transition_layout(
-        &self, cmd_buffer: vk::CommandBuffer, old_layout: vk::ImageLayout, new_layout: vk::ImageLayout,
-    ) {
+    pub(crate) unsafe fn cmd_transition_layout(&self, cmd_buffer: vk::CommandBuffer, src: ImageState, dst: ImageState) {
         unsafe {
             self.device
-                .transition_image_layout(cmd_buffer, self.handle, self.props.subresource_range(), old_layout, new_layout)
+                .transition_image_layout(cmd_buffer, self.handle, self.props.subresource_range(), src, dst)
         };
     }
 
     /// # Safety
     /// The command buffer must be recording on this device with exclusive host access.
     /// The image must be the corresponding color or depth attachment, and its contents may be discarded.
-    pub(crate) unsafe fn cmd_attachment_reuse_barrier(&self, cmd_buffer: vk::CommandBuffer, layout: vk::ImageLayout) {
-        let (src_access, src_stage) = match layout {
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            ),
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-            ),
-            _ => panic!("Unsupported image barrier"),
+    pub(crate) unsafe fn cmd_attachment_reuse_barrier(&self, cmd_buffer: vk::CommandBuffer, attachment: ImageState) {
+        let discard = ImageState {
+            layout: vk::ImageLayout::UNDEFINED,
+            ..attachment
         };
-        let range = self.props.subresource_range();
-        unsafe {
-            self.device.transition_image_layout_with_src_scope(
-                cmd_buffer,
-                self.handle,
-                range,
-                vk::ImageLayout::UNDEFINED,
-                layout,
-                (src_access, src_stage),
-            )
-        };
+        unsafe { self.cmd_transition_layout(cmd_buffer, discard, attachment) };
     }
 
     /// # Safety
-    /// The command buffer must be recording on this device. The full image must be in
+    /// The command buffer must be recording on this device. Level zero must match base, and remaining levels must be in
     /// TRANSFER_DST_OPTIMAL, with usage and format features that support the required blits.
-    pub(crate) unsafe fn cmd_generate_mipmaps(&self, cmd_buffer: vk::CommandBuffer) {
-        // SAFETY: The caller supplies the transfer destination layout for all levels.
-        unsafe { self.finish_mipmaps(cmd_buffer, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
-    }
-
-    /// # Safety
-    /// As for cmd_generate_mipmaps, except level zero can also be a compute-written GENERAL image.
-    unsafe fn finish_mipmaps(&self, cmd_buffer: vk::CommandBuffer, base_layout: vk::ImageLayout) {
+    pub(crate) unsafe fn cmd_generate_mipmaps(&self, cmd_buffer: vk::CommandBuffer, base: ImageState) {
         let params = self.props;
-        let source = |level| {
-            let layout = if level == 0 {
-                base_layout
-            } else {
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL
-            };
-            let (access, stage) = VulkanDevice::layout_to_access_and_stage(layout, false);
-            (layout, access, stage)
-        };
+        let source = |level| if level == 0 { base } else { ImageState::BLIT_DST };
         let _label = (params.mip_levels > 1).then(|| self.device.command_label(cmd_buffer, c"Generate mipmaps", TRANSFER_LABEL_COLOR));
         unsafe {
             let aspect_mask = params.aspect_flags();
-            let mut barrier = vk::ImageMemoryBarrier::default()
-                .image(self.handle)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask,
-                    base_mip_level: 0,
+            let transition = |level, src, dst| {
+                let range = vk::ImageSubresourceRange {
+                    base_mip_level: level,
                     level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: params.layers,
-                });
+                    ..params.subresource_range()
+                };
+                self.device.transition_image_layout(cmd_buffer, self.handle, range, src, dst);
+            };
             let mut width = params.width;
             let mut height = params.height;
             for i in 1..params.mip_levels {
                 // prepare source mip level for reading
-                barrier.subresource_range.base_mip_level = i - 1;
-                let (layout, access, stage) = source(barrier.subresource_range.base_mip_level);
-                barrier.old_layout = layout;
-                barrier.new_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-                barrier.src_access_mask = access;
-                barrier.dst_access_mask = vk::AccessFlags::TRANSFER_READ;
-                self.device.cmd_pipeline_barrier(
-                    cmd_buffer,
-                    stage,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    slice::from_ref(&barrier),
-                );
+                transition(i - 1, source(i - 1), ImageState::BLIT_SRC);
                 // perform the blit on the destination mip level
                 let width_2 = 1.max(width / 2);
                 let height_2 = 1.max(height / 2);
@@ -1464,40 +1336,13 @@ impl VkImage {
                     slice::from_ref(&blit),
                     vk::Filter::LINEAR,
                 );
-                // transition the source level into shader read
-                barrier.old_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-                barrier.new_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-                barrier.src_access_mask = vk::AccessFlags::TRANSFER_READ;
-                barrier.dst_access_mask = vk::AccessFlags::SHADER_READ;
-                self.device.cmd_pipeline_barrier(
-                    cmd_buffer,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    slice::from_ref(&barrier),
-                );
+                transition(i - 1, ImageState::BLIT_SRC, ImageState::SAMPLED);
                 // use the current destination image as the source for the next iteration
                 width = width_2;
                 height = height_2;
             }
-            // transition the last mip level
-            barrier.subresource_range.base_mip_level = params.mip_levels - 1;
-            let (layout, access, stage) = source(barrier.subresource_range.base_mip_level);
-            barrier.old_layout = layout;
-            barrier.new_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-            barrier.src_access_mask = access;
-            barrier.dst_access_mask = vk::AccessFlags::SHADER_READ;
-            self.device.cmd_pipeline_barrier(
-                cmd_buffer,
-                stage,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                slice::from_ref(&barrier),
-            );
+            let last = params.mip_levels - 1;
+            transition(last, source(last), ImageState::SAMPLED);
         }
     }
 
@@ -1542,20 +1387,23 @@ impl VkImage {
         let label = self.device.command_label(cmd_buffer, c"Update texture", TRANSFER_LABEL_COLOR);
         // Synchronize prior graphics or compute uses on this queue, including sampled reads.
         let src_access = if current_layout == vk::ImageLayout::UNDEFINED {
-            vk::AccessFlags::empty()
+            vk::AccessFlags2::empty()
         } else {
-            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
         };
         // SAFETY: The caller supplies layout and ownership. The pool lock covers recording,
         // and validation established the usage, format, copy bounds, and staging size.
         unsafe {
-            self.device.transition_image_layout_with_src_scope(
+            self.device.transition_image_layout(
                 cmd_buffer,
                 self.handle,
                 params.subresource_range(),
-                current_layout,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                (src_access, vk::PipelineStageFlags::ALL_COMMANDS),
+                ImageState {
+                    layout: current_layout,
+                    stages: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    access: src_access,
+                },
+                ImageState::TRANSFER_DST,
             );
             self.device.cmd_copy_buffer_to_image(
                 cmd_buffer,
@@ -1564,7 +1412,7 @@ impl VkImage {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 slice::from_ref(&region),
             );
-            self.cmd_generate_mipmaps(cmd_buffer);
+            self.cmd_generate_mipmaps(cmd_buffer, ImageState::COPY_DST);
         }
         drop(label);
         commands.submit_and_wait()
