@@ -144,5 +144,68 @@ fn rgb_upload() -> Result<(), Box<dyn std::error::Error>> {
             times[0][3], times[1][3]
         );
     }
+    #[cfg(feature = "gltf")]
+    check_batch_uploads(&gpu)?;
+    Ok(())
+}
+
+#[cfg(feature = "gltf")]
+fn check_batch_uploads(device: &Arc<VulkanDevice>) -> VulkanResult<()> {
+    use crate::device::upload::UploadRing;
+    use crate::engine::QUEUE_DEPTH;
+
+    let mut images = Vec::new();
+    let mut ring = UploadRing::new(device)?;
+    // Exceed the ring depth twice, varying the source data on every wrap.
+    let count = 2 * QUEUE_DEPTH + 1;
+    for index in 0..count {
+        let params = ImageParams {
+            width: 257,
+            height: 129,
+            mip_levels: 9,
+            format: vk::Format::R8G8B8A8_SRGB,
+            ..Default::default()
+        };
+        let mut rgb = input(8, params.width, params.height).into_rgb8();
+        rgb.as_mut()[0] = index as u8;
+        let rgba = DynamicImage::ImageRgb8(rgb.clone()).into_rgba8();
+        // SAFETY: images outlives the ring, including on failure.
+        while !unsafe {
+            ring.record(|batch| {
+                let expanded = device.record_rgb(params, rgb.as_raw(), batch)?.expect("RGB8 expansion");
+                let copied = device.record_image(params, ImageData::Single(rgba.as_raw()), vk::ImageCreateFlags::empty(), batch)?;
+                images.push((expanded, copied, rgba.clone()));
+                Ok(())
+            })?
+        } {
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(ring.submissions(), count as u64);
+    while !ring.poll()? {
+        std::thread::yield_now();
+    }
+    for (expanded, copied, rgba) in &images {
+        let result = readback(expanded)?;
+        assert_eq!(&result[..rgba.as_raw().len()], rgba.as_raw());
+        assert!(result == readback(copied)?, "batched mip chain differs");
+    }
+    // Drop a pending ring without polling, as on cancellation.
+    let mut last = None;
+    {
+        let mut cancelled = UploadRing::new(device)?;
+        let params = ImageParams {
+            format: vk::Format::R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        // SAFETY: last outlives cancelled.
+        unsafe {
+            cancelled.record(|batch| {
+                last = device.record_rgb(params, &[7, 13, 29], batch)?;
+                Ok(())
+            })?;
+        }
+    }
+    assert_eq!(readback(&last.unwrap())?, [7, 13, 29, 255]);
     Ok(())
 }

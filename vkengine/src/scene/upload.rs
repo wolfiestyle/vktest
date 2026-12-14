@@ -1,6 +1,7 @@
 use super::basis_texture::BasisUpload;
 use super::material::{MaterialBindings, ModelResources};
 use super::{Scene, SceneMesh, SceneModel, UploadedMesh};
+use crate::device::upload::TextureBatch;
 #[cfg(feature = "gltf")]
 use crate::model::{GltfImageFailure, GltfImagePolicy};
 use crate::model::{
@@ -48,6 +49,10 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, mut uploads:
     let materials_started = Instant::now();
     let early_images = uploads.images.len();
     let early_upload_time = uploads.elapsed;
+    #[cfg(feature = "gltf")]
+    let batches = uploads.ring.as_ref().map_or(0, |ring| ring.submissions());
+    #[cfg(not(feature = "gltf"))]
+    let batches = 0;
     let mut resources = upload_materials(engine, data, &mut uploads)?;
     let materials = materials_started.elapsed();
     let final_images = uploads.images.len() - early_images;
@@ -132,6 +137,7 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, mut uploads:
         meshes = meshes.len(),
         textures = data.textures.len(),
         early_images,
+        batches,
         final_images,
         ?early_upload_time,
         ?validation,
@@ -426,6 +432,9 @@ enum ImageUploadKey {
 /// Per-model GPU images prepared while CPU import is still in progress.
 #[derive(Default)]
 pub struct ModelUploads {
+    // Drop first: cancellation must retire pending commands before their images.
+    #[cfg(feature = "gltf")]
+    ring: Option<crate::device::upload::UploadRing>,
     pub(super) renderer: Option<u64>,
     images: HashMap<ImageUploadKey, Texture>,
     elapsed: std::time::Duration,
@@ -446,14 +455,78 @@ impl super::SceneRenderer {
                 "belongs to another renderer",
             ));
         }
-        uploads.prepare(&self.engine, request)
+        uploads.prepare(&self.engine, request, None)
+    }
+
+    /// Pull at most one batch of ready textures. Leaves the iterator untouched
+    /// when all command slots are in flight. Poll ModelUploads::is_complete
+    /// before integration to avoid waiting on the GPU.
+    pub fn upload_gltf_batch(
+        &self, uploads: &mut ModelUploads, requests: &mut impl Iterator<Item = crate::gltf::GltfTextureUpload>,
+    ) -> VulkanResult<()> {
+        if *uploads.renderer.get_or_insert(self.id) != self.id {
+            return Err(VkError::invalid_argument(
+                "texture upload",
+                "uploads",
+                "belongs to another renderer",
+            ));
+        }
+        uploads.submit(&self.engine, requests)
     }
 }
 
 impl ModelUploads {
+    /// Poll the GPU timeline without waiting. True when all submitted batches have retired.
     #[cfg(feature = "gltf")]
-    fn prepare(&mut self, engine: &VulkanEngine, request: crate::gltf::GltfTextureUpload) -> VulkanResult<()> {
+    pub fn is_complete(&mut self) -> VulkanResult<bool> {
+        self.ring.as_mut().map_or(Ok(true), |ring| ring.poll())
+    }
+
+    #[cfg(feature = "gltf")]
+    fn submit(&mut self, engine: &VulkanEngine, requests: &mut impl Iterator<Item = crate::gltf::GltfTextureUpload>) -> VulkanResult<()> {
+        if let Some(ring) = &mut self.ring
+            && !ring.available()?
+        {
+            return Ok(());
+        }
+        let Some(first) = requests.next() else { return Ok(()) };
+        // A failed recording must never publish uninitialized cache entries.
+        // Declare the ring last so it retires before the cache even on unwind.
+        let mut cache = std::mem::take(self);
+        let mut ring = match cache.ring.take() {
+            Some(ring) => ring,
+            None => crate::device::upload::UploadRing::new(engine.device())?,
+        };
         let started = Instant::now();
+        // SAFETY: prepare retains every destination in cache.images. The ring
+        // drops first on both failure and successful ownership transfer.
+        let submitted = unsafe {
+            ring.record(|batch| {
+                // Soft limits keep bursts of small images from monopolizing one slot.
+                let mut bytes = 0;
+                for request in std::iter::once(first).chain(requests).take(8) {
+                    bytes += request.pixels.bytes.len();
+                    cache.prepare(engine, request, Some(batch))?;
+                    if bytes >= 48 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                Ok(())
+            })?
+        };
+        debug_assert!(submitted, "a checked slot cannot become busy without a submission");
+        cache.elapsed += started.elapsed();
+        cache.ring = Some(ring);
+        *self = cache;
+        Ok(())
+    }
+
+    #[cfg(feature = "gltf")]
+    fn prepare(
+        &mut self, engine: &VulkanEngine, request: crate::gltf::GltfTextureUpload, batch: Option<&mut TextureBatch>,
+    ) -> VulkanResult<()> {
+        let started = Instant::now();
+        let recording = batch.is_some();
         let bytes = request.pixels.bytes.clone();
         let before = self.images.len();
         // Defer unsupported-format diagnostics to the model's strict/fallback policy.
@@ -464,12 +537,15 @@ impl ModelUploads {
             &[TextureImage::Pixels(request.pixels)],
             [false; 2],
             self,
+            batch,
             |_, _, _| Ok(()),
         )?;
-        self.elapsed += started.elapsed();
+        if !recording {
+            self.elapsed += started.elapsed();
+        }
         if self.images.len() != before {
             self.sources.push(bytes);
-            tracing::debug!(texture = request.id.0, elapsed = ?started.elapsed(), "Uploaded glTF texture during import");
+            tracing::debug!(texture = request.id.0, recording, elapsed = ?started.elapsed(), "Prepared glTF texture upload");
         }
         Ok(())
     }
@@ -491,7 +567,7 @@ pub(crate) fn upload_texture(engine: &VulkanEngine, id: TextureId, data: &Textur
 fn upload_texture_strict(
     engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage], usage: [bool; 2], uploaded: &mut ModelUploads,
 ) -> VulkanResult<Texture> {
-    upload_texture_source(engine, id, data, images, usage, uploaded, |_, failure, reason| {
+    upload_texture_source(engine, id, data, images, usage, uploaded, None, |_, failure, reason| {
         strict_source_failure(id, failure, reason)
     })?
     .ok_or(VkError::internal("upload_texture", "strict texture upload returned no texture"))
@@ -518,7 +594,7 @@ fn upload_material_texture(
             error.report_once(reported);
             return Ok(None);
         }
-        return upload_texture_source(engine, id, data, &model.images, usage, uploaded, |image, failure, reason| {
+        return upload_texture_source(engine, id, data, &model.images, usage, uploaded, None, |image, failure, reason| {
             if let Some(&image) = model.gltf_image_diagnostics.original_indices.get(&image) {
                 GltfImageFailure { image, reason }.report_once(reported);
                 Ok(())
@@ -532,7 +608,8 @@ fn upload_material_texture(
 
 fn upload_texture_source(
     engine: &VulkanEngine, id: TextureId, data: &TextureData, images: &[TextureImage], [linear, srgb]: [bool; 2],
-    uploaded: &mut ModelUploads, mut on_failure: impl FnMut(ImageId, SourceFailure, String) -> VulkanResult<()>,
+    uploaded: &mut ModelUploads, mut batch: Option<&mut TextureBatch>,
+    mut on_failure: impl FnMut(ImageId, SourceFailure, String) -> VulkanResult<()>,
 ) -> VulkanResult<Option<Texture>> {
     let device = engine.device();
     let source = data
@@ -633,7 +710,15 @@ fn upload_texture_source(
         return Ok(Some(texture.with_sampler(device.get_sampler(data.sampler)?)));
     }
     if crate::texture::expanded_format(source_format) == Some(format)
-        && let Some(texture) = Texture::try_rgb_upload(device, pixels.size.into(), format, &pixels.bytes, Some(data.sampler), options)?
+        && let Some(texture) = Texture::try_rgb_upload_in(
+            device,
+            pixels.size.into(),
+            format,
+            &pixels.bytes,
+            Some(data.sampler),
+            options,
+            batch.as_deref_mut(),
+        )?
     {
         trace_texture_selection(id, source_format, "gpu_rgb_expansion", basis_fallback, &texture);
         uploaded.remember(key, &texture);
@@ -658,13 +743,14 @@ fn upload_texture_source(
         }
         Texture::from_mip_levels_with_swizzle(device, (*size).into(), format, &[bytes], Some(data.sampler), options.swizzle)?
     } else {
-        Texture::new(
+        Texture::new_in(
             device,
             (*size).into(),
             format,
             ImageData::Single(bytes),
             Some(data.sampler),
             options,
+            batch,
         )?
     };
     let upload_path = if format != source_format {
@@ -997,14 +1083,17 @@ mod tests {
         let TextureImage::Pixels(pixels) = early.images.into_iter().next().unwrap() else {
             panic!("missing pixels")
         };
-        uploads.prepare(
+        uploads.submit(
             engine,
-            crate::gltf::GltfTextureUpload {
+            &mut std::iter::once(crate::gltf::GltfTextureUpload {
                 id: TextureId(0),
                 data: early.textures.into_iter().next().unwrap(),
                 pixels,
-            },
+            }),
         )?;
+        while !uploads.is_complete()? {
+            std::thread::yield_now();
+        }
         let handle = uploads.images.values().next().unwrap().image().handle();
         let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?, &mut uploads)?;
         assert_eq!(uploads.images.len(), 3);

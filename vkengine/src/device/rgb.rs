@@ -71,6 +71,20 @@ impl ExpansionPipeline {
 impl VulkanDevice {
     /// None requests CPU conversion before any commands have been submitted.
     pub(crate) fn try_expand_rgb(self: &Arc<Self>, params: ImageParams, bytes: &[u8]) -> VulkanResult<Option<VkImage>> {
+        let commands = self.begin_one_time_commands()?;
+        let mut batch = TextureBatch::new(commands.buffer());
+        let started = std::time::Instant::now();
+        let Some(image) = self.record_rgb(params, bytes, &mut batch)? else {
+            return Ok(None);
+        };
+        commands.submit_and_wait()?;
+        tracing::debug!(size = ?[params.width, params.height], elapsed = ?started.elapsed(), "Expanded RGB on GPU");
+        Ok(Some(image))
+    }
+
+    pub(crate) fn record_rgb(
+        self: &Arc<Self>, params: ImageParams, bytes: &[u8], batch: &mut TextureBatch,
+    ) -> VulkanResult<Option<VkImage>> {
         use vk::Format;
         let started = std::time::Instant::now();
         // Each invocation reads 12 bytes, covering 4, 2 or 1 packed RGB pixels.
@@ -158,11 +172,11 @@ impl VulkanDevice {
             .push_next(&mut view_usage);
         // SAFETY: The compatible integer view covers only mip zero and drops before the image.
         let view = unsafe { view_info.create_owned(self) }?;
-        let mut staging = self.allocate_cpu_buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let staging = batch.stage(self, size)?;
         let mut mapped = staging.map()?;
         mapped.write_bytes(bytes, 0);
         mapped.write_bytes(&[0; 3][..size as usize - bytes.len()], bytes.len());
-        let input = [vk::DescriptorBufferInfo::default().buffer(*staging).range(size)];
+        let input = [vk::DescriptorBufferInfo::default().buffer(**staging).range(size)];
         let output = [vk::DescriptorImageInfo::default()
             .image_view(*view)
             .image_layout(vk::ImageLayout::GENERAL)];
@@ -176,10 +190,9 @@ impl VulkanDevice {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&output),
         ];
-        let commands = self.begin_one_time_commands()?;
-        let cmd = commands.buffer();
-        // SAFETY: The graphics queue supports compute. The command guard serializes
-        // recording and all referenced objects survive the synchronous submission.
+        let cmd = batch.cmd;
+        // SAFETY: The graphics queue supports compute. The exclusive batch
+        // retains staging and the integer view until completion.
         unsafe {
             self.transition_image_layout(cmd, *image, base, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             if params.mip_levels > 1 {
@@ -192,8 +205,8 @@ impl VulkanDevice {
             self.device.cmd_dispatch(cmd, x, y, 1);
             image.finish_mipmaps(cmd, vk::ImageLayout::GENERAL);
         }
-        commands.submit_and_wait()?;
-        tracing::debug!(?storage, size = ?[params.width, params.height], elapsed = ?started.elapsed(), "Expanded RGB on GPU");
+        batch.views.push(view);
+        tracing::debug!(?storage, size = ?[params.width, params.height], elapsed = ?started.elapsed(), "Recorded GPU RGB expansion");
         Ok(Some(image))
     }
 }

@@ -10,11 +10,11 @@ default = ["scene"]
 gltf = ["dep:gltf-import", "scene"]
 gpu-markers = []
 image = ["dep:image"]
-scene = ["dep:rayon", "dep:bytes", "dep:basisu", "dep:exr", "dep:half", "dep:ktx2", "dep:yastl", "image"]
+scene = ["dep:rayon", "dep:basisu", "dep:exr", "dep:half", "dep:ktx2", "dep:yastl", "image"]
 
 [dependencies]
 rayon = { workspace = true, optional = true }
-bytes = { version = "1.9", optional = true }
+bytes = "1.9"
 vktest-shared = { path = "../vktest-shared" }
 ash = { workspace = true }
 bitfield-struct = "0.13.0"

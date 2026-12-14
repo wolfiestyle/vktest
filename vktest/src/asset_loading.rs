@@ -34,7 +34,12 @@ pub(crate) struct AssetLoads {
 struct AssetLoad {
     request: AssetRequest,
     decode: Option<DecodeTask>,
-    textures: Option<mpsc::Receiver<GltfTextureUpload>>,
+    textures: Option<TextureStream>,
+}
+
+struct TextureStream {
+    requests: mpsc::Receiver<GltfTextureUpload>,
+    complete: oneshot::Sender<VulkanResult<()>>,
 }
 
 pub(crate) struct AssetRequest {
@@ -140,22 +145,31 @@ impl AssetLoads {
         }
         let started = Instant::now();
         for load in &mut self.queue {
-            let Some(queue) = &load.textures else { continue };
-            while let Ok(texture) = queue.try_recv() {
-                if let Err(error) = renderer.upload_gltf_texture(&mut load.request.uploads, texture) {
-                    // Preserve decoder errors and worker panics even when an
-                    // early upload fails before model validation completes.
-                    let decode = load.decode.take().expect("only active tasks have upload queues");
-                    load.decode = Some(Box::pin(async move {
-                        decode.await?;
-                        Err(error.into())
-                    }));
-                    load.textures = None;
-                    return;
-                }
+            let Some(stream) = &load.textures else { continue };
+            let mut drained = false;
+            let mut requests = std::iter::from_fn(|| {
                 if started.elapsed() >= UPLOAD_BUDGET {
-                    return;
+                    return None;
                 }
+                match stream.requests.try_recv() {
+                    Ok(texture) => Some(texture),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        drained = true;
+                        None
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                }
+            });
+            let uploads = &mut load.request.uploads;
+            let result = renderer
+                .upload_gltf_batch(uploads, &mut requests)
+                .and_then(|()| if drained { uploads.is_complete() } else { Ok(false) });
+            if !matches!(result, Ok(false)) {
+                let stream = load.textures.take().unwrap();
+                let _ = stream.complete.send(result.map(|_| ()));
+            }
+            if started.elapsed() >= UPLOAD_BUDGET {
+                break;
             }
         }
     }
@@ -233,8 +247,21 @@ impl AssetLoad {
     fn start_decode(&mut self, executor: &Executor<'static>, image_policy: GltfImagePolicy, environment_limit: usize) {
         if self.decode.is_none() {
             let (send, receive) = mpsc::sync_channel(TEXTURE_QUEUE_CAPACITY);
-            self.textures = Some(receive);
-            self.decode = Some(self.request.start_decode(executor, image_policy, environment_limit, send));
+            let (complete, completion) = oneshot::channel();
+            self.textures = Some(TextureStream {
+                requests: receive,
+                complete,
+            });
+            let decode = self.request.start_decode(executor, image_policy, environment_limit, send);
+            self.decode = Some(Box::pin(async move {
+                // Preserve worker panics and import errors. Only successful models
+                // depend on the final timeline signal for their queued textures.
+                let asset = decode.await?;
+                if matches!(asset, DecodedAsset::Model(_)) {
+                    completion.await.map_err(|_| "texture upload queue closed")??;
+                }
+                Ok(asset)
+            }));
         }
     }
 }

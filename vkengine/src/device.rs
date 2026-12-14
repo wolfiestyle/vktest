@@ -16,6 +16,8 @@ use std::slice;
 use std::sync::{Arc, Mutex};
 
 mod compute;
+pub(crate) mod upload;
+use upload::TextureBatch;
 #[cfg(feature = "image")]
 mod rgb;
 pub(crate) use compute::ComputeRecording;
@@ -621,6 +623,16 @@ impl VulkanDevice {
     pub fn create_image_from_data(
         self: &Arc<Self>, params: ImageParams, data: ImageData, flags: vk::ImageCreateFlags,
     ) -> VulkanResult<VkImage> {
+        let commands = self.begin_one_time_commands()?;
+        let mut batch = TextureBatch::new(commands.buffer());
+        let image = self.record_image(params, data, flags, &mut batch)?;
+        commands.submit_and_wait()?;
+        Ok(image)
+    }
+
+    pub(crate) fn record_image(
+        self: &Arc<Self>, params: ImageParams, data: ImageData, flags: vk::ImageCreateFlags, batch: &mut TextureBatch,
+    ) -> VulkanResult<VkImage> {
         let (size, region) = image_base_copy_layout(params, UVec2::ZERO, params.size(), 0, data)?;
         if params.layers != region.image_subresource.layer_count {
             return VkError::invalid_argument(
@@ -635,21 +647,18 @@ impl VulkanDevice {
         if params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
             return VkError::UnsupportedMipmapBlit { format: params.format }.into();
         }
-        let mut src_buffer = self.allocate_cpu_buffer(size as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        // write image data to the staging buffer
+        let cmd_buffer = batch.cmd;
+        let src_buffer = batch.stage(self, size as u64)?;
         data.write_to_buffer(&mut src_buffer.map()?);
-        // setup all layers and mip levels for transfer
-        let commands = self.begin_one_time_commands()?;
-        let cmd_buffer = commands.buffer();
         let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
-        // SAFETY: The transfer pool guard covers recording into this operation's command buffer.
+        // SAFETY: The batch exclusively owns the recording and this image is new.
         unsafe { tex_image.cmd_transition_layout(cmd_buffer, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL) };
         // SAFETY: The copy layout verifies the staging size and the image region. The image
-        // is in transfer-dst layout and the pool guard covers recording until submission.
+        // is in transfer-dst layout and the batch retains staging until completion.
         unsafe {
             self.device.cmd_copy_buffer_to_image(
                 cmd_buffer,
-                *src_buffer,
+                **src_buffer,
                 *tex_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 slice::from_ref(&region),
@@ -658,7 +667,6 @@ impl VulkanDevice {
             tex_image.cmd_generate_mipmaps(cmd_buffer);
         }
         drop(label);
-        commands.submit_and_wait()?;
 
         if self.debug_utils().is_some() {
             tex_image.set_debug_name(&format!("Image {:?}", (params.width, params.height, params.layers)));

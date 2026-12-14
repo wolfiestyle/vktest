@@ -1,4 +1,5 @@
 use crate::create::VkOwned;
+use crate::device::upload::TextureBatch;
 use crate::device::{ImageData, ImageParams, VkImage, VulkanDevice};
 use crate::engine::SamplerOptions;
 use crate::format::FormatInfo;
@@ -89,6 +90,13 @@ impl Texture {
         device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, data: ImageData, sampler: Option<SamplerOptions>,
         options: TextureOptions,
     ) -> VulkanResult<Self> {
+        Self::new_in(device, size, format, data, sampler, options, None)
+    }
+
+    pub(crate) fn new_in(
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, data: ImageData, sampler: Option<SamplerOptions>,
+        options: TextureOptions, batch: Option<&mut TextureBatch>,
+    ) -> VulkanResult<Self> {
         if size.min_element() == 0 {
             return Err(VkError::invalid_argument(
                 "Texture::new",
@@ -104,7 +112,10 @@ impl Texture {
             mip_levels: if options.gen_mipmaps { size.max_element().ilog2() + 1 } else { 1 },
             ..Default::default()
         };
-        let image = device.create_image_from_data(params, data, data.image_create_flags())?;
+        let image = match batch {
+            Some(batch) => device.record_image(params, data, data.image_create_flags(), batch)?,
+            None => device.create_image_from_data(params, data, data.image_create_flags())?,
+        };
         Self::from_uploaded_image(image, data.view_type(), sampler, options.swizzle)
     }
 
@@ -242,6 +253,14 @@ impl Texture {
     pub(crate) fn try_rgb_upload(
         device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, bytes: &[u8], sampler: Option<SamplerOptions>, options: TextureOptions,
     ) -> VulkanResult<Option<Self>> {
+        Self::try_rgb_upload_in(device, size, format, bytes, sampler, options, None)
+    }
+
+    #[cfg(feature = "image")]
+    pub(crate) fn try_rgb_upload_in(
+        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, bytes: &[u8], sampler: Option<SamplerOptions>,
+        options: TextureOptions, batch: Option<&mut TextureBatch>,
+    ) -> VulkanResult<Option<Self>> {
         let params = ImageParams {
             width: size.x,
             height: size.y,
@@ -253,10 +272,12 @@ impl Texture {
             },
             ..Default::default()
         };
-        device
-            .try_expand_rgb(params, bytes)?
-            .map(|image| Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, options.swizzle))
-            .transpose()
+        match batch {
+            Some(batch) => device.record_rgb(params, bytes, batch)?,
+            None => device.try_expand_rgb(params, bytes)?,
+        }
+        .map(|image| Self::from_uploaded_image(image, vk::ImageViewType::TYPE_2D, sampler, options.swizzle))
+        .transpose()
     }
 
     /// Upload a decoded image with the same sampler options as [`Self::new`].
