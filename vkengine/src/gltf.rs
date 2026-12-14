@@ -905,13 +905,9 @@ mod tests {
 
         let mut material = material.clone();
         material.double_sided = true;
-        for (mode, expected_blending_at_zero) in [
-            (MeshAlphaMode::Opaque, false),
-            (MeshAlphaMode::Mask, false),
-            (MeshAlphaMode::Blend, true),
-        ] {
+        for mode in [MeshAlphaMode::Opaque, MeshAlphaMode::Mask, MeshAlphaMode::Blend] {
             material.alpha_mode = mode;
-            for (factor, blended) in [(0.75, true), (0.0, expected_blending_at_zero)] {
+            for factor in [0.75, 0.0] {
                 material.transmission_factor = factor;
                 let (draw, record) = resolve_draw(primitive, &material).unwrap();
                 assert_eq!(
@@ -920,7 +916,7 @@ mod tests {
                         topology: vk::PrimitiveTopology::POINT_LIST,
                         shading: MeshShading::Unlit,
                         alpha_mode: mode,
-                        blend_enabled: blended,
+                        blend_enabled: mode == MeshAlphaMode::Blend,
                         vertex_pbr: false
                     }
                 );

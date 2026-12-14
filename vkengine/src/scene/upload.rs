@@ -1348,12 +1348,21 @@ mod tests {
         let (draw, record) = resolve_draw(&primitive, &material).unwrap();
         assert!(!record.shading_flags.disable_normal_map());
         assert!(draw.uses_scene_transmission());
+        assert!(draw.uses_blending());
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
+
+        let unlit = MaterialDesc {
+            shading: MeshShading::Unlit,
+            ..material.clone()
+        };
+        let (draw, _) = resolve_draw(&primitive, &unlit).unwrap();
+        assert!(!draw.uses_blending());
 
         primitive.has_normals = false;
         let (draw, record) = resolve_draw(&primitive, &material).unwrap();
         assert_eq!(draw.shading, MeshShading::Unlit);
         assert!(!draw.uses_scene_transmission());
+        assert!(!draw.uses_blending());
         assert!(record.shading_flags.disable_normal_map());
     }
 }

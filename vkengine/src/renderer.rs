@@ -1239,7 +1239,7 @@ impl MeshRenderData {
     }
 
     pub(crate) fn uses_blending(&self) -> bool {
-        self.alpha_mode == MeshAlphaMode::Blend || self.has_transmission
+        self.alpha_mode == MeshAlphaMode::Blend || self.uses_scene_transmission()
     }
 
     pub(crate) fn pipeline_key(&self) -> MeshPipelineVariant {
