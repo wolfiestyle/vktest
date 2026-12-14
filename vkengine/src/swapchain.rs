@@ -122,7 +122,8 @@ impl SwapchainState {
         })?;
         let present_mode = surface_info.find_present_mode(vsync);
         let img_count = surface_info.calc_image_count(image_count);
-        let img_sharing_mode = if device.dev_info().unique_families.len() > 1 {
+        let families = [device.dev_info().graphics_idx, device.dev_info().present_idx];
+        let img_sharing_mode = if families[0] != families[1] {
             vk::SharingMode::CONCURRENT
         } else {
             vk::SharingMode::EXCLUSIVE
@@ -137,7 +138,7 @@ impl SwapchainState {
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(img_sharing_mode)
-            .queue_family_indices(&device.dev_info().unique_families)
+            .queue_family_indices(&families)
             .pre_transform(surface_info.capabilities.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
             .present_mode(present_mode)

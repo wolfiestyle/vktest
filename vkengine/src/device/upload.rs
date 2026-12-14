@@ -173,7 +173,9 @@ mod ring {
             if self.slots.iter().all(|slot| slot.completion.is_none()) {
                 return Ok(true);
             }
-            let completed = self.pool.device().completed_value()?;
+            // All slots are submitted to the graphics timeline.
+            let device = self.pool.device();
+            let completed = device.completed_value(device.queue_family(GpuQueue::Graphics))?;
             let mut idle = true;
             for slot in &mut self.slots {
                 if let Some(point) = &slot.completion {

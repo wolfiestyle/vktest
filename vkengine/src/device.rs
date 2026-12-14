@@ -19,7 +19,7 @@ mod compute;
 mod image_state;
 pub use image_state::ImageState;
 mod submission;
-pub use submission::{GpuCompletion, GpuDependency, GpuRetirementQueue};
+pub use submission::{GpuCompletion, GpuDependency, GpuQueue, GpuRetirementQueue};
 pub(crate) mod upload;
 use upload::{TextureBatch, UploadPipeline};
 mod mipmap;
@@ -35,10 +35,18 @@ const IMAGE_ATTACHMENT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_ra
         | vk::ImageUsageFlags::INPUT_ATTACHMENT.as_raw(),
 );
 
+// Roles sharing a family use queue zero and must share its host lock and counter.
 struct QueueState {
-    graphics: vk::Queue,
-    present: vk::Queue,
-    submitted: u64,
+    family: u32,
+    handle: vk::Queue,
+    timeline: vk::Semaphore,
+    submitted: Mutex<u64>,
+}
+
+impl QueueState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.submitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 pub struct VulkanDevice {
@@ -49,9 +57,7 @@ pub struct VulkanDevice {
     rgb_pipelines: [std::sync::OnceLock<Option<UploadPipeline>>; 3],
     mip_pipelines: [std::sync::OnceLock<Option<UploadPipeline>>; 2],
     format_properties: Mutex<HashMap<vk::Format, vk::FormatProperties>>,
-    // The two roles can identify the same Vulkan queue.
-    queues: Mutex<QueueState>,
-    graphics_timeline: vk::Semaphore,
+    queues: Vec<QueueState>,
     // Immutable samplers must survive their layouts, including layouts held after engine drop.
     samplers: Mutex<HashMap<SamplerOptions, vk::Sampler>>,
     // Held from command buffer allocation through completion and release.
@@ -71,8 +77,13 @@ impl VulkanDevice {
         let device = CreationGuard::new(instance.create_logical_device(&dev_info)?, |device| unsafe {
             device.destroy_device(None)
         });
-        let graphics_queue = unsafe { device.get_device_queue(dev_info.graphics_idx, 0) };
-        let present_queue = unsafe { device.get_device_queue(dev_info.present_idx, 0) };
+        tracing::info!(
+            graphics = dev_info.graphics_idx,
+            present = dev_info.present_idx,
+            compute = dev_info.compute_idx,
+            transfer = dev_info.transfer_idx,
+            "Selected queue families"
+        );
         let swapchain_fn = khr::swapchain::Device::new(&instance, &device);
         let pushdesc_fn = khr::push_descriptor::Device::new(&instance, &device);
 
@@ -85,7 +96,13 @@ impl VulkanDevice {
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         // SAFETY: Timeline semaphores are enabled at device creation. Own the
         // raw handle here to avoid an Arc cycle from the device to itself.
-        let timeline = guard_device_handle(&device, unsafe { info.create(&device) }?);
+        let mut timelines = Vec::new();
+        for &family in &dev_info.unique_families {
+            // SAFETY: Logical device creation requests queue zero for each family.
+            let handle = unsafe { device.get_device_queue(family, 0) };
+            let timeline = guard_device_handle(&device, unsafe { info.create(&device) }?);
+            timelines.push((family, handle, timeline));
+        }
 
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: (**instance).clone(),
@@ -96,7 +113,15 @@ impl VulkanDevice {
             allocation_sizes: Default::default(),
         })?;
 
-        let graphics_timeline = timeline.take();
+        let queues = timelines
+            .into_iter()
+            .map(|(family, handle, timeline)| QueueState {
+                family,
+                handle,
+                timeline: timeline.take(),
+                submitted: Mutex::new(0),
+            })
+            .collect();
         let transfer_pool = transfer_pool.take();
         let device = device.take();
         let this = Self {
@@ -109,12 +134,7 @@ impl VulkanDevice {
             format_properties: Default::default(),
             dev_info,
             device,
-            queues: Mutex::new(QueueState {
-                graphics: graphics_queue,
-                present: present_queue,
-                submitted: 0,
-            }),
-            graphics_timeline,
+            queues,
             samplers: Default::default(),
             transfer: Mutex::new(TransferState { pool: transfer_pool }),
             swapchain_fn,
@@ -124,7 +144,9 @@ impl VulkanDevice {
 
         this.debug(|d| unsafe {
             d.set_object_name(transfer_pool, "One-time command pool");
-            d.set_object_name(graphics_timeline, "Graphics queue completion");
+            for queue in &this.queues {
+                d.set_object_name(queue.timeline, &format!("Queue family {} completion", queue.family));
+            }
         });
 
         Ok(this)
@@ -175,13 +197,27 @@ impl VulkanDevice {
     /// Use the handles only during the callback. The callback must not reenter queue access or
     /// call engine operations that acquire the transfer pool (the transfer pool is locked first).
     pub fn with_queues<R>(&self, operation: impl FnOnce(vk::Queue, vk::Queue) -> R) -> R {
-        let queues = self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        operation(queues.graphics, queues.present)
+        let graphics = self.queue_state(self.dev_info.graphics_idx);
+        let present = self.queue_state(self.dev_info.present_idx);
+        // Always acquire in family order, as in device_wait_idle.
+        let (first, second) = if graphics.family <= present.family {
+            (graphics, present)
+        } else {
+            (present, graphics)
+        };
+        let _first = first.lock();
+        let _second = (first.family != second.family).then(|| second.lock());
+        operation(graphics.handle, present.handle)
+    }
+
+    fn queue_state(&self, family: u32) -> &QueueState {
+        self.queues.iter().find(|q| q.family == family).expect("enabled queue family")
     }
 
     /// Waits for all queues while excluding concurrent host submissions and presentation.
     pub fn device_wait_idle(&self) -> ash::prelude::VkResult<()> {
-        self.with_queues(|_, _| unsafe { self.device.device_wait_idle() })
+        let _locks: Vec<_> = self.queues.iter().map(QueueState::lock).collect();
+        unsafe { self.device.device_wait_idle() }
     }
 
     /// Get a cached sampler. The device retains it for the device's lifetime.
@@ -828,9 +864,11 @@ impl VkOwned<vk::DescriptorPool> {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
-        let submitted = self.queues.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).submitted;
-        if submitted != 0 {
-            let _ = self.retire_value(submitted);
+        for queue in &self.queues {
+            let submitted = *queue.lock();
+            if submitted != 0 {
+                let _ = self.retire_value(queue.family, submitted);
+            }
         }
         unsafe {
             #[cfg(feature = "image")]
@@ -847,7 +885,9 @@ impl Drop for VulkanDevice {
             ManuallyDrop::drop(&mut self.allocator);
             let transfer = self.transfer.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.device.destroy_command_pool(transfer.pool, None);
-            self.device.destroy_semaphore(self.graphics_timeline, None);
+            for queue in &self.queues {
+                self.device.destroy_semaphore(queue.timeline, None);
+            }
             self.device.destroy_device(None);
         }
     }

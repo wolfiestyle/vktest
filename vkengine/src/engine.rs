@@ -82,7 +82,7 @@ pub struct VulkanEngine {
     main_cmd_buffers: CmdBufferRing,
     frame_state: Vec<FrameState>,
     current_frame: u64,
-    frame_dependency: Option<GpuDependency>,
+    frame_dependencies: Vec<GpuDependency>,
     default_texture: Texture,
     pub(crate) pipeline_cache: VkOwned<vk::PipelineCache>,
     #[cfg(feature = "scene")]
@@ -205,7 +205,7 @@ impl VulkanEngine {
             main_cmd_buffers,
             frame_state,
             current_frame: 0,
-            frame_dependency: None,
+            frame_dependencies: Vec::new(),
             default_texture,
             pipeline_cache,
             #[cfg(feature = "scene")]
@@ -726,12 +726,7 @@ impl VulkanEngine {
 
     /// Queue a GPU wait for the next submitted frame. Skipped frames keep the dependency.
     pub fn wait_before_frame(&mut self, dependency: GpuDependency) -> VulkanResult<()> {
-        dependency.validate(&self.device)?;
-        match &mut self.frame_dependency {
-            Some(wait) => wait.merge(&dependency),
-            None => self.frame_dependency = Some(dependency),
-        }
-        Ok(())
+        dependency.add_frame_wait(&self.device, &mut self.frame_dependencies)
     }
 
     /// Completion of the last graphics frame submitted, independent of presentation.
@@ -877,13 +872,14 @@ impl VulkanEngine {
         // SAFETY: The primary and its referenced payloads remain in this frame
         // slot until completion. Presentation still uses binary WSI semaphores.
         frame.completion = Some(unsafe {
-            self.device.submit_graphics_inner(
+            self.device.submit_inner(
+                crate::GpuQueue::Graphics,
                 slice::from_ref(&command_buffer),
-                self.frame_dependency.as_ref(),
+                &self.frame_dependencies,
                 Some((image_avail_sem, render_finish_sem)),
             )
         }?);
-        self.frame_dependency = None;
+        self.frame_dependencies.clear();
         self.cpu_time = cpu_time;
         frame.payload = draws.scene;
         if let Some(composite) = draws.composite {
@@ -1109,6 +1105,11 @@ fn retains_delayed_draw_until_gpu_completion() -> Result<(), Box<dyn std::error:
     let first_frame = engine.last_frame_completion().unwrap().clone();
     engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags2::VERTEX_INPUT))?;
     engine.wait_before_frame(first_frame.at(vk::PipelineStageFlags2::FRAGMENT_SHADER))?;
+    // Exercise multiple queue dependencies alongside the binary acquire wait.
+    for role in [crate::GpuQueue::Compute, crate::GpuQueue::Transfer] {
+        let point = unsafe { engine.device.submit(role, &[], &[]) }?;
+        engine.wait_before_frame(point.at(vk::PipelineStageFlags2::FRAGMENT_SHADER))?;
+    }
     if engine.device.dev_info().timestamp_valid_bits != 0 {
         assert!(engine.frame_state[0].wait_for_completion()?.timestamps().is_some());
     }

@@ -298,7 +298,8 @@ impl VulkanInstance {
             return Err(VkError::UnsuitableDevice);
         };
         let timestamp_valid_bits = queue_families[graphics_idx as usize].timestamp_valid_bits;
-        let mut unique_families = vec![graphics_idx, present_idx];
+        let (compute_idx, transfer_idx) = worker_families(&queue_families, graphics_idx);
+        let mut unique_families = vec![graphics_idx, present_idx, compute_idx, transfer_idx];
         unique_families.sort_unstable();
         unique_families.dedup();
 
@@ -339,6 +340,8 @@ impl VulkanInstance {
             driver,
             graphics_idx,
             present_idx,
+            compute_idx,
+            transfer_idx,
             unique_families,
             extensions,
             msaa_support,
@@ -498,6 +501,39 @@ impl std::fmt::Debug for VulkanInstance {
     }
 }
 
+// Scan the entire list, including families after the first graphics/present match.
+fn worker_families(families: &[vk::QueueFamilyProperties], graphics: u32) -> (u32, u32) {
+    use vk::QueueFlags as Q;
+    let dedicated = |required, excluded| {
+        families
+            .iter()
+            .position(|f| f.queue_count != 0 && f.queue_flags.contains(required) && !f.queue_flags.intersects(excluded))
+            .map_or(graphics, |i| i as u32)
+    };
+    (dedicated(Q::COMPUTE, Q::GRAPHICS), dedicated(Q::TRANSFER, Q::GRAPHICS | Q::COMPUTE))
+}
+
+#[test]
+fn worker_queue_selection() {
+    use vk::QueueFlags as Q;
+    let family = |queue_flags| vk::QueueFamilyProperties {
+        queue_flags,
+        queue_count: 1,
+        ..Default::default()
+    };
+    let graphics = family(Q::GRAPHICS | Q::COMPUTE | Q::TRANSFER);
+    let compute = family(Q::COMPUTE | Q::TRANSFER);
+    let transfer = family(Q::TRANSFER);
+    let empty = vk::QueueFamilyProperties {
+        queue_count: 0,
+        ..transfer
+    };
+    assert_eq!(worker_families(&[graphics], 0), (0, 0));
+    assert_eq!(worker_families(&[compute, graphics, empty], 1), (0, 1));
+    assert_eq!(worker_families(&[graphics, transfer], 0), (0, 1));
+    assert_eq!(worker_families(&[graphics, empty, compute, transfer], 0), (2, 3));
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub phys_dev: vk::PhysicalDevice,
@@ -506,6 +542,10 @@ pub struct DeviceInfo {
     pub dev_type: DeviceType,
     pub graphics_idx: u32,
     pub present_idx: u32,
+    /// Dedicated when available, otherwise the graphics family.
+    pub compute_idx: u32,
+    pub transfer_idx: u32,
+    /// One logical queue is requested from each distinct family.
     pub unique_families: Vec<u32>,
     pub extensions: BTreeSet<CString>,
     pub msaa_support: vk::SampleCountFlags,

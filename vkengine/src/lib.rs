@@ -21,7 +21,8 @@ pub use camera::CameraInput;
 pub use camera::{Camera, CameraController, CameraProjection};
 pub use create::{CreateFromInfo, VkOwned};
 pub use device::{
-    CubeData, GpuCompletion, GpuDependency, GpuRetirementQueue, ImageData, ImageState, TimelineSemaphore, VkBuffer, VkImage, VulkanDevice,
+    CubeData, GpuCompletion, GpuDependency, GpuQueue, GpuRetirementQueue, ImageData, ImageState, TimelineSemaphore, VkBuffer, VkImage,
+    VulkanDevice,
 };
 pub use engine::{
     CmdBufferRing, ComputeCommands, ComputeContext, ComputePayload, DrawPayload, MAX_LIGHTS, OverlayContext, RecordingDrawCommands,
