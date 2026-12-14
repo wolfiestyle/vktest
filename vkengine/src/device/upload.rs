@@ -1,6 +1,70 @@
 //! Graphics-queue upload recordings. A batch owns the temporary buffers and
-//! integer views referenced by its commands through the timeline signal.
+//! image views referenced by its commands through the timeline signal.
 use super::*;
+
+// Store dispatch handles instead of VkOwned: a strong Arc back to the device would
+// keep the device (and its cache) alive forever.
+pub(super) struct UploadPipeline {
+    device: Box<ash::Device>,
+    set: vk::DescriptorSetLayout,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+}
+
+impl Drop for UploadPipeline {
+    fn drop(&mut self) {
+        // SAFETY: VulkanDevice clears this private cache before destroying the device.
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_set_layout(self.set, None);
+        }
+    }
+}
+
+impl UploadPipeline {
+    pub(super) fn new(device: &ash::Device, code: &[u32], source: vk::DescriptorType) -> VulkanResult<Self> {
+        let binding = |binding, ty| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        };
+        let bindings = [binding(0, source), binding(1, vk::DescriptorType::STORAGE_IMAGE)];
+        let set_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+            .bindings(&bindings);
+        // SAFETY: Both bindings match every shader variant. All creation inputs and
+        // temporary handles remain live until the consuming create call returns.
+        unsafe {
+            let set = guard_device_handle(device, set_info.create(device)?);
+            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(slice::from_ref(&*set));
+            let layout = guard_device_handle(device, info.create(device)?);
+            let module = guard_device_handle(device, vk::ShaderModuleCreateInfo::default().code(code).create(device)?);
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(*module)
+                .name(c"main");
+            let info = vk::ComputePipelineCreateInfo::default().layout(*layout).stage(stage);
+            let pipelines = device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+                .map_err(|(partial, err)| {
+                    for handle in partial {
+                        device.destroy_pipeline(handle, None);
+                    }
+                    err
+                })
+                .describe_err("Failed to create upload compute pipeline")?;
+            Ok(Self {
+                device: Box::new(device.clone()),
+                set: set.take(),
+                layout: layout.take(),
+                pipeline: pipelines[0],
+            })
+        }
+    }
+}
 
 pub(crate) struct TextureBatch {
     pub(super) cmd: vk::CommandBuffer,
@@ -8,7 +72,6 @@ pub(crate) struct TextureBatch {
     used: usize,
     pooled: bool,
     reused: usize,
-    #[cfg(feature = "image")]
     pub(super) views: Vec<VkOwned<vk::ImageView>>,
 }
 
@@ -20,7 +83,6 @@ impl TextureBatch {
             used: 0,
             pooled: false,
             reused: 0,
-            #[cfg(feature = "image")]
             views: Vec::new(),
         }
     }
@@ -184,4 +246,58 @@ mod ring {
             }
         }
     }
+}
+
+#[cfg(all(test, feature = "image", feature = "winit", any(target_os = "windows", target_os = "linux")))]
+pub(super) fn readback(image: &VkImage) -> VulkanResult<Vec<u8>> {
+    let device = image.device();
+    let params = image.props();
+    let mut len = 0;
+    let mut regions = Vec::new();
+    for mip in 0..params.mip_levels {
+        let width = (params.width >> mip).max(1);
+        let height = (params.height >> mip).max(1);
+        regions.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(len as u64)
+                .image_extent(vk::Extent3D { width, height, depth: 1 })
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(mip)
+                        .layer_count(1),
+                ),
+        );
+        len += width as usize * height as usize * FormatInfo::try_from(params.format)?.size;
+    }
+    let mut output = device.allocate_cpu_buffer(len as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
+    assert!(output.memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT));
+    let commands = device.begin_one_time_commands()?;
+    let cmd = commands.buffer();
+    // SAFETY: Freshly uploaded textures have no other users. All levels are
+    // shader-readable and each region writes a disjoint part of the buffer.
+    unsafe {
+        device.transition_image_layout(
+            cmd,
+            **image,
+            params.subresource_range(),
+            ImageState {
+                access: vk::AccessFlags2::MEMORY_WRITE,
+                ..ImageState::SAMPLED
+            },
+            ImageState::COPY_SRC,
+        );
+        device.cmd_copy_image_to_buffer(cmd, **image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *output, &regions);
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ);
+        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&[barrier]));
+    }
+    commands.submit_and_wait()?;
+    let mut bytes = vec![0; len];
+    // SAFETY: Host-coherent memory, synchronized above and written in full.
+    unsafe { output.map()?.read_bytes(&mut bytes, 0) };
+    Ok(bytes)
 }

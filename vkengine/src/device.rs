@@ -21,7 +21,8 @@ pub use image_state::ImageState;
 mod submission;
 pub use submission::{GpuCompletion, GpuDependency, GpuRetirementQueue};
 pub(crate) mod upload;
-use upload::TextureBatch;
+use upload::{TextureBatch, UploadPipeline};
+mod mipmap;
 #[cfg(feature = "image")]
 mod rgb;
 pub(crate) use compute::ComputeRecording;
@@ -45,7 +46,8 @@ pub struct VulkanDevice {
     dev_info: DeviceInfo,
     device: ash::Device,
     #[cfg(feature = "image")]
-    rgb_pipelines: [std::sync::OnceLock<Option<rgb::ExpansionPipeline>>; 3],
+    rgb_pipelines: [std::sync::OnceLock<Option<UploadPipeline>>; 3],
+    mip_pipelines: [std::sync::OnceLock<Option<UploadPipeline>>; 2],
     format_properties: Mutex<HashMap<vk::Format, vk::FormatProperties>>,
     // The two roles can identify the same Vulkan queue.
     queues: Mutex<QueueState>,
@@ -103,6 +105,7 @@ impl VulkanDevice {
             instance,
             #[cfg(feature = "image")]
             rgb_pipelines: Default::default(),
+            mip_pipelines: Default::default(),
             format_properties: Default::default(),
             dev_info,
             device,
@@ -523,7 +526,7 @@ impl VulkanDevice {
     pub(crate) fn supports_texture_upload(
         &self, size: UVec2, format: vk::Format, mip_levels: u32, linear_filtering: bool,
     ) -> VulkanResult<bool> {
-        if (linear_filtering && !self.supports_linear_sampling(format)) || (mip_levels > 1 && !self.supports_mipmap_blits(format)) {
+        if linear_filtering && !self.supports_linear_sampling(format) {
             return Ok(false);
         }
         let params = ImageParams {
@@ -533,6 +536,9 @@ impl VulkanDevice {
             mip_levels,
             ..Default::default()
         };
+        if mip_levels > 1 && !self.supports_mipmap_blits(format) && self.mip_kernel(params).is_none() {
+            return Ok(false);
+        }
         let block = FormatInfo::try_from(format)?.block_extent;
         let usage = if block.width == 1 && block.height == 1 {
             Self::BASE_UPLOAD_USAGE
@@ -585,8 +591,8 @@ impl VulkanDevice {
             .into();
         }
         // create destination image that will be usable from shaders
-        let mut tex_image = self.allocate_image(params, flags, Self::BASE_UPLOAD_USAGE, MemoryLocation::GpuOnly)?;
-        if params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
+        let (mut tex_image, mips) = self.allocate_upload_image(params, flags)?;
+        if mips.is_none() && params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
             return VkError::UnsupportedMipmapBlit { format: params.format }.into();
         }
         let cmd_buffer = batch.cmd;
@@ -594,7 +600,19 @@ impl VulkanDevice {
         data.write_to_buffer(&mut src_buffer.map()?);
         let label = self.command_label(cmd_buffer, c"Upload texture", TRANSFER_LABEL_COLOR);
         // SAFETY: The batch exclusively owns the recording and this image is new.
-        unsafe { tex_image.cmd_transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::TRANSFER_DST) };
+        unsafe {
+            if mips.is_some() {
+                self.transition_image_layout(
+                    cmd_buffer,
+                    *tex_image,
+                    params.subresource_range().level_count(1),
+                    ImageState::UNDEFINED,
+                    ImageState::COPY_DST,
+                );
+            } else {
+                tex_image.cmd_transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::TRANSFER_DST);
+            }
+        }
         // SAFETY: The copy layout verifies the staging size and the image region. The image
         // is in transfer-dst layout and the batch retains staging until completion.
         unsafe {
@@ -606,7 +624,11 @@ impl VulkanDevice {
                 slice::from_ref(&region),
             );
             // generate mipmaps and set image to the final layout
-            tex_image.cmd_generate_mipmaps(cmd_buffer, ImageState::COPY_DST);
+            if let Some(chain) = mips {
+                chain.record(&tex_image, batch, ImageState::COPY_DST);
+            } else {
+                tex_image.cmd_generate_mipmaps(cmd_buffer, ImageState::COPY_DST);
+            }
         }
         drop(label);
 
@@ -814,6 +836,9 @@ impl Drop for VulkanDevice {
             #[cfg(feature = "image")]
             for slot in &mut self.rgb_pipelines {
                 // The cache belongs to this device and no uploads can still hold it.
+                drop(slot.take());
+            }
+            for slot in &mut self.mip_pipelines {
                 drop(slot.take());
             }
             for (_, sampler) in self.samplers.get_mut().unwrap().drain() {

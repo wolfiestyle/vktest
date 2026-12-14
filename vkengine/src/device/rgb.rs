@@ -1,73 +1,6 @@
 use super::*;
 use inline_spirv::include_spirv;
 
-// Store dispatch handles instead of VkOwned: a strong Arc back to the device would
-// keep the device (and its cache) alive forever.
-pub(super) struct ExpansionPipeline {
-    device: Box<ash::Device>,
-    set: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-}
-
-impl Drop for ExpansionPipeline {
-    fn drop(&mut self) {
-        // SAFETY: VulkanDevice clears this private cache before destroying the device.
-        unsafe {
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device.destroy_pipeline_layout(self.layout, None);
-            self.device.destroy_descriptor_set_layout(self.set, None);
-        }
-    }
-}
-
-impl ExpansionPipeline {
-    fn new(device: &ash::Device, code: &[u32]) -> VulkanResult<Self> {
-        let binding = |binding, ty| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(binding)
-                .descriptor_type(ty)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        };
-        let bindings = [
-            binding(0, vk::DescriptorType::STORAGE_BUFFER),
-            binding(1, vk::DescriptorType::STORAGE_IMAGE),
-        ];
-        let set_info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-            .bindings(&bindings);
-        // SAFETY: Both bindings match every shader variant. All creation inputs and
-        // temporary handles remain live until the consuming create call returns.
-        unsafe {
-            let set = guard_device_handle(device, set_info.create(device)?);
-            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(slice::from_ref(&*set));
-            let layout = guard_device_handle(device, info.create(device)?);
-            let module = guard_device_handle(device, vk::ShaderModuleCreateInfo::default().code(code).create(device)?);
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(*module)
-                .name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default().layout(*layout).stage(stage);
-            let pipelines = device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(|(partial, err)| {
-                    for handle in partial {
-                        device.destroy_pipeline(handle, None);
-                    }
-                    err
-                })
-                .describe_err("Failed to create RGB expansion pipeline")?;
-            Ok(Self {
-                device: Box::new(device.clone()),
-                set: set.take(),
-                layout: layout.take(),
-                pipeline: pipelines[0],
-            })
-        }
-    }
-}
-
 impl VulkanDevice {
     /// None requests CPU conversion before any commands have been submitted.
     pub(crate) fn try_expand_rgb(self: &Arc<Self>, params: ImageParams, bytes: &[u8]) -> VulkanResult<Option<VkImage>> {
@@ -131,7 +64,6 @@ impl VulkanDevice {
                 .format_properties(storage)
                 .optimal_tiling_features
                 .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
-            || (params.mip_levels > 1 && !self.supports_mipmap_blits(params.format))
         {
             return Ok(None);
         }
@@ -154,7 +86,7 @@ impl VulkanDevice {
             return Ok(None);
         }
         let Some(kernel) = slot.get_or_init(|| {
-            ExpansionPipeline::new(&self.device, code)
+            UploadPipeline::new(&self.device, code, vk::DescriptorType::STORAGE_BUFFER)
                 .map_err(|error| {
                     tracing::warn!(?error, ?storage, "Using CPU RGB expansion");
                 })
@@ -172,6 +104,10 @@ impl VulkanDevice {
             .push_next(&mut view_usage);
         // SAFETY: The compatible integer view covers only mip zero and drops before the image.
         let view = unsafe { view_info.create_owned(self) }?;
+        let mips = self.mip_kernel(params).and_then(|kernel| mipmap::MipChain::prepare(&image, kernel));
+        if mips.is_none() && params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
+            return Ok(None);
+        }
         let staging = batch.stage(self, size)?;
         let mut mapped = staging.map()?;
         mapped.write_bytes(bytes, 0);
@@ -195,15 +131,19 @@ impl VulkanDevice {
         // retains staging and the integer view until completion.
         unsafe {
             self.transition_image_layout(cmd, *image, base, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE);
-            if params.mip_levels > 1 {
-                let rest = params.subresource_range().base_mip_level(1).level_count(params.mip_levels - 1);
-                self.transition_image_layout(cmd, *image, rest, ImageState::UNDEFINED, ImageState::BLIT_DST);
-            }
             self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
             self.pushdesc_fn
                 .cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, kernel.layout, 0, &writes);
             self.device.cmd_dispatch(cmd, x, y, 1);
-            image.cmd_generate_mipmaps(cmd, ImageState::COMPUTE_STORAGE_WRITE);
+            if let Some(chain) = mips {
+                chain.record(&image, batch, ImageState::COMPUTE_STORAGE_WRITE);
+            } else {
+                if params.mip_levels > 1 {
+                    let rest = params.subresource_range().base_mip_level(1).level_count(params.mip_levels - 1);
+                    self.transition_image_layout(cmd, *image, rest, ImageState::UNDEFINED, ImageState::BLIT_DST);
+                }
+                image.cmd_generate_mipmaps(cmd, ImageState::COMPUTE_STORAGE_WRITE);
+            }
         }
         batch.views.push(view);
         tracing::debug!(?storage, size = ?[params.width, params.height], elapsed = ?started.elapsed(), "Recorded GPU RGB expansion");

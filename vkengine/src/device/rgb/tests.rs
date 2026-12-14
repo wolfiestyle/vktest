@@ -5,58 +5,7 @@ use image::{DynamicImage, ImageBuffer, Rgb};
 use std::time::Instant;
 use winit::{event_loop::EventLoop, window::Window};
 
-fn readback(image: &VkImage) -> VulkanResult<Vec<u8>> {
-    let device = image.device();
-    let params = image.props();
-    let mut len = 0;
-    let mut regions = Vec::new();
-    for mip in 0..params.mip_levels {
-        let width = (params.width >> mip).max(1);
-        let height = (params.height >> mip).max(1);
-        regions.push(
-            vk::BufferImageCopy::default()
-                .buffer_offset(len as u64)
-                .image_extent(vk::Extent3D { width, height, depth: 1 })
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(mip)
-                        .layer_count(1),
-                ),
-        );
-        len += width as usize * height as usize * FormatInfo::try_from(params.format)?.size;
-    }
-    let mut output = device.allocate_cpu_buffer(len as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
-    assert!(output.memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT));
-    let commands = device.begin_one_time_commands()?;
-    let cmd = commands.buffer();
-    // SAFETY: Freshly uploaded textures have no other users. All levels are
-    // shader-readable and each region writes a disjoint part of the buffer.
-    unsafe {
-        device.transition_image_layout(
-            cmd,
-            **image,
-            params.subresource_range(),
-            ImageState {
-                access: vk::AccessFlags2::MEMORY_WRITE,
-                ..ImageState::SAMPLED
-            },
-            ImageState::COPY_SRC,
-        );
-        device.cmd_copy_image_to_buffer(cmd, **image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *output, &regions);
-        let barrier = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ);
-        device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&[barrier]));
-    }
-    commands.submit_and_wait()?;
-    let mut bytes = vec![0; len];
-    // SAFETY: Host-coherent memory, synchronized above and written in full.
-    unsafe { output.map()?.read_bytes(&mut bytes, 0) };
-    Ok(bytes)
-}
+use super::super::upload::readback;
 
 fn input(bits: u32, w: u32, h: u32) -> DynamicImage {
     let mut state = 42u32;
@@ -107,7 +56,7 @@ fn rgb_upload() -> Result<(), Box<dyn std::error::Error>> {
             let reference = upload(&cpu, &image, mips)?;
             let actual = upload(&gpu, &image, mips)?;
             assert!(actual.image().usage().contains(vk::ImageUsageFlags::STORAGE));
-            assert!(!reference.image().usage().contains(vk::ImageUsageFlags::STORAGE));
+            assert!(cpu.rgb_pipelines.iter().all(|slot| matches!(slot.get(), Some(None))));
             assert_eq!(reference.image().props(), actual.image().props());
             let expected = readback(reference.image())?;
             let result = readback(actual.image())?;
@@ -126,7 +75,9 @@ fn rgb_upload() -> Result<(), Box<dyn std::error::Error>> {
                 let start = Instant::now();
                 let texture = upload(device, &image, true)?;
                 let elapsed = start.elapsed();
-                assert_eq!(texture.image().usage().contains(vk::ImageUsageFlags::STORAGE), i == 1);
+                if i == 1 {
+                    assert!(texture.image().usage().contains(vk::ImageUsageFlags::STORAGE));
+                }
                 if round > 0 {
                     times[i].push(elapsed);
                 }
