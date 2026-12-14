@@ -8,7 +8,7 @@ mod navigation;
 mod preferences;
 
 use args::{Arguments, Placement};
-use asset_loading::{AssetLoads, AssetRequest, AssetSource, DecodedAsset};
+use asset_loading::{AssetLoads, AssetRequest, AssetSource, ReadyAsset};
 use clap::Parser;
 use file_picker::FilePicker;
 use glam::Affine3A;
@@ -291,8 +291,10 @@ fn initialize_renderer<'a>(
             }
 
             asset_loads.upload_ready(&renderer);
-            if let Some((AssetRequest { path, source, uploads }, mut decoded)) = asset_loads.poll(image_policy, gui.is_some()) {
-                if let (Some(scale), Ok(DecodedAsset::Model(data))) = (args.gltf_light_scale, &mut decoded) {
+            if let Some((AssetRequest { path, source, uploads }, mut decoded)) =
+                asset_loads.poll_ready(&mut renderer, environment_options, image_policy, gui.is_some())
+            {
+                if let (Some(scale), Ok(ReadyAsset::Model(data))) = (args.gltf_light_scale, &mut decoded) {
                     for light in data.scenes.iter_mut().flat_map(|scene| &mut scene.lights) {
                         light.color *= scale;
                     }
@@ -304,7 +306,7 @@ fn initialize_renderer<'a>(
                 };
                 let mut new_view = None;
                 let result: Result<(), Box<dyn Error>> = match (source, decoded) {
-                    (AssetSource::Placement(translation), Ok(DecodedAsset::Model(data))) => (|| {
+                    (AssetSource::Placement(translation), Ok(ReadyAsset::Model(data))) => (|| {
                         let placed = renderer.upload_model_with_textures(&data, uploads)?;
                         let scene = renderer.default_scene(placed)?;
                         renderer.place_scene(startup_scene, scene, Affine3A::from_translation(translation))?;
@@ -314,7 +316,7 @@ fn initialize_renderer<'a>(
                         }
                         Ok(())
                     })(),
-                    (_, Ok(DecodedAsset::Model(data))) => {
+                    (_, Ok(ReadyAsset::Model(data))) => {
                         operation = "upload model";
                         let startup = source.is_startup().then_some(args);
                         match upload_loaded_model(&mut renderer, &data, uploads, startup) {
@@ -340,20 +342,17 @@ fn initialize_renderer<'a>(
                             Err(err) => Err(err.into()),
                         }
                     }
-                    (_, Ok(DecodedAsset::Environment(data))) => match renderer.create_environment_from_data(data, environment_options) {
-                        Ok(loaded) => {
-                            if let Some(previous) = environment {
-                                if let Err(err) = renderer.unload_environment(previous) {
-                                    *error = Some(err.into());
-                                    elwt.exit();
-                                    return;
-                                }
-                            }
-                            environment = Some(loaded);
-                            Ok(())
+                    (_, Ok(ReadyAsset::Environment(loaded))) => {
+                        if let Some(previous) = environment
+                            && let Err(err) = renderer.unload_environment(previous)
+                        {
+                            *error = Some(err.into());
+                            elwt.exit();
+                            return;
                         }
-                        Err(err) => Err(err.into()),
-                    },
+                        environment = Some(loaded);
+                        Ok(())
+                    }
                     (_, Err(err)) => Err(err),
                 };
                 match result {

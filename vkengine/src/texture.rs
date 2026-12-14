@@ -251,13 +251,6 @@ impl Texture {
     }
 
     #[cfg(feature = "image")]
-    pub(crate) fn try_rgb_upload(
-        device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, bytes: &[u8], sampler: Option<SamplerOptions>, options: TextureOptions,
-    ) -> VulkanResult<Option<Self>> {
-        Self::try_rgb_upload_in(device, size, format, bytes, sampler, options, None)
-    }
-
-    #[cfg(feature = "image")]
     pub(crate) fn try_rgb_upload_in(
         device: &Arc<VulkanDevice>, size: UVec2, format: vk::Format, bytes: &[u8], sampler: Option<SamplerOptions>,
         options: TextureOptions, batch: Option<&mut TextureBatch>,
@@ -286,13 +279,29 @@ impl Texture {
     pub fn from_dynamicimage(
         device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: Option<SamplerOptions>,
     ) -> VulkanResult<Texture> {
+        Self::from_dynamicimage_in(device, image, is_srgb, gen_mipmaps, sampler, None)
+    }
+
+    #[cfg(feature = "image")]
+    pub(crate) fn from_dynamicimage_in(
+        device: &Arc<VulkanDevice>, image: &image::DynamicImage, is_srgb: bool, gen_mipmaps: bool, sampler: Option<SamplerOptions>,
+        mut batch: Option<&mut TextureBatch>,
+    ) -> VulkanResult<Texture> {
         let pixels = decoded_pixels(image, is_srgb);
         let options = TextureOptions {
             gen_mipmaps,
             swizzle: pixels.swizzle,
         };
         if let Some(rgba) = expanded_format(pixels.format) {
-            if let Some(texture) = Self::try_rgb_upload(device, pixels.size.into(), rgba, &pixels.bytes, sampler, options)? {
+            if let Some(texture) = Self::try_rgb_upload_in(
+                device,
+                pixels.size.into(),
+                rgba,
+                &pixels.bytes,
+                sampler,
+                options,
+                batch.as_deref_mut(),
+            )? {
                 return Ok(texture);
             }
             let bytes = match image {
@@ -300,15 +309,16 @@ impl Texture {
                 image::DynamicImage::ImageRgb32F(_) => bytemuck::cast_slice(&image.to_rgba32f().into_raw()).to_vec(),
                 _ => image.to_rgba8().into_raw(),
             };
-            return Self::new(device, pixels.size.into(), rgba, ImageData::Single(&bytes), sampler, options);
+            return Self::new_in(device, pixels.size.into(), rgba, ImageData::Single(&bytes), sampler, options, batch);
         }
-        Self::new(
+        Self::new_in(
             device,
             pixels.size.into(),
             pixels.format,
             ImageData::Single(&pixels.bytes),
             sampler,
             options,
+            batch,
         )
     }
 

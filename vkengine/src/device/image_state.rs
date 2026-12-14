@@ -34,6 +34,21 @@ impl ImageState {
         A::from_raw(A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()),
     );
 
+    /// Matched exclusive ownership barriers. Submit the release before the
+    /// acquire with an ALL_COMMANDS semaphore dependency between queues.
+    pub(crate) fn ownership_transfer(
+        self, dst: Self, image: vk::Image, range: vk::ImageSubresourceRange, from: u32, to: u32,
+    ) -> (vk::ImageMemoryBarrier2<'static>, vk::ImageMemoryBarrier2<'static>) {
+        debug_assert_ne!(from, to);
+        let barrier = self
+            .barrier_to(dst, image, range)
+            .src_queue_family_index(from)
+            .dst_queue_family_index(to);
+        let release = barrier.dst_stage_mask(S::NONE).dst_access_mask(A::NONE);
+        let acquire = barrier.src_stage_mask(S::NONE).src_access_mask(A::NONE);
+        (release, acquire)
+    }
+
     pub(crate) fn barrier_to(self, dst: Self, image: vk::Image, range: vk::ImageSubresourceRange) -> vk::ImageMemoryBarrier2<'static> {
         vk::ImageMemoryBarrier2::default()
             .image(image)

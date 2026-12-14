@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use vkengine::gltf::import::GltfImport;
 use vkengine::gltf::{GltfImagePolicy, GltfTextureUpload, import_images_with_uploads};
 use vkengine::model::ModelData;
-use vkengine::scene::{EnvironmentData, ModelUploads, SceneRenderer};
+use vkengine::scene::{EnvironmentData, EnvironmentId, EnvironmentOptions, ModelUploads, PendingEnvironment, SceneRenderer};
 use vkengine::{VkError, VulkanResult};
 
 // Count decoded models waiting for upload against the limit as well.
@@ -28,7 +28,29 @@ pub(crate) struct AssetLoads {
     shutdown: Option<oneshot::Sender<()>>,
     driver: Option<std::thread::JoinHandle<()>>,
     queue: VecDeque<AssetLoad>,
+    baking: Option<(AssetRequest, BakeState)>,
     indicator: LoadingIndicator,
+}
+
+enum BakeState {
+    Recording(async_executor::Task<VulkanResult<PendingEnvironment>>),
+    Submitted(Box<PendingEnvironment>),
+}
+
+impl BakeState {
+    fn poll(&mut self, renderer: &mut SceneRenderer) -> VulkanResult<Option<EnvironmentId>> {
+        if let Self::Recording(task) = self {
+            let mut cx = Context::from_waker(Waker::noop());
+            match Pin::new(task).poll(&mut cx) {
+                Poll::Pending => return Ok(None),
+                Poll::Ready(result) => *self = Self::Submitted(Box::new(result?)),
+            }
+        }
+        match self {
+            Self::Submitted(pending) => renderer.poll_environment_bake(pending),
+            Self::Recording(_) => unreachable!(),
+        }
+    }
 }
 
 struct AssetLoad {
@@ -71,6 +93,11 @@ enum LoadingIndicator {
     Presented,
 }
 
+pub(crate) enum ReadyAsset {
+    Model(ModelData),
+    Environment(EnvironmentId),
+}
+
 pub(crate) enum DecodedAsset {
     Model(ModelData),
     Environment(EnvironmentData),
@@ -100,6 +127,7 @@ impl AssetLoads {
             shutdown: Some(shutdown),
             driver: Some(driver),
             queue: VecDeque::new(),
+            baking: None,
             indicator: LoadingIndicator::Idle,
         })
     }
@@ -119,10 +147,14 @@ impl AssetLoads {
     pub(crate) fn startup_pending(&self) -> bool {
         // Startup requests are queued before the event loop accepts interactive requests.
         self.queue.front().is_some_and(|load| load.request.source.is_startup())
+            || self.baking.as_ref().is_some_and(|(request, _)| request.source.is_startup())
     }
 
     pub(crate) fn loading_path(&self) -> Option<&Path> {
-        self.queue.front().map(|load| load.request.path.as_path())
+        self.baking
+            .as_ref()
+            .map(|(request, _)| request.path.as_path())
+            .or_else(|| self.queue.front().map(|load| load.request.path.as_path()))
     }
 
     pub(crate) fn indicator_built(&mut self) {
@@ -170,6 +202,43 @@ impl AssetLoads {
                 break;
             }
         }
+    }
+
+    /// Poll GPU work from the event loop. Startup model integration can
+    /// proceed while the skybox bakes. Interactive requests retain FIFO order.
+    pub(crate) fn poll_ready(
+        &mut self, renderer: &mut SceneRenderer, options: EnvironmentOptions, image_policy: GltfImagePolicy, show_indicator: bool,
+    ) -> Option<(AssetRequest, Result<ReadyAsset, Box<dyn Error>>)> {
+        if let Some((request, mut bake)) = self.baking.take() {
+            match bake.poll(renderer) {
+                Ok(Some(id)) => return Some((request, Ok(ReadyAsset::Environment(id)))),
+                Err(e) => return Some((request, Err(e.into()))),
+                Ok(None) => {
+                    self.baking = Some((request, bake));
+                    if !self
+                        .queue
+                        .front()
+                        .is_some_and(|load| matches!(load.request.source, AssetSource::PrimaryModel | AssetSource::Placement(_)))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (request, result) = self.poll(image_policy, show_indicator)?;
+        let ready = match result {
+            Ok(DecodedAsset::Model(model)) => Ok(ReadyAsset::Model(model)),
+            Ok(DecodedAsset::Environment(data)) => match renderer.environment_bake() {
+                Ok(plan) => {
+                    let task = self.executor.spawn(compute(move || plan.submit(data, options)));
+                    self.baking = Some((request, BakeState::Recording(task)));
+                    return None;
+                }
+                Err(e) => Err(e.into()),
+            },
+            Err(e) => Err(e),
+        };
+        Some((request, ready))
     }
 
     pub(crate) fn poll(&mut self, image_policy: GltfImagePolicy, show_indicator: bool) -> Option<(AssetRequest, AssetResult)> {

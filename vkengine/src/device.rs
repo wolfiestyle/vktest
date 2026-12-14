@@ -628,7 +628,7 @@ impl VulkanDevice {
         }
         // create destination image that will be usable from shaders
         let (mut tex_image, mips) = self.allocate_upload_image(params, flags)?;
-        if mips.is_none() && params.mip_levels > 1 && !self.supports_mipmap_blits(params.format) {
+        if mips.is_none() && params.mip_levels > 1 && (batch.compute_only || !self.supports_mipmap_blits(params.format)) {
             return VkError::UnsupportedMipmapBlit { format: params.format }.into();
         }
         let producer = batch.copy_queue(mips.is_some());
@@ -911,14 +911,6 @@ pub(crate) struct TransferCommands<'a> {
 impl TransferCommands<'_> {
     pub(crate) fn buffer(&self) -> vk::CommandBuffer {
         self.buffer
-    }
-
-    /// # Safety
-    /// Keep this recording outside rendering and video coding scopes while using the recorder.
-    pub(crate) unsafe fn compute(&mut self) -> ComputeRecording<'_> {
-        // SAFETY: This guard holds the pool lock and owns the active recording on the
-        // graphics and compute queue family. The caller keeps it outside rendering.
-        unsafe { ComputeRecording::new(self.device, self.buffer) }
     }
 
     /// Submits the transfer and waits before returning to the caller that owns its resources.

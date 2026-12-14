@@ -1,7 +1,9 @@
 //! Scene rendering for uploaded models. The caller owns the window and event loop.
 
+mod bake;
 pub(crate) mod basis_texture;
 pub(crate) mod bindless;
+pub use bake::{EnvironmentBake, PendingEnvironment};
 mod culling;
 mod environment;
 mod frustum;
@@ -275,6 +277,8 @@ pub struct SceneRenderer {
     #[cfg(feature = "gltf")]
     retiring_uploads: crate::GpuRetirementQueue<ModelUploads>,
     environments: HashMap<usize, Environment>,
+    retiring_environments: crate::GpuRetirementQueue<Environment>,
+    baker: Option<Arc<Baker>>,
     diffuse_irradiance: DiffuseIrradiance,
     bake_diffuse_irradiance_variants: bool,
     brdf_lut: Option<Texture>,
@@ -343,6 +347,8 @@ impl SceneRenderer {
             #[cfg(feature = "gltf")]
             retiring_uploads: Default::default(),
             environments: HashMap::new(),
+            retiring_environments: Default::default(),
+            baker: None,
             diffuse_irradiance: DiffuseIrradiance::default(),
             bake_diffuse_irradiance_variants: false,
             brdf_lut: None,
@@ -597,7 +603,7 @@ impl SceneRenderer {
 
     /// Upload a decoded environment file and bake its lighting maps.
     pub fn create_environment_from_data(&mut self, data: EnvironmentData, options: EnvironmentOptions) -> VulkanResult<EnvironmentId> {
-        match data.upload(self.device(), options.max_size)? {
+        match data.upload(self.device(), options.max_size, None)? {
             UploadedEnvironment::Panorama(texture, projection) => self.bake_panorama(&texture, projection, options),
             UploadedEnvironment::Cubemap(texture) => self.create_environment_from_cubemap(texture),
         }
@@ -612,9 +618,15 @@ impl SceneRenderer {
     fn bake_panorama(
         &mut self, panorama: &Texture, projection: PanoramaProjection, options: EnvironmentOptions,
     ) -> VulkanResult<EnvironmentId> {
-        let baker = Baker::new(&self.engine)?;
-        let skybox = baker.panorama_to_cubemap(panorama, projection, true, options.max_size)?;
-        self.bake_environment(&baker, skybox, Some((panorama, projection)))
+        let plan = self.environment_bake()?;
+        let commands = self.device().begin_one_time_commands()?;
+        let mut batch = unsafe { crate::baker::BakeBatch::new(commands.buffer(), false) };
+        let skybox = plan
+            .baker
+            .record_panorama(&mut batch, panorama, projection, true, options.max_size)?;
+        let (environment, lut) = plan.record_lighting(&mut batch, skybox, Some((panorama, projection)))?;
+        commands.submit_and_wait()?;
+        Ok(self.register_environment(environment, lut))
     }
 
     /// Generate an HDR sky cubemap and bake its lighting maps.
@@ -644,56 +656,35 @@ impl SceneRenderer {
             "SceneRenderer::create_environment_from_cubemap",
             "cubemap",
         )?;
-        let baker = Baker::new(&self.engine)?;
-        self.bake_environment(&baker, cubemap, None)
+        let plan = self.environment_bake()?;
+        let commands = self.device().begin_one_time_commands()?;
+        let mut batch = unsafe { crate::baker::BakeBatch::new(commands.buffer(), false) };
+        let (environment, lut) = plan.record_lighting(&mut batch, cubemap, None)?;
+        commands.submit_and_wait()?;
+        Ok(self.register_environment(environment, lut))
     }
 
-    fn bake_environment(
-        &mut self, baker: &Baker, skybox: Texture, panorama: Option<(&Texture, PanoramaProjection)>,
-    ) -> VulkanResult<EnvironmentId> {
-        let (source, projection) = panorama.map_or((&skybox, None), |(source, projection)| (source, Some(projection)));
-        let bake_diffuse = |mode| match mode {
-            DiffuseIrradiance::Cubemap => baker
-                .generate_irradiance_map_from_source(source, projection)
-                .map(DiffuseEnvironment::Cubemap),
-            mode => Baker::project_diffuse_irradiance(&self.engine, source, projection, mode).map(DiffuseEnvironment::Sh),
-        };
-        let irradiance = bake_diffuse(self.diffuse_irradiance)?;
-        let alternate_irradiance = if self.bake_diffuse_irradiance_variants {
-            DiffuseIrradiance::ALL
-                .into_iter()
-                .filter(|mode| *mode != self.diffuse_irradiance)
-                .map(|mode| bake_diffuse(mode).map(|irradiance| (mode, irradiance)))
-                .collect::<VulkanResult<_>>()?
-        } else {
-            Vec::new()
-        };
-        let prefiltered = baker.generate_prefilter_map(&skybox)?;
+    fn register_environment(&mut self, environment: Environment, lut: Option<Texture>) -> EnvironmentId {
         if self.brdf_lut.is_none() {
-            self.brdf_lut = Some(baker.generate_brdf_lut()?);
+            self.brdf_lut = lut;
         }
         let id = EnvironmentId {
             renderer: self.id,
             index: self.next_asset_index,
         };
         self.next_asset_index += 1;
-        self.environments.insert(
-            id.index,
-            Environment {
-                skybox,
-                irradiance,
-                alternate_irradiance,
-                prefiltered,
-            },
-        );
-        Ok(id)
+        self.environments.insert(id.index, environment);
+        id
     }
 
-    /// Release an environment's textures after GPU work completes.
+    /// Remove the environment immediately and retain its textures through the last submitted frame.
     pub fn unload_environment(&mut self, id: EnvironmentId) -> VulkanResult<()> {
         Self::environment(self.id, &self.environments, id)?;
-        self.device().device_wait_idle()?;
-        self.environments.remove(&id.index);
+        let old = self.environments.remove(&id.index).unwrap();
+        if let Some(point) = self.engine.last_frame_completion() {
+            self.retiring_environments.retain_until(point, old);
+        }
+        self.retiring_environments.collect()?;
         Ok(())
     }
 
@@ -840,6 +831,7 @@ impl SceneRenderer {
     ) -> VulkanResult<FrameOutcome> {
         #[cfg(feature = "gltf")]
         self.retiring_uploads.collect()?;
+        self.retiring_environments.collect()?;
         self.scene(frame.scene)?;
         let environment = frame
             .environment

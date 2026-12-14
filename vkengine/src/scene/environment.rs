@@ -12,6 +12,7 @@ use glam::{UVec2, Vec4};
 use image::error::DecodingError;
 
 use crate::baker::PanoramaProjection;
+use crate::device::upload::TextureBatch;
 use crate::{CubeData, ImageData, Texture, TextureOptions, VkError, VulkanDevice, VulkanResult};
 
 mod radiance;
@@ -78,13 +79,25 @@ impl EnvironmentData {
         Ok(Self(pixels))
     }
 
-    pub(super) fn upload(self, device: &Arc<VulkanDevice>, max_size: Option<u32>) -> VulkanResult<UploadedEnvironment> {
+    pub(super) fn cube_format(&self) -> vk::Format {
+        if let EnvironmentPixels::Exr(exr) = &self.0
+            && exr.projection == Some(EnvironmentMap::Cube)
+        {
+            exr.image.pixels.texture_data().0
+        } else {
+            crate::baker::CUBEMAP_FORMAT
+        }
+    }
+
+    pub(super) fn upload(
+        self, device: &Arc<VulkanDevice>, max_size: Option<u32>, batch: Option<&mut TextureBatch>,
+    ) -> VulkanResult<UploadedEnvironment> {
         match self.0 {
             EnvironmentPixels::Image(image) => {
-                let texture = Texture::from_dynamicimage(device, &image, false, false, None)?;
+                let texture = Texture::from_dynamicimage_in(device, &image, false, false, None, batch)?;
                 Ok(UploadedEnvironment::Panorama(texture, PanoramaProjection::Legacy))
             }
-            EnvironmentPixels::Exr(exr) => exr.upload(device, max_size),
+            EnvironmentPixels::Exr(exr) => exr.upload(device, max_size, batch),
         }
     }
 }
@@ -197,7 +210,9 @@ impl ExrImage {
         })
     }
 
-    fn upload(self, device: &Arc<VulkanDevice>, max_size: Option<u32>) -> VulkanResult<UploadedEnvironment> {
+    fn upload(
+        self, device: &Arc<VulkanDevice>, max_size: Option<u32>, batch: Option<&mut TextureBatch>,
+    ) -> VulkanResult<UploadedEnvironment> {
         let Self {
             image,
             projection,
@@ -217,7 +232,7 @@ impl ExrImage {
             let (format, bytes) = pixels.texture_data();
             let face_bytes = bytes.len() / 6;
             let faces = std::array::from_fn(|face| &bytes[face * face_bytes..(face + 1) * face_bytes]);
-            let cubemap = Texture::new(
+            let cubemap = Texture::new_in(
                 device,
                 UVec2::splat(face_size),
                 format,
@@ -227,12 +242,21 @@ impl ExrImage {
                     gen_mipmaps: true,
                     ..Default::default()
                 },
+                batch,
             )?;
             tracing::debug!(face_size, ?format, "Uploaded OpenEXR cubemap");
             return Ok(UploadedEnvironment::Cubemap(cubemap));
         }
         let (format, bytes) = image.pixels.texture_data();
-        let texture = Texture::new(device, image.size, format, ImageData::Single(bytes), None, Default::default())?;
+        let texture = Texture::new_in(
+            device,
+            image.size,
+            format,
+            ImageData::Single(bytes),
+            None,
+            Default::default(),
+            batch,
+        )?;
         let mapping = if projection == Some(EnvironmentMap::LatitudeLongitude) {
             PanoramaProjection::OpenExr
         } else {
@@ -399,6 +423,88 @@ mod tests {
     use exr::prelude::{Image, IntegerBounds, SpecificChannels, WritableImage};
 
     use super::*;
+
+    #[cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
+    #[test]
+    #[ignore = "requires Vulkan and a window system"]
+    #[allow(deprecated)]
+    fn async_environment_readback() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::device::upload::readback;
+        use crate::scene::{DiffuseIrradiance, EnvironmentOptions, SceneRenderer};
+        #[cfg(target_os = "windows")]
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        #[cfg(target_os = "linux")]
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        use winit::{event_loop::EventLoop, window::Window};
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).try_init();
+        let events = EventLoop::builder().with_any_thread(true).build()?;
+        let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+        let mut renderer = SceneRenderer::new(window, "Environment readback", Default::default())?;
+        renderer.set_bake_diffuse_irradiance_variants(true);
+        let options = EnvironmentOptions { max_size: Some(31) };
+        let input = |cube| {
+            if cube {
+                let pixels = (0..6 * 16 * 16).map(|i| [i as f32 / 100.0, (i % 17) as f32, 1.0, 1.0]).collect();
+                EnvironmentData(EnvironmentPixels::Exr(ExrImage {
+                    projection: Some(EnvironmentMap::Cube),
+                    chromaticities: None,
+                    image: PackedExr {
+                        size: UVec2::new(16, 96),
+                        pixels: ExrPixels::Float(pixels),
+                    },
+                }))
+            } else {
+                EnvironmentData(EnvironmentPixels::Image(image::DynamicImage::ImageRgb32F(
+                    image::ImageBuffer::from_fn(91, 47, |x, y| image::Rgb([x as f32 / 20.0, y as f32 / 12.0, ((x + y) % 17) as f32])),
+                )))
+            }
+        };
+        let read = |renderer: &SceneRenderer, id: crate::scene::EnvironmentId| -> VulkanResult<Vec<Vec<u8>>> {
+            let env = &renderer.environments[&id.index];
+            let mut outputs = vec![
+                readback(env.skybox.image())?,
+                readback(env.prefiltered.image())?,
+                readback(renderer.brdf_lut.as_ref().unwrap().image())?,
+            ];
+            for mode in DiffuseIrradiance::ALL {
+                outputs.push(readback(env.irradiance(mode).texture().image())?);
+            }
+            Ok(outputs)
+        };
+        for cube in [false, true] {
+            let reference = renderer.create_environment_from_data(input(cube), options)?;
+            let expected = read(&renderer, reference)?;
+            renderer.unload_environment(reference)?;
+            renderer.brdf_lut = None;
+            for allow_compute in [true, false] {
+                let mut bake = renderer.environment_bake()?.submit_inner(input(cube), options, allow_compute)?;
+                let id = loop {
+                    if let Some(id) = renderer.poll_environment_bake(&mut bake)? {
+                        break id;
+                    }
+                    std::thread::yield_now();
+                };
+                assert!(renderer.poll_environment_bake(&mut bake).is_err());
+                let actual = read(&renderer, id)?;
+                for (name, (a, b)) in ["sky", "prefilter", "BRDF", "irradiance", "SH2", "SH4"]
+                    .into_iter()
+                    .zip(expected.iter().zip(&actual))
+                {
+                    assert_eq!(a.len(), b.len());
+                    let differences = a.iter().zip(b).filter(|(x, y)| x != y).count();
+                    println!(
+                        "cube={cube} allow_compute={allow_compute} {name}: {differences} differing bytes of {}",
+                        a.len()
+                    );
+                    assert_eq!(differences, 0);
+                }
+                renderer.unload_environment(id)?;
+                renderer.brdf_lut = None;
+            }
+        }
+        drop(renderer.environment_bake()?.submit(input(false), options)?);
+        Ok(())
+    }
 
     #[test]
     fn decodes_both_radiance_signatures_as_linear_float_pixels() {

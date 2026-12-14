@@ -67,7 +67,8 @@ impl UploadPipeline {
 }
 
 pub(crate) struct TextureBatch {
-    pub(super) cmd: vk::CommandBuffer,
+    pub(crate) cmd: vk::CommandBuffer,
+    pub(crate) compute_only: bool,
     compute: Option<vk::CommandBuffer>,
     transfer: Option<vk::CommandBuffer>,
     transfer_used: bool,
@@ -83,9 +84,10 @@ pub(crate) struct TextureBatch {
 }
 
 impl TextureBatch {
-    pub(super) fn new(cmd: vk::CommandBuffer) -> Self {
+    pub(crate) fn new(cmd: vk::CommandBuffer) -> Self {
         Self {
             cmd,
+            compute_only: false,
             compute: None,
             transfer: None,
             transfer_used: false,
@@ -136,19 +138,7 @@ impl TextureBatch {
         let device = image.device();
         let src_family = device.queue_family(from);
         let dst_family = device.queue_family(to);
-        debug_assert_ne!(src_family, dst_family);
-        let barrier = src
-            .barrier_to(dst, image.handle(), range)
-            .src_queue_family_index(src_family)
-            .dst_queue_family_index(dst_family);
-        // Identical ranges, layouts and family indices on both sides. The
-        // semaphore carries the dependency between the two active scopes.
-        let release = barrier
-            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
-            .dst_access_mask(vk::AccessFlags2::NONE);
-        let acquire = barrier
-            .src_stage_mask(vk::PipelineStageFlags2::NONE)
-            .src_access_mask(vk::AccessFlags2::NONE);
+        let (release, acquire) = src.ownership_transfer(dst, image.handle(), range, src_family, dst_family);
         unsafe {
             device.cmd_pipeline_barrier2(self.command(from), &vk::DependencyInfo::default().image_memory_barriers(&[release]));
             // Only defer the final transition for a fully prepared image. A
@@ -475,7 +465,7 @@ mod ring {
 }
 
 #[cfg(all(test, feature = "image", feature = "winit", any(target_os = "windows", target_os = "linux")))]
-pub(super) fn readback(image: &VkImage) -> VulkanResult<Vec<u8>> {
+pub(crate) fn readback(image: &VkImage) -> VulkanResult<Vec<u8>> {
     let device = image.device();
     let params = image.props();
     let mut len = 0;
@@ -491,10 +481,10 @@ pub(super) fn readback(image: &VkImage) -> VulkanResult<Vec<u8>> {
                     vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(mip)
-                        .layer_count(1),
+                        .layer_count(params.layers),
                 ),
         );
-        len += width as usize * height as usize * FormatInfo::try_from(params.format)?.size;
+        len += width as usize * height as usize * params.layers as usize * FormatInfo::try_from(params.format)?.size;
     }
     let mut output = device.allocate_cpu_buffer(len as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
     assert!(output.memory.memory_properties().contains(vk::MemoryPropertyFlags::HOST_COHERENT));

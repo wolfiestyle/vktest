@@ -21,7 +21,9 @@ mod irradiance_sh;
 pub use irradiance_sh::DiffuseIrradiance;
 
 pub struct Baker {
-    device: Arc<VulkanDevice>,
+    #[cfg(feature = "scene")]
+    sh: [std::sync::OnceLock<(Pipeline, VkOwned<vk::DescriptorSetLayout>)>; 2],
+    pub(crate) device: Arc<VulkanDevice>,
     irrmap_pipeline: Pipeline,
     _irrmap_desc_layout: VkOwned<vk::DescriptorSetLayout>,
     prefilter_pipeline: Pipeline,
@@ -100,8 +102,31 @@ const PREFILTERED_MIP_LEVELS: u32 = PREFILTERED_SIZE.ilog2() + 1;
 const BRDFLUT_SIZE: u32 = 256;
 const BRDFLUT_WG: u32 = BRDFLUT_SIZE / 16;
 const CUBEMAP_WG_SIZE: u32 = 16;
-const CUBEMAP_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+pub(crate) const CUBEMAP_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const BAKE_LABEL_COLOR: [f32; 4] = [0.55, 0.35, 0.75, 1.0];
+
+/// Temporary descriptors, views and buffers referenced by a bake recording.
+/// The owner also retains the Baker, source and outputs through completion.
+pub(crate) struct BakeBatch {
+    pub(crate) upload: crate::device::upload::TextureBatch,
+    views: Vec<VkOwned<vk::ImageView>>,
+    buffers: Vec<crate::VkBuffer>,
+}
+
+impl BakeBatch {
+    /// # Safety
+    /// The command buffer must be exclusively recording on a compute-capable
+    /// family. Retain this batch and all input/output textures until completion.
+    pub(crate) unsafe fn new(cmd: vk::CommandBuffer, compute_only: bool) -> Self {
+        let mut upload = crate::device::upload::TextureBatch::new(cmd);
+        upload.compute_only = compute_only;
+        Self {
+            upload,
+            views: Vec::new(),
+            buffers: Vec::new(),
+        }
+    }
+}
 
 impl Baker {
     pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
@@ -110,6 +135,8 @@ impl Baker {
         let (brdf_pipeline, brdf_desc_layout) = Self::create_brdf_lut_pipeline(engine)?;
         let (eq2cube_pipeline, eq2cube_desc_layout) = Self::create_eq2cube_pipeline(engine)?;
         Ok(Self {
+            #[cfg(feature = "scene")]
+            sh: Default::default(),
             device: engine.device.clone(),
             irrmap_pipeline,
             _irrmap_desc_layout: irrmap_desc_layout,
@@ -270,11 +297,21 @@ impl Baker {
     }
 
     pub fn generate_irradiance_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
-        self.generate_irradiance_map_from_source(cubemap, None)
+        self.blocking(|batch| self.record_irradiance_map(batch, cubemap, None))
     }
 
-    pub(crate) fn generate_irradiance_map_from_source(
-        &self, source: &Texture, panorama: Option<PanoramaProjection>,
+    fn blocking(&self, record: impl FnOnce(&mut BakeBatch) -> VulkanResult<Texture>) -> VulkanResult<Texture> {
+        let commands = self.device.begin_one_time_commands()?;
+        // SAFETY: The pool guard owns the recording. Inputs are borrowed by
+        // the caller and the result and batch live through the blocking wait.
+        let mut batch = unsafe { BakeBatch::new(commands.buffer(), false) };
+        let result = record(&mut batch)?;
+        commands.submit_and_wait()?;
+        Ok(result)
+    }
+
+    pub(crate) fn record_irradiance_map(
+        &self, batch: &mut BakeBatch, source: &Texture, panorama: Option<PanoramaProjection>,
     ) -> VulkanResult<Texture> {
         let started = Instant::now();
         let (view_type, min_bins, max_bins) = if panorama.is_some() {
@@ -313,14 +350,13 @@ impl Baker {
             None,
             Some("Irradiance map"),
         )?;
-        let mut commands = self.device.begin_one_time_commands()?;
-        let cmd_buffer = commands.buffer();
+        let cmd_buffer = batch.upload.cmd;
         let label = self.device.command_label(cmd_buffer, c"Bake irradiance map", BAKE_LABEL_COLOR);
-        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        // SAFETY: The batch owns this recording and the output image is new.
         unsafe { irrmap.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE) };
-        // SAFETY: This bake records outside rendering and keeps the pipeline and images live until the wait.
+        // SAFETY: This bake records outside rendering and keeps the pipeline and images live until completion.
         unsafe {
-            let mut compute = commands.compute();
+            let mut compute = ComputeRecording::new(&self.device, cmd_buffer);
             compute.bind_pipeline(&self.irrmap_pipeline)?;
             compute.push_descriptor_set(
                 0,
@@ -356,15 +392,20 @@ impl Baker {
             compute.push_constant_block(&constants)?;
             compute.dispatch([IRRMAP_SIZE / IRRMAP_WG_SIZE, IRRMAP_SIZE / IRRMAP_WG_SIZE, 6])?;
         }
-        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        // SAFETY: The batch owns this recording and the output image is new.
         unsafe { irrmap.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED) };
         drop(label);
-        commands.submit_and_wait()?;
-        tracing::info!(elapsed = ?started.elapsed(), "Generated irradiance map");
+        batch.buffers.push(bins);
+        batch.views.push(source_view);
+        tracing::debug!(elapsed = ?started.elapsed(), "Recorded irradiance map");
         Ok(irrmap)
     }
 
     pub fn generate_prefilter_map(&self, cubemap: &Texture) -> VulkanResult<Texture> {
+        self.blocking(|batch| self.record_prefilter_map(batch, cubemap))
+    }
+
+    pub(crate) fn record_prefilter_map(&self, batch: &mut BakeBatch, cubemap: &Texture) -> VulkanResult<Texture> {
         let started = Instant::now();
         cubemap.validate_linear_sampled(&self.device, vk::ImageViewType::CUBE, "Baker::generate_prefilter_map", "cubemap")?;
         let params = ImageParams {
@@ -395,14 +436,13 @@ impl Baker {
                 unsafe { prefmap.image().create_view_subresource(vk::ImageViewType::CUBE, range) }
             })
             .collect::<VulkanResult<Vec<_>>>()?;
-        let mut commands = self.device.begin_one_time_commands()?;
-        let cmd_buffer = commands.buffer();
+        let cmd_buffer = batch.upload.cmd;
         let label = self.device.command_label(cmd_buffer, c"Bake specular prefilter", BAKE_LABEL_COLOR);
-        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        // SAFETY: The batch owns this recording and the output image is new.
         unsafe { prefmap.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE) };
-        // SAFETY: The pipeline and mip views live through the wait. Each dispatch writes its own mip.
+        // SAFETY: The pipeline and mip views live through completion. Each dispatch writes its own mip.
         unsafe {
-            let mut compute = commands.compute();
+            let mut compute = ComputeRecording::new(&self.device, cmd_buffer);
             compute.bind_pipeline(&self.prefilter_pipeline)?;
             compute.push_descriptor_set(
                 0,
@@ -429,15 +469,19 @@ impl Baker {
                 wg_size = 1.max(wg_size / 2);
             }
         }
-        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        // SAFETY: The batch owns this recording and the output image is new.
         unsafe { prefmap.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED) };
         drop(label);
-        commands.submit_and_wait()?;
-        tracing::info!(elapsed = ?started.elapsed(), "Generated prefiltered environment map");
+        batch.views.extend(mip_views);
+        tracing::debug!(elapsed = ?started.elapsed(), "Recorded prefiltered environment map");
         Ok(prefmap)
     }
 
     pub fn generate_brdf_lut(&self) -> VulkanResult<Texture> {
+        self.blocking(|batch| self.record_brdf_lut(batch))
+    }
+
+    pub(crate) fn record_brdf_lut(&self, batch: &mut BakeBatch) -> VulkanResult<Texture> {
         let started = Instant::now();
         let params = ImageParams {
             width: BRDFLUT_SIZE,
@@ -446,14 +490,13 @@ impl Baker {
             ..Default::default()
         };
         let mut brdf_lut = Texture::new_empty_with_name(&self.device, params, vk::ImageCreateFlags::empty(), None, Some("BRDF lut"))?;
-        let mut commands = self.device.begin_one_time_commands()?;
-        let cmd_buffer = commands.buffer();
+        let cmd_buffer = batch.upload.cmd;
         let label = self.device.command_label(cmd_buffer, c"Bake BRDF LUT", BAKE_LABEL_COLOR);
-        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        // SAFETY: The batch owns this recording and the output image is new.
         unsafe { brdf_lut.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE) };
-        // SAFETY: The initialized storage image and pipeline remain live until the wait.
+        // SAFETY: The initialized storage image and pipeline remain live until completion.
         unsafe {
-            let mut compute = commands.compute();
+            let mut compute = ComputeRecording::new(&self.device, cmd_buffer);
             compute.bind_pipeline(&self.brdf_pipeline)?;
             compute.push_descriptor_set(
                 0,
@@ -464,20 +507,19 @@ impl Baker {
             )?;
             compute.dispatch([BRDFLUT_WG, BRDFLUT_WG, 1])?;
         }
-        // SAFETY: The transfer pool guard gives this bake exclusive access for recording.
+        // SAFETY: The batch owns this recording and the output image is new.
         unsafe { brdf_lut.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED) };
         drop(label);
-        commands.submit_and_wait()?;
-        tracing::info!(elapsed = ?started.elapsed(), "Generated BRDF lookup table");
+        tracing::debug!(elapsed = ?started.elapsed(), "Recorded BRDF lookup table");
         Ok(brdf_lut)
     }
 
     pub fn equirect_to_cubemap(&self, equirect: &Texture, gen_mipmaps: bool, max_size: Option<u32>) -> VulkanResult<Texture> {
-        self.panorama_to_cubemap(equirect, PanoramaProjection::Legacy, gen_mipmaps, max_size)
+        self.blocking(|batch| self.record_panorama(batch, equirect, PanoramaProjection::Legacy, gen_mipmaps, max_size))
     }
 
-    pub(crate) fn panorama_to_cubemap(
-        &self, equirect: &Texture, projection: PanoramaProjection, gen_mipmaps: bool, max_size: Option<u32>,
+    pub(crate) fn record_panorama(
+        &self, batch: &mut BakeBatch, equirect: &Texture, projection: PanoramaProjection, gen_mipmaps: bool, max_size: Option<u32>,
     ) -> VulkanResult<Texture> {
         let started = Instant::now();
         equirect.validate_linear_sampled(&self.device, vk::ImageViewType::TYPE_2D, "Baker::equirect_to_cubemap", "equirect")?;
@@ -493,10 +535,11 @@ impl Baker {
             ));
         }
         // SAFETY: The panorama and pipeline are on this device and remain live through
-        // the wait. The shader reads the panorama and writes the base level of the cube.
+        // completion. The shader reads the panorama and writes the base level of the cube.
         let cubemap = unsafe {
             write_cubemap(
                 &self.device,
+                batch,
                 size,
                 gen_mipmaps,
                 c"Convert HDR panorama to cubemap",
@@ -519,11 +562,11 @@ impl Baker {
                 },
             )
         }?;
-        tracing::info!(
+        tracing::debug!(
             face_size = size,
             generate_mipmaps = gen_mipmaps,
             elapsed = ?started.elapsed(),
-            "Converted equirectangular texture to cubemap"
+            "Recorded panorama conversion"
         );
         Ok(cubemap)
     }
@@ -578,21 +621,31 @@ impl Baker {
                 .build(engine)?;
             (pipeline, layout)
         };
-        // SAFETY: The pipeline and layout remain live through the wait. The shader
+        // SAFETY: The pipeline and layout remain live through completion. The shader
         // uses the supplied constants and writes the base level of the cube.
+        let commands = device.begin_one_time_commands()?;
+        let mut batch = unsafe { BakeBatch::new(commands.buffer(), false) };
         let cubemap = unsafe {
-            write_cubemap(device, face_size, true, c"Generate procedural sky cubemap", |compute, output| {
-                compute.bind_pipeline(&pipeline)?;
-                compute.push_constant_block(&constants)?;
-                compute.push_descriptor_set(
-                    0,
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(slice::from_ref(output))],
-                )
-            })
+            write_cubemap(
+                device,
+                &mut batch,
+                face_size,
+                true,
+                c"Generate procedural sky cubemap",
+                |compute, output| {
+                    compute.bind_pipeline(&pipeline)?;
+                    compute.push_constant_block(&constants)?;
+                    compute.push_descriptor_set(
+                        0,
+                        &[vk::WriteDescriptorSet::default()
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(slice::from_ref(output))],
+                    )
+                },
+            )
         }?;
+        commands.submit_and_wait()?;
         tracing::info!(face_size, elapsed = ?started.elapsed(), "Generated procedural sky cubemap");
         Ok(cubemap)
     }
@@ -601,12 +654,12 @@ impl Baker {
 /// # Safety
 /// Bind a pipeline with 16 by 16 workgroups and descriptors that write each cubemap
 /// face at mip zero. Keep the pipeline and any other referenced resources live until
-/// this function returns.
+/// execution completes.
 unsafe fn write_cubemap(
-    device: &Arc<VulkanDevice>, face_size: u32, gen_mipmaps: bool, label: &CStr,
+    device: &Arc<VulkanDevice>, batch: &mut BakeBatch, face_size: u32, gen_mipmaps: bool, label: &CStr,
     bind: impl FnOnce(&mut ComputeRecording<'_>, &vk::DescriptorImageInfo) -> VulkanResult<()>,
 ) -> VulkanResult<Texture> {
-    if gen_mipmaps && face_size > 1 && !device.supports_mipmap_blits(CUBEMAP_FORMAT) {
+    if !batch.upload.compute_only && gen_mipmaps && face_size > 1 && !device.supports_mipmap_blits(CUBEMAP_FORMAT) {
         return Err(VkError::invalid_argument(
             "write_cubemap",
             "gen_mipmaps",
@@ -622,39 +675,43 @@ unsafe fn write_cubemap(
         ..Default::default()
     };
     let mut cubemap = Texture::new_empty_with_name(device, params, vk::ImageCreateFlags::CUBE_COMPATIBLE, None, Some("Cubemap image"))?;
-    let mut commands = device.begin_one_time_commands()?;
-    let cmd_buffer = commands.buffer();
+    let cmd_buffer = batch.upload.cmd;
     let label = device.command_label(cmd_buffer, label, BAKE_LABEL_COLOR);
     // SAFETY: The image and recording are exclusive to this bake. The caller binds
     // the resources used by the dispatch, and the blits use the checked format.
     unsafe {
-        cubemap.transition_layout(cmd_buffer, ImageState::UNDEFINED, ImageState::COMPUTE_STORAGE_WRITE);
-        let mut compute = commands.compute();
-        bind(&mut compute, &cubemap.info)?;
+        let base = params.subresource_range().level_count(1);
+        device.transition_image_layout(
+            cmd_buffer,
+            cubemap.image().handle(),
+            base,
+            ImageState::UNDEFINED,
+            ImageState::COMPUTE_STORAGE_WRITE,
+        );
+        let view = cubemap.image().create_view_subresource(vk::ImageViewType::CUBE, base)?;
+        let output = cubemap.info.image_view(*view).image_layout(vk::ImageLayout::GENERAL);
+        batch.views.push(view);
+        let mut compute = ComputeRecording::new(device, cmd_buffer);
+        bind(&mut compute, &output)?;
         let workgroups = face_size.div_ceil(CUBEMAP_WG_SIZE);
         compute.dispatch([workgroups, workgroups, 6])?;
-        if gen_mipmaps {
+        if params.mip_levels > 1 && batch.upload.compute_only {
+            device.record_cube_mips(cubemap.image(), &mut batch.upload)?;
+        } else {
             if params.mip_levels > 1 {
-                let rest = vk::ImageSubresourceRange {
-                    base_mip_level: 1,
-                    level_count: params.mip_levels - 1,
-                    ..params.subresource_range()
-                };
+                let rest = params.subresource_range().base_mip_level(1).level_count(params.mip_levels - 1);
                 device.transition_image_layout(
                     cmd_buffer,
                     cubemap.image().handle(),
                     rest,
-                    ImageState::COMPUTE_STORAGE_WRITE,
+                    ImageState::UNDEFINED,
                     ImageState::BLIT_DST,
                 );
             }
             cubemap.image().cmd_generate_mipmaps(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE);
-            cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-        } else {
-            cubemap.transition_layout(cmd_buffer, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED);
         }
+        cubemap.info.image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
     }
     drop(label);
-    commands.submit_and_wait()?;
     Ok(cubemap)
 }

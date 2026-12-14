@@ -9,15 +9,39 @@ pub(super) struct MipChain<'a> {
 }
 
 impl VulkanDevice {
+    #[cfg(feature = "scene")]
+    pub(crate) fn supports_compute_cube_mips(&self, format: vk::Format) -> bool {
+        self.mip_pipeline(format).is_some()
+    }
+
+    /// # Safety
+    /// The base level was written on this recording. The remaining levels
+    /// can be discarded. Keep the cube and batch alive through completion.
+    pub(crate) unsafe fn record_cube_mips(&self, image: &VkImage, batch: &mut TextureBatch) -> VulkanResult<()> {
+        let chain = self
+            .mip_kernel(image.props)
+            .and_then(|kernel| MipChain::prepare(image, kernel))
+            .ok_or(VkError::internal("cube mipmaps", "compute mipmap preparation failed"))?;
+        unsafe { chain.record(image, batch, ImageState::COMPUTE_STORAGE_WRITE) };
+        Ok(())
+    }
+
     pub(super) fn mip_kernel(&self, params: ImageParams) -> Option<&UploadPipeline> {
-        use vk::Format as F;
-        if params.mip_levels <= 1 || params.layers != 1 || !self.supports_linear_sampling(params.format) {
+        if params.mip_levels <= 1 || !matches!(params.layers, 1 | 6) {
             return None;
         }
-        let srgb = params.format == F::R8G8B8A8_SRGB;
-        let storage = match params.format {
+        self.mip_pipeline(params.format)
+    }
+
+    fn mip_pipeline(&self, format: vk::Format) -> Option<&UploadPipeline> {
+        use vk::Format as F;
+        if !self.supports_linear_sampling(format) {
+            return None;
+        }
+        let srgb = format == F::R8G8B8A8_SRGB;
+        let storage = match format {
             F::R8G8B8A8_SRGB if !self.dev_info.extensions.contains(khr::portability_subset::NAME) => F::R8G8B8A8_UNORM,
-            F::R8G8B8A8_UNORM | F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R32G32B32A32_SFLOAT => params.format,
+            F::R8G8B8A8_UNORM | F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R32G32B32A32_SFLOAT => format,
             _ => return None,
         };
         // The device enables shaderStorageImageWriteWithoutFormat. Check the
@@ -96,7 +120,7 @@ impl<'a> MipChain<'a> {
             let range = params.subresource_range().base_mip_level(level).level_count(1);
             let mut usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
             let info = image
-                .view_info(vk::ImageViewType::TYPE_2D, range)
+                .view_info(vk::ImageViewType::TYPE_2D_ARRAY, range)
                 .format(format)
                 .push_next(&mut usage);
             // SAFETY: Compatible formats and individually checked view usages.
@@ -170,7 +194,7 @@ impl<'a> MipChain<'a> {
                     .pushdesc_fn
                     .cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, kernel.layout, 0, &writes);
                 size = (size / 2).max(UVec2::ONE);
-                device.cmd_dispatch(cmd, size.x.div_ceil(8), size.y.div_ceil(8), 1);
+                device.cmd_dispatch(cmd, size.x.div_ceil(8), size.y.div_ceil(8), image.props.layers);
                 let level = range.base_mip_level(i as u32 + 1).level_count(1);
                 device.transition_image_layout(cmd, image.handle, level, ImageState::COMPUTE_STORAGE_WRITE, ImageState::SAMPLED);
             }
