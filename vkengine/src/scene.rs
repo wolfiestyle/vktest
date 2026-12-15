@@ -304,7 +304,7 @@ pub struct SceneRenderer {
     last_scene_frame: Option<PresentedSceneFrame>,
     completed_visibility: Arc<Mutex<Option<CompletedVisibility>>>,
     frame_performance_window: Option<FramePerformanceWindow>,
-    cluster_size: Option<std::num::NonZeroU32>,
+    meshlet_settings: Option<meshoptimizer_rs::MeshletSettings>,
     cluster_colors: bool,
     settings: RenderSettings,
     engine: VulkanEngine,
@@ -378,17 +378,27 @@ impl SceneRenderer {
             last_scene_frame: None,
             completed_visibility: Arc::new(Mutex::new(None)),
             frame_performance_window: None,
-            cluster_size: None,
+            meshlet_settings: None,
             cluster_colors: false,
             settings,
             engine,
         })
     }
 
-    /// Set a triangle budget for spatially clustering large opaque and masked draws
-    /// during subsequent uploads. Existing models are unchanged. Disabled by default.
-    pub fn set_cluster_size(&mut self, triangles: Option<std::num::NonZeroU32>) {
-        self.cluster_size = triangles;
+    /// Keep original primitive ranges on subsequent uploads (the default).
+    pub fn disable_meshlets(&mut self) {
+        self.meshlet_settings = None;
+    }
+
+    /// Emit one indexed draw per spatial meshlet on subsequent uploads.
+    pub fn set_meshlet_size(&mut self, max_vertices: usize, max_triangles: usize) -> VulkanResult<()> {
+        meshoptimizer_rs::build_meshlets_bound(0, max_vertices, max_triangles)
+            .map_err(|_| VkError::invalid_argument("meshlet size", "limits", "expected 3–256 vertices and 1–512 triangles"))?;
+        self.meshlet_settings = Some(meshoptimizer_rs::MeshletSettings {
+            max_vertices,
+            max_triangles,
+        });
+        Ok(())
     }
 
     /// Assign unlit debug colors to opaque and masked draws on subsequent uploads.
@@ -413,7 +423,7 @@ impl SceneRenderer {
         if uploads.renderer.is_some_and(|id| id != self.id) {
             return Err(VkError::invalid_argument("model upload", "uploads", "belongs to another renderer"));
         }
-        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads, self.cluster_size, self.cluster_colors)?;
+        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads, self.meshlet_settings, self.cluster_colors)?;
         #[cfg(feature = "gltf")]
         if let Some(ring) = &mut uploads.ring {
             ring.acquire_for_graphics()?;

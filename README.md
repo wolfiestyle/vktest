@@ -62,26 +62,23 @@ allocation alive. In-flight draws also retain the resources they use.
 
 ## Experimental geometry clustering
 
-Pass `--cluster-size 512` to split large opaque and alpha-masked triangle
-primitives during upload. Omit the option for the original geometry. This
-setting applies to subsequent model loads and leaves the source asset intact.
-It preserves the existing draw-state grouping and frustum test. There is
-no per-frame depth sort.
+Pass `--meshlet-size 256x256` to split bounded opaque and alpha-masked
+triangle primitives into spatial meshlets during upload. The first limit
+is vertices (3–256) and the second is triangles (1–512). Omit the option
+to keep the original primitive ranges.
 
-Use `--cluster-size 512 --cluster-colors` to assign unlit, untextured colors
-at upload time. Without `--cluster-size`, this colors the original primitives.
-Instances share colors. Authored vertex colors still tint the result, and
-texture-based alpha cutouts appear filled. Blended and transmissive draws
-keep their original materials.
+Each meshlet from `meshoptimizer-rs` becomes one indexed draw with its own
+bounds. Draws share the original vertex and material records. The builder
+keeps a primitive whole if it fits both limits, regardless of physical
+size. It never subdivides individual triangles. Blended and transmissive
+draws, lines, points and unbounded primitives keep their original ranges.
 
-The spatial builder in `meshoptimizer-rs` partitions triangles into meshlets
-with up to 256 vertices and 256 triangles. Adjacent meshlets are packed into
-ordinary indexed draws up to the requested triangle limit. Draws share their
-original vertex and material records. Overlapping index ranges get private
-copies when clustered. Unbounded primitives, lines, points, blended and
-transmissive draws keep their original ranges.
+Add `--cluster-colors` to assign unlit, untextured colors per meshlet or
+per original primitive when clustering is disabled. Instances share colors.
+Authored vertex colors tint the result, and texture-based alpha cutouts
+appear filled. Blended and transmissive draws keep their original materials.
 
-To compare the baseline and 1,024, 512 and 256 triangle limits on Windows,
+To compare individual meshlet sizes with the unclustered baseline on Windows,
 pass the Khronos sample assets directory and a Vulkan device name substring.
 
 ```powershell
@@ -92,7 +89,8 @@ The hidden window renders four fixed Sponza poses and VirtualCity's first four
 cameras at 1920×1080, 1× MSAA, direct swapchain rendering and VSync requested
 off. Each model's four variants stay resident together. Each of three runs
 skips 16 frames per case and takes the upper median of 48 valid samples.
-The CSV contains 96 rows. Limit 0 means clustering is disabled.
+The CSV contains 96 data rows. Mode `off` disables clustering. In `meshlet`
+mode, `cluster_limit` sets both vertex and triangle limits (256, 128, 64).
 `cluster_ms` is measured once per upload. `draws` and `visible` count draw
 candidates before and after culling. `triangles` counts submitted triangle
 instances, including blended geometry once. `batches` and `binds` describe

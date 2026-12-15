@@ -33,7 +33,8 @@ impl SceneModel {
 }
 
 pub(super) fn upload_model(
-    engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads, cluster_size: Option<std::num::NonZeroU32>, cluster_colors: bool,
+    engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads, meshlet_settings: Option<meshoptimizer_rs::MeshletSettings>,
+    cluster_colors: bool,
 ) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
@@ -95,9 +96,9 @@ pub(super) fn upload_model(
                 draw_records.push(record);
                 primitives.push((draw, primitive.bounds));
             }
-            if let Some(limit) = cluster_size {
+            if let Some(settings) = meshlet_settings {
                 let start = Instant::now();
-                primitives = super::cluster::partition(mesh, &mut packed.indices, primitives, limit, &mut workspace);
+                primitives = super::cluster::partition(mesh, &mut packed.indices, primitives, settings, &mut workspace);
                 clustering_time += start.elapsed();
             }
             if cluster_colors {

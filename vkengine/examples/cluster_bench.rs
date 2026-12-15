@@ -1,6 +1,6 @@
 //! Compare spatial clustering budgets with identical camera poses and no depth sorting.
 use glam::Vec3;
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 use vkengine::gltf::import::GltfData;
 use vkengine::model::ModelData;
 use vkengine::scene::{Frame, FrameOutcome, RenderSettings, SceneRenderer};
@@ -39,14 +39,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let device = renderer.device().dev_info();
     eprintln!("{} / {} / {size:?}", device.name, device.driver);
-    println!("scene,view,run,cluster_limit,cluster_ms,draws,visible,triangles,batches,binds,cpu_us,cull_us,render_us,combined_us");
+    println!("scene,view,run,mode,cluster_limit,cluster_ms,draws,visible,triangles,batches,binds,cpu_us,cull_us,render_us,combined_us");
     for name in ["Sponza", "VirtualCity"] {
         let path = root.join(name).join("glTF").join(format!("{name}.gltf"));
         let data = ModelData::try_from(GltfData::from_file(path)?)?;
-        let limits = [0, 1024, 512, 256];
+        let cases = [0, 256, 128, 64];
         let mut models = Vec::new();
-        for limit in limits {
-            renderer.set_cluster_size(NonZeroU32::new(limit));
+        for limit in cases {
+            if limit == 0 {
+                renderer.disable_meshlets();
+            } else {
+                renderer.set_meshlet_size(limit, limit)?;
+            }
             let model = renderer.upload_model(&data)?;
             models.push(model);
             eprintln!("{name}, limit {limit}, clustering {:?}", renderer.clustering_time(model)?);
@@ -111,10 +115,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let v = renderer.primitive_visibility(scene).unwrap();
                     println!(
-                        "{name},{},{},{},{:.3},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
+                        "{name},{},{},{},{},{:.3},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
                         view + 1,
                         run + 1,
-                        limits[i],
+                        if cases[i] == 0 { "off" } else { "meshlet" },
+                        cases[i],
                         renderer.clustering_time(models[i])?.as_secs_f64() * 1000.,
                         v.total,
                         v.visible,

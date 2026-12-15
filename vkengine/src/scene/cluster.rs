@@ -4,12 +4,11 @@ use crate::model::{Aabb, Indices, MeshData, Vertex};
 use ash::vk;
 use glam::Vec3;
 use meshoptimizer_rs::{Index, MeshletSettings, Positions, Workspace, build_meshlets_spatial_generic};
-use std::num::NonZeroU32;
 
 type Draw = (MeshRenderData, Option<Aabb>);
 
 pub(super) fn partition(
-    mesh: &MeshData, packed: &mut Indices, draws: Vec<Draw>, limit: NonZeroU32, workspace: &mut Workspace,
+    mesh: &MeshData, packed: &mut Indices, draws: Vec<Draw>, settings: MeshletSettings, workspace: &mut Workspace,
 ) -> Vec<Draw> {
     // A native mesh can reuse index ranges, including for different vertex bases.
     // Never rewrite indices another draw depends on.
@@ -23,11 +22,7 @@ pub(super) fn partition(
     }
     let mut output = Vec::with_capacity(draws.len());
     for (((mut draw, bounds), primitive), shared) in draws.into_iter().zip(&mesh.primitives).zip(shared) {
-        if draw.topology != vk::PrimitiveTopology::TRIANGLE_LIST
-            || draw.uses_blending()
-            || bounds.is_none()
-            || draw.index_count / 3 <= limit.get()
-        {
+        if draw.topology != vk::PrimitiveTopology::TRIANGLE_LIST || draw.uses_blending() || bounds.is_none() {
             output.push((draw, bounds));
             continue;
         }
@@ -48,8 +43,8 @@ pub(super) fn partition(
             draw.index_offset = base as u32;
         }
         let result = match packed {
-            Indices::U16(indices) => split(&mut indices[range], vertices, draw, limit.get() as usize, workspace, &mut output),
-            Indices::U32(indices) => split(&mut indices[range], vertices, draw, limit.get() as usize, workspace, &mut output),
+            Indices::U16(indices) => split(&mut indices[range], vertices, draw, settings, workspace, &mut output),
+            Indices::U32(indices) => split(&mut indices[range], vertices, draw, settings, workspace, &mut output),
         };
         if let Err(error) = result {
             // Partitioning is optional. No indices have been changed if the builder fails.
@@ -65,44 +60,33 @@ pub(super) fn partition(
 }
 
 fn split<I: Index>(
-    indices: &mut [I], vertices: &[Vertex], draw: MeshRenderData, limit: usize, workspace: &mut Workspace, out: &mut Vec<Draw>,
+    indices: &mut [I], vertices: &[Vertex], draw: MeshRenderData, settings: MeshletSettings, workspace: &mut Workspace, out: &mut Vec<Draw>,
 ) -> Result<(), meshoptimizer_rs::Error> {
     let positions = Positions::from_interleaved(bytemuck::cast_slice(vertices), vertices.len(), size_of::<Vertex>() / 4, 0)?;
-    let settings = MeshletSettings {
-        max_vertices: 256,
-        max_triangles: limit.min(256),
-    };
     let built = build_meshlets_spatial_generic(indices, positions, settings, (settings.max_triangles / 4).max(1), 0.5, workspace)?;
     // The library's 8-bit vertex references limit individual meshlets. Preserve its
-    // spatial order and pack consecutive whole meshlets into ordinary indexed draws.
+    // spatial order and expand local references into the original index format.
     let mut cursor = 0;
-    let mut remaining = built.meshlets.as_slice();
-    while !remaining.is_empty() {
+    for m in &built.meshlets {
         let start = cursor;
         let mut min = Vec3::INFINITY;
         let mut max = Vec3::NEG_INFINITY;
-        while let Some(m) = remaining.first() {
-            let count = m.triangle_count as usize * 3;
-            if (cursor - start + count) / 3 > limit {
-                break;
-            }
-            let base = m.vertex_offset as usize;
-            let refs = &built.vertices[base..base + m.vertex_count as usize];
-            for index in refs {
-                let p = Vec3::from_array(vertices[index.to_u32() as usize].position);
-                min = min.min(p);
-                max = max.max(p);
-            }
-            let offset = m.triangle_offset as usize;
-            for &local in &built.triangles[offset..offset + count] {
-                indices[cursor] = refs[local as usize];
-                cursor += 1;
-            }
-            remaining = &remaining[1..];
+        let base = m.vertex_offset as usize;
+        let refs = &built.vertices[base..base + m.vertex_count as usize];
+        for index in refs {
+            let p = Vec3::from_array(vertices[index.to_u32() as usize].position);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let offset = m.triangle_offset as usize;
+        let count = m.triangle_count as usize * 3;
+        for &local in &built.triangles[offset..offset + count] {
+            indices[cursor] = refs[local as usize];
+            cursor += 1;
         }
         let cluster = MeshRenderData {
             index_offset: draw.index_offset + start as u32,
-            index_count: (cursor - start) as u32,
+            index_count: count as u32,
             ..draw
         };
         out.push((cluster, Some(Aabb { min, max })));
@@ -173,7 +157,10 @@ mod tests {
                 &mesh,
                 &mut packed,
                 vec![(draw, bounds)],
-                NonZeroU32::new(2).unwrap(),
+                MeshletSettings {
+                    max_triangles: 2,
+                    ..Default::default()
+                },
                 &mut Workspace::default(),
             );
             assert_eq!(packed.len(), 15);
@@ -200,6 +187,33 @@ mod tests {
     }
 
     #[test]
+    fn meshlet_vertex_limit_splits_draws_below_the_triangle_budget() {
+        for wide in [false, true] {
+            let (mesh, draw) = fixture(wide);
+            let mut packed = mesh.indices.clone();
+            let settings = MeshletSettings {
+                max_vertices: 4,
+                max_triangles: 8,
+            };
+            let draws = partition(&mesh, &mut packed, vec![draw], settings, &mut Workspace::default());
+            assert_eq!(draws.len(), 2);
+            let mut origins = Vec::new();
+            for (i, (d, bounds)) in draws.iter().enumerate() {
+                assert_eq!((d.index_offset, d.index_count, d.record_index), (i as u32 * 6, 6, 13));
+                let bounds = bounds.unwrap();
+                assert_eq!(bounds.max.x - bounds.min.x, 1.);
+                origins.push(bounds.min.x as u32);
+                for index in packed.in_range(i * 6..i * 6 + 6).unwrap() {
+                    let p = Vec3::from_array(mesh.vertices[(index + d.vertex_offset) as usize].position);
+                    assert!(p.cmpge(bounds.min).all() && p.cmple(bounds.max).all());
+                }
+            }
+            origins.sort_unstable();
+            assert_eq!(origins, [0, 100]);
+        }
+    }
+
+    #[test]
     fn overlapping_draws_keep_independent_indices() {
         let (mut mesh, (draw, bounds)) = fixture(false);
         mesh.primitives.push(mesh.primitives[0].clone());
@@ -212,7 +226,10 @@ mod tests {
             &mesh,
             &mut packed,
             vec![(draw, bounds), (blend, bounds)],
-            NonZeroU32::new(2).unwrap(),
+            MeshletSettings {
+                max_triangles: 2,
+                ..Default::default()
+            },
             &mut Workspace::default(),
         );
         assert_eq!(draws.len(), 3);
@@ -222,18 +239,16 @@ mod tests {
     }
 
     #[test]
-    fn skips_small_unbounded_transmissive_and_non_triangle_draws() {
+    fn skips_unbounded_transmissive_and_non_triangle_draws() {
         let (mesh, (draw, bounds)) = fixture(true);
-        for (d, b, limit) in [
-            (draw, bounds, 4),
-            (draw, None, 1),
+        for (d, b) in [
+            (draw, None),
             (
                 MeshRenderData {
                     has_transmission: true,
                     ..draw
                 },
                 bounds,
-                1,
             ),
             (
                 MeshRenderData {
@@ -241,7 +256,6 @@ mod tests {
                     ..draw
                 },
                 bounds,
-                1,
             ),
         ] {
             let mut packed = mesh.indices.clone();
@@ -249,7 +263,10 @@ mod tests {
                 &mesh,
                 &mut packed,
                 vec![(d, b)],
-                NonZeroU32::new(limit).unwrap(),
+                MeshletSettings {
+                    max_triangles: 1,
+                    ..Default::default()
+                },
                 &mut Workspace::default(),
             );
             assert_eq!(draws.len(), 1);

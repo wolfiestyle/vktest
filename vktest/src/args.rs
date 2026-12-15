@@ -12,9 +12,14 @@ pub(crate) struct Arguments {
     pub model: Option<PathBuf>,
     #[arg(long, help = "Fail to load glTF models with unusable image sources")]
     pub strict_images: bool,
-    #[arg(long, value_name = "TRIANGLES", help = "Cluster large opaque and masked primitives at upload (disabled by default)")]
-    pub cluster_size: Option<std::num::NonZeroU32>,
-    #[arg(long, help = "Assign untextured cluster colors at model load (combine with --cluster-size)")]
+    #[arg(
+        long,
+        value_name = "VERTICESxTRIANGLES",
+        value_parser = parse_meshlet_size,
+        help = "Draw spatial meshlets individually (3–256 vertices, 1–512 triangles)"
+    )]
+    pub meshlet_size: Option<(usize, usize)>,
+    #[arg(long, help = "Assign untextured colors per opaque or masked draw at model load")]
     pub cluster_colors: bool,
     #[arg(long, value_name = "FACTOR", value_parser = parse_gltf_light_scale, help = "Scale imported glTF lights independently of the sky and exposure (0 to 1, default: 1)")]
     pub gltf_light_scale: Option<f32>,
@@ -170,6 +175,17 @@ enum Toggle {
     Off,
 }
 
+fn parse_meshlet_size(value: &str) -> Result<(usize, usize), &'static str> {
+    const ERROR: &str = "expected VERTICESxTRIANGLES with 3–256 vertices and 1–512 triangles";
+    let (vertices, triangles) = value.split_once(['x', 'X']).ok_or(ERROR)?;
+    let vertices = vertices.parse().map_err(|_| ERROR)?;
+    let triangles = triangles.parse().map_err(|_| ERROR)?;
+    if !(3..=256).contains(&vertices) || !(1..=512).contains(&triangles) {
+        return Err(ERROR);
+    }
+    Ok((vertices, triangles))
+}
+
 fn parse_window_size(value: &str) -> Result<PhysicalSize<u32>, &'static str> {
     const ERROR: &str = "expected WIDTHxHEIGHT with positive integer dimensions";
     let (width, height) = value.split_once(['x', 'X']).ok_or(ERROR)?;
@@ -238,6 +254,16 @@ fn parse_gltf_light_scale(value: &str) -> Result<f32, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meshlet_limits_are_optional_and_independent() {
+        let args = Arguments::try_parse_from(["vktest", "--meshlet-size", "64x124", "--cluster-colors"]).unwrap();
+        assert_eq!(args.meshlet_size, Some((64, 124)));
+        for invalid in ["2x64", "257x128", "64x0", "64x513", "128"] {
+            assert!(Arguments::try_parse_from(["vktest", "--meshlet-size", invalid]).is_err());
+        }
+        assert_eq!(Arguments::try_parse_from(["vktest"]).unwrap().meshlet_size, None);
+    }
 
     #[test]
     fn parses_repeatable_placements_with_signed_translations() {

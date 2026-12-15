@@ -128,7 +128,9 @@ fn initialize_renderer<'a>(
         startup_settings.hdr_compositing = None;
     }
     let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), startup_settings)?;
-    renderer.set_cluster_size(args.cluster_size);
+    if let Some((vertices, triangles)) = args.meshlet_size {
+        renderer.set_meshlet_size(vertices, triangles)?;
+    }
     renderer.set_cluster_colors(args.cluster_colors);
     let mut graphics_message = None;
     if prefer_hdr && !renderer.hdr_compositing_enabled() {
