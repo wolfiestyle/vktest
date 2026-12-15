@@ -68,6 +68,12 @@ setting applies to subsequent model loads and leaves the source asset intact.
 It preserves the existing draw-state grouping and frustum test. There is
 no per-frame depth sort.
 
+Use `--cluster-size 512 --cluster-colors` to assign unlit, untextured colors
+at upload time. Without `--cluster-size`, this colors the original primitives.
+Instances share colors. Authored vertex colors still tint the result, and
+texture-based alpha cutouts appear filled. Blended and transmissive draws
+keep their original materials.
+
 The spatial builder in `meshoptimizer-rs` partitions triangles into meshlets
 with up to 256 vertices and 256 triangles. Adjacent meshlets are packed into
 ordinary indexed draws up to the requested triangle limit. Draws share their

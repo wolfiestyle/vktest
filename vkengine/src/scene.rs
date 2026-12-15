@@ -305,6 +305,7 @@ pub struct SceneRenderer {
     completed_visibility: Arc<Mutex<Option<CompletedVisibility>>>,
     frame_performance_window: Option<FramePerformanceWindow>,
     cluster_size: Option<std::num::NonZeroU32>,
+    cluster_colors: bool,
     settings: RenderSettings,
     engine: VulkanEngine,
 }
@@ -378,6 +379,7 @@ impl SceneRenderer {
             completed_visibility: Arc::new(Mutex::new(None)),
             frame_performance_window: None,
             cluster_size: None,
+            cluster_colors: false,
             settings,
             engine,
         })
@@ -387,6 +389,11 @@ impl SceneRenderer {
     /// during subsequent uploads. Existing models are unchanged. Disabled by default.
     pub fn set_cluster_size(&mut self, triangles: Option<std::num::NonZeroU32>) {
         self.cluster_size = triangles;
+    }
+
+    /// Assign unlit debug colors to opaque and masked draws on subsequent uploads.
+    pub fn set_cluster_colors(&mut self, enabled: bool) {
+        self.cluster_colors = enabled;
     }
 
     /// CPU time spent partitioning geometry for this model.
@@ -406,7 +413,7 @@ impl SceneRenderer {
         if uploads.renderer.is_some_and(|id| id != self.id) {
             return Err(VkError::invalid_argument("model upload", "uploads", "belongs to another renderer"));
         }
-        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads, self.cluster_size)?;
+        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads, self.cluster_size, self.cluster_colors)?;
         #[cfg(feature = "gltf")]
         if let Some(ring) = &mut uploads.ring {
             ring.acquire_for_graphics()?;

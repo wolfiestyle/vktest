@@ -14,6 +14,8 @@ pub(crate) struct Arguments {
     pub strict_images: bool,
     #[arg(long, value_name = "TRIANGLES", help = "Cluster large opaque and masked primitives at upload (disabled by default)")]
     pub cluster_size: Option<std::num::NonZeroU32>,
+    #[arg(long, help = "Assign untextured cluster colors at model load (combine with --cluster-size)")]
+    pub cluster_colors: bool,
     #[arg(long, value_name = "FACTOR", value_parser = parse_gltf_light_scale, help = "Scale imported glTF lights independently of the sky and exposure (0 to 1, default: 1)")]
     pub gltf_light_scale: Option<f32>,
     #[arg(long, num_args = 2, value_names = ["FILE", "X,Y,Z"], allow_hyphen_values = true, help = "Place a glTF model at a translation in the initial scene (repeatable)")]
@@ -315,6 +317,7 @@ mod tests {
             "2",
             "--camera",
             "3",
+            "--cluster-colors",
             "--camera-position",
             "-8, 1.6, 0",
             "--camera-target",
@@ -342,6 +345,7 @@ mod tests {
             }
         );
         assert!(args.no_gui && args.hdr_composite && args.lock_camera);
+        assert!(args.cluster_colors);
         assert_eq!((args.scene, args.camera, args.frame_limit), (Some(2), Some(3), Some(600)));
         let camera = args.configure_camera(Camera::default()).unwrap();
         assert_eq!(camera.position, Vec3::new(-8.0, 1.6, 0.0));

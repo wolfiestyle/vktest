@@ -27,13 +27,13 @@ pub(super) struct ModelAssets {
 impl SceneModel {
     /// Upload native scenes using an existing engine.
     pub fn from_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Self> {
-        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default(), None)?;
+        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default(), None, false)?;
         Ok(scenes)
     }
 }
 
 pub(super) fn upload_model(
-    engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads, cluster_size: Option<std::num::NonZeroU32>,
+    engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads, cluster_size: Option<std::num::NonZeroU32>, cluster_colors: bool,
 ) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
@@ -41,7 +41,10 @@ pub(super) fn upload_model(
     let device = engine.device();
     let max_storage_range = device.dev_info().max_storage_buffer_range as usize;
     let primitive_count = data.meshes.iter().map(|mesh| mesh.primitives.len()).sum::<usize>();
-    if primitive_count > max_storage_range / size_of::<DrawRecord>() {
+    // Cluster boundaries can share vertices. Reuse a small set of untextured draw
+    // records instead of splitting vertices or allocating a material per cluster.
+    let palette = if cluster_colors { cluster_palette() } else { Vec::new() };
+    if primitive_count + palette.len() > max_storage_range / size_of::<DrawRecord>() {
         return Err(VkError::invalid_argument(
             "model draw upload",
             "primitives",
@@ -56,12 +59,18 @@ pub(super) fn upload_model(
     let batches = uploads.ring.as_ref().map_or(0, |ring| ring.submissions());
     #[cfg(not(feature = "gltf"))]
     let batches = 0;
-    let mut resources = upload_materials(engine, data, uploads)?;
+    let mut resources = upload_materials(engine, data, uploads, &palette)?;
     let materials = materials_started.elapsed();
     let final_images = uploads.images.len() - early_images;
     let geometry_started = Instant::now();
     let default = MaterialDesc::default();
-    let mut draw_records = Vec::with_capacity(primitive_count);
+    let mut draw_records = Vec::with_capacity(primitive_count + palette.len());
+    for (i, material) in palette.iter().enumerate() {
+        let (_, mut record) = resolve_draw(&MeshPrimitive::default(), material)?;
+        record.material_index = (1 + data.materials.len() + i) as u32;
+        draw_records.push(record);
+    }
+    let mut next_color = 0;
     let mut prepared_meshes = Vec::with_capacity(data.meshes.len());
     let mut clustering_time = std::time::Duration::ZERO;
     if !data.meshes.is_empty() {
@@ -90,6 +99,16 @@ pub(super) fn upload_model(
                 let start = Instant::now();
                 primitives = super::cluster::partition(mesh, &mut packed.indices, primitives, limit, &mut workspace);
                 clustering_time += start.elapsed();
+            }
+            if cluster_colors {
+                for (draw, _) in &mut primitives {
+                    if !draw.uses_blending() {
+                        draw.shading = MeshShading::Unlit;
+                        draw.has_vertex_pbr = false;
+                        draw.record_index = next_color;
+                        next_color = (next_color + 1) % palette.len() as u32;
+                    }
+                }
             }
             draws.push(primitives);
         }
@@ -347,7 +366,24 @@ pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -
     Ok((draw, record))
 }
 
-fn upload_materials(engine: &VulkanEngine, data: &ModelData, uploaded_images: &mut ModelUploads) -> VulkanResult<ModelResources> {
+fn cluster_palette() -> Vec<MaterialDesc> {
+    // Shuffle hues by the golden ratio so neighboring draws contrast.
+    (0..256)
+        .map(|i| {
+            let hue = (i as f32 * 0.618_034).fract() * 6.0;
+            let channel = |offset: f32| (((hue + offset) % 6.0 - 3.0).abs() - 1.0).clamp(0.03, 1.0);
+            MaterialDesc {
+                shading: MeshShading::Unlit,
+                base_color: glam::Vec4::new(channel(0.0), channel(4.0), channel(2.0), 1.0),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn upload_materials(
+    engine: &VulkanEngine, data: &ModelData, uploaded_images: &mut ModelUploads, palette: &[MaterialDesc],
+) -> VulkanResult<ModelResources> {
     let mut usage = vec![[false; 2]; data.textures.len()];
     for material in &data.materials {
         for (texture, srgb) in material
@@ -404,6 +440,7 @@ fn upload_materials(engine: &VulkanEngine, data: &ModelData, uploaded_images: &m
     let default = MaterialDesc::default();
     let bindings: Vec<_> = std::iter::once(&default)
         .chain(&data.materials)
+        .chain(palette)
         .map(|material| {
             let slots = material.texture_bindings();
             let mut textures = slots.map(|binding| binding.and_then(|binding| texture_ids[binding.texture.0]));
@@ -1063,7 +1100,7 @@ mod tests {
             ..Default::default()
         };
         model.validate()?;
-        let resources = upload_materials(&engine, &model, &mut ModelUploads::default())?;
+        let resources = upload_materials(&engine, &model, &mut ModelUploads::default(), &[])?;
         let [first, second, mipmapped] = resources._textures.as_slice() else {
             panic!("expected three texture entries");
         };
@@ -1117,7 +1154,7 @@ mod tests {
             std::thread::yield_now();
         }
         let handle = uploads.images.values().next().unwrap().image().handle();
-        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?, &mut uploads)?;
+        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?, &mut uploads, &[])?;
         assert_eq!(uploads.images.len(), 3);
         let [base_color, emissive, mipmapped, linear] = resources._textures.as_slice() else {
             panic!("expected four texture entries")
@@ -1140,7 +1177,7 @@ mod tests {
             }"#,
         )?;
         gltf.images[1].data = ImageData::Decoded(image::DynamicImage::new_rgba8(4, 2).into());
-        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?, &mut ModelUploads::default())?;
+        let resources = upload_materials(engine, &ModelData::from_gltf(&gltf)?, &mut ModelUploads::default(), &[])?;
         assert_eq!(resources._textures[0].image().props().width, 4);
         Ok(())
     }
