@@ -20,18 +20,21 @@ use std::time::Instant;
 
 pub(super) struct ModelAssets {
     pub(super) meshes: Vec<Arc<UploadedMesh>>,
+    pub(super) clustering_time: std::time::Duration,
     _resources: Arc<ModelResources>,
 }
 
 impl SceneModel {
     /// Upload native scenes using an existing engine.
     pub fn from_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Self> {
-        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default())?;
+        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default(), None)?;
         Ok(scenes)
     }
 }
 
-pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads) -> VulkanResult<(SceneModel, ModelAssets)> {
+pub(super) fn upload_model(
+    engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads, cluster_size: Option<std::num::NonZeroU32>,
+) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
     let validation = started.elapsed();
@@ -60,18 +63,12 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, uploads: &mu
     let default = MaterialDesc::default();
     let mut draw_records = Vec::with_capacity(primitive_count);
     let mut prepared_meshes = Vec::with_capacity(data.meshes.len());
+    let mut clustering_time = std::time::Duration::ZERO;
     if !data.meshes.is_empty() {
-        let packed = PackedGeometry::new(&data.meshes, max_storage_range)?;
-        let geometry = match &packed.indices {
-            Indices::U16(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
-            Indices::U32(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
-        };
-        for (mesh, offsets) in data.meshes.iter().zip(packed.offsets) {
-            // Keep a distinct geometry object per mesh for draw-source validation.
-            let mut geometry = (*geometry).clone();
-            if !packed.shared_extra_uvs {
-                geometry = geometry.with_local_extra_uvs(&mesh.extra_uvs)?;
-            }
+        let mut packed = PackedGeometry::new(&data.meshes, max_storage_range)?;
+        let mut workspace = meshoptimizer_rs::Workspace::default();
+        let mut draws = Vec::with_capacity(data.meshes.len());
+        for (mesh, &offsets) in data.meshes.iter().zip(&packed.offsets) {
             let mut primitives = Vec::with_capacity(mesh.primitives.len());
             for primitive in &mesh.primitives {
                 let material = primitive.material.map_or(&default, |id| &data.materials[id.0]);
@@ -88,6 +85,23 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, uploads: &mu
                 }
                 draw_records.push(record);
                 primitives.push((draw, primitive.bounds));
+            }
+            if let Some(limit) = cluster_size {
+                let start = Instant::now();
+                primitives = super::cluster::partition(mesh, &mut packed.indices, primitives, limit, &mut workspace);
+                clustering_time += start.elapsed();
+            }
+            draws.push(primitives);
+        }
+        let geometry = match &packed.indices {
+            Indices::U16(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
+            Indices::U32(indices) => MeshGeometry::upload(device, &packed.vertices, indices, &packed.extra_uvs, &packed.vertex_pbr)?,
+        };
+        for (mesh, primitives) in data.meshes.iter().zip(draws) {
+            // Keep a distinct geometry object per mesh for draw-source validation.
+            let mut geometry = (*geometry).clone();
+            if !packed.shared_extra_uvs {
+                geometry = geometry.with_local_extra_uvs(&mesh.extra_uvs)?;
             }
             prepared_meshes.push((mesh.name.clone(), Arc::new(geometry), primitives));
         }
@@ -142,6 +156,7 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, uploads: &mu
         ?validation,
         ?materials,
         ?geometry,
+        ?clustering_time,
         elapsed = ?started.elapsed(),
         "Uploaded model"
     );
@@ -152,6 +167,7 @@ pub(super) fn upload_model(engine: &VulkanEngine, data: &ModelData, uploads: &mu
         },
         ModelAssets {
             meshes,
+            clustering_time,
             _resources: resources,
         },
     ))

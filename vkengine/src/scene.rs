@@ -4,6 +4,7 @@ mod bake;
 pub(crate) mod basis_texture;
 pub(crate) mod bindless;
 pub use bake::{EnvironmentBake, PendingEnvironment};
+mod cluster;
 mod culling;
 mod environment;
 mod frustum;
@@ -174,10 +175,18 @@ pub struct FrameStats {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrimitiveVisibility {
-    /// Primitives in enabled mesh instances that passed frustum culling.
+    /// Draws after optional clustering that passed frustum culling.
     pub visible: usize,
-    /// All primitives in the scene, including those in disabled mesh instances.
+    /// All draws after optional clustering, including disabled instances.
     pub total: usize,
+    /// Triangle instances submitted after culling, counting blended geometry once.
+    pub triangles: u64,
+    /// GPU time for the opaque culling dispatch, when timestamps are available.
+    pub cull_time: Option<Duration>,
+    /// Opaque and masked indirect batches recorded for this frame.
+    pub opaque_batches: usize,
+    /// Graphics pipeline binds for these batches.
+    pub opaque_pipeline_binds: usize,
 }
 
 /// Transmission passes used by a presented scene frame.
@@ -263,7 +272,6 @@ struct CompletedVisibility {
     scene: SceneId,
     frame: u64,
     counts: PrimitiveVisibility,
-    cull_time: Option<Duration>,
 }
 
 /// Owns uploaded scenes, environments, and the standard scene passes. Keep the
@@ -296,6 +304,7 @@ pub struct SceneRenderer {
     last_scene_frame: Option<PresentedSceneFrame>,
     completed_visibility: Arc<Mutex<Option<CompletedVisibility>>>,
     frame_performance_window: Option<FramePerformanceWindow>,
+    cluster_size: Option<std::num::NonZeroU32>,
     settings: RenderSettings,
     engine: VulkanEngine,
 }
@@ -368,9 +377,21 @@ impl SceneRenderer {
             last_scene_frame: None,
             completed_visibility: Arc::new(Mutex::new(None)),
             frame_performance_window: None,
+            cluster_size: None,
             settings,
             engine,
         })
+    }
+
+    /// Set a triangle budget for spatially clustering large opaque and masked draws
+    /// during subsequent uploads. Existing models are unchanged. Disabled by default.
+    pub fn set_cluster_size(&mut self, triangles: Option<std::num::NonZeroU32>) {
+        self.cluster_size = triangles;
+    }
+
+    /// CPU time spent partitioning geometry for this model.
+    pub fn clustering_time(&self, model: ModelId) -> VulkanResult<Duration> {
+        Ok(self.model(model)?.assets.clustering_time)
     }
 
     /// Validate and upload a native asset package and its scenes.
@@ -385,7 +406,7 @@ impl SceneRenderer {
         if uploads.renderer.is_some_and(|id| id != self.id) {
             return Err(VkError::invalid_argument("model upload", "uploads", "belongs to another renderer"));
         }
-        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads)?;
+        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads, self.cluster_size)?;
         #[cfg(feature = "gltf")]
         if let Some(ring) = &mut uploads.ring {
             ring.acquire_for_graphics()?;
@@ -998,15 +1019,19 @@ impl SceneRenderer {
             .prepare_blended(engine, scene_target, meshes, prepared_indices.clone())?;
         let transparent_prepare_time = prepare_start.map(|start| start.elapsed());
         let prepared = prepared_indices.map(|index| &meshes[index]);
-        let visibility = PrimitiveVisibility {
+        let mut visibility = PrimitiveVisibility {
             total: opaque.total_primitives,
             visible: prepared.clone().map(SceneMesh::visible_blended_count).sum(),
+            triangles: prepared.clone().map(SceneMesh::visible_blended_triangles).sum(),
+            ..Default::default()
         };
         let gpu_opaque = self.opaque_renderer.render(engine, scene_target, meshes, opaque, lighting)?;
         let opaque_command_buffers = usize::from(gpu_opaque.is_some());
         let (opaque_indirect_counts, opaque_pipeline_binds) = gpu_opaque
             .as_ref()
             .map_or(((0, 0, 0), 0), |opaque| (opaque.counts, opaque.pipeline_bind_count));
+        visibility.opaque_batches = opaque_indirect_counts.1;
+        visibility.opaque_pipeline_binds = opaque_pipeline_binds;
         let frame_number = engine.get_current_frame();
         let mut opaque_compute = None;
         let mut presented = None;
@@ -1027,7 +1052,7 @@ impl SceneRenderer {
                     return;
                 }
                 match readback.read() {
-                    Ok((visible, cull_time)) => {
+                    Ok((visible, triangles, cull_time)) => {
                         let mut completed = completed.lock().unwrap();
                         if completed.as_ref().is_none_or(|previous| previous.frame < frame_number) {
                             *completed = Some(CompletedVisibility {
@@ -1035,9 +1060,10 @@ impl SceneRenderer {
                                 frame: frame_number,
                                 counts: PrimitiveVisibility {
                                     visible: visibility.visible + visible,
-                                    total: visibility.total,
+                                    triangles: visibility.triangles + triangles,
+                                    cull_time,
+                                    ..visibility
                                 },
-                                cull_time,
                             });
                         }
                     }
@@ -1115,7 +1141,6 @@ impl SceneRenderer {
                         scene: frame.scene,
                         frame: frame_number,
                         counts: visibility,
-                        cull_time: None,
                     });
                 }
                 self.last_scene_frame = Some(PresentedSceneFrame {
@@ -1178,7 +1203,8 @@ impl SceneRenderer {
             cpu_time = ?self.engine.get_cpu_time(),
             gpu_time = gpu_time.map(tracing::field::debug),
             gpu_timing = gpu_time.is_none().then_some("unavailable"),
-            gpu_cull_time = visibility.and_then(|sample| sample.cull_time).map(tracing::field::debug),
+            gpu_cull_time = visibility.and_then(|sample| sample.counts.cull_time).map(tracing::field::debug),
+            submitted_triangles = visibility.map(|sample| sample.counts.triangles),
             visible_primitives = visibility.map(|sample| sample.counts.visible),
             total_primitives = visibility.map(|sample| sample.counts.total),
             indirect_draws,

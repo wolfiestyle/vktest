@@ -10,9 +10,10 @@ default = ["scene"]
 gltf = ["dep:gltf-import", "scene"]
 gpu-markers = []
 image = ["dep:image"]
-scene = ["dep:rayon", "dep:basisu", "dep:exr", "dep:half", "dep:ktx2", "dep:yastl", "image"]
+scene = ["dep:meshoptimizer-rs", "dep:rayon", "dep:basisu", "dep:exr", "dep:half", "dep:ktx2", "dep:yastl", "image"]
 
 [dependencies]
+meshoptimizer-rs = { version = "0.2.20", optional = true }
 rayon = { workspace = true, optional = true }
 bytes = "1.9"
 vktest-shared = { path = "../vktest-shared" }
@@ -42,6 +43,10 @@ ash-window = { workspace = true }
 # ash-window 0.13 uses raw-window-metal 0.4, which pulls in the deprecated block crate.
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 raw-window-metal = "1.1.0"
+
+[[example]]
+name = "cluster_bench"
+required-features = ["gltf", "winit"]
 
 [dev-dependencies]
 anstream = { workspace = true }

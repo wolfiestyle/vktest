@@ -1234,6 +1234,14 @@ pub(crate) struct MeshRenderData {
 
 #[cfg(feature = "scene")]
 impl MeshRenderData {
+    pub(crate) fn triangle_count(&self) -> u32 {
+        match self.topology {
+            vk::PrimitiveTopology::TRIANGLE_LIST => self.index_count / 3,
+            vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN => self.index_count.saturating_sub(2),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn uses_scene_transmission(&self) -> bool {
         self.shading == MeshShading::Pbr && self.has_transmission
     }

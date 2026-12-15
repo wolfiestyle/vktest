@@ -602,7 +602,8 @@ fn show_stats(ui: &mut egui::Ui, renderer: &SceneRenderer, scene: SceneId, timin
         ui.label("Collecting timing…");
     }
     if let Some(visibility) = renderer.primitive_visibility(scene) {
-        ui.label(format!("Visible primitives {} / {}", visibility.visible, visibility.total));
+        ui.label(format!("Visible draws {} / {}", visibility.visible, visibility.total));
+        ui.label(format!("Submitted triangles {}", visibility.triangles));
     }
     if let Some(transmission) = renderer.transmission_passes(scene) {
         let label = match transmission {

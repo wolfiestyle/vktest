@@ -18,7 +18,8 @@ const MAX_GROUPS_X: u32 = 65_535;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct CullCandidate {
     bounds_min: [f32; 4],
-    bounds_max: [f32; 4],
+    bounds_max: [f32; 3],
+    triangles: u32,
     transform_offset: u32,
     index_count: u32,
     first_index: u32,
@@ -27,12 +28,13 @@ pub(super) struct CullCandidate {
 
 impl CullCandidate {
     pub(super) fn new(draw: MeshRenderData, bounds: Option<Aabb>, transform_offset: u32) -> Self {
-        let (bounds_min, bounds_max) = bounds.map_or(([0.0; 4], [0.0; 4]), |bounds| {
-            (bounds.min.extend(1.0).to_array(), bounds.max.extend(0.0).to_array())
+        let (bounds_min, bounds_max) = bounds.map_or(([0.0; 4], [0.0; 3]), |bounds| {
+            (bounds.min.extend(1.0).to_array(), bounds.max.to_array())
         });
         Self {
             bounds_min,
             bounds_max,
+            triangles: draw.triangle_count(),
             transform_offset,
             index_count: draw.index_count,
             first_index: draw.index_offset,
@@ -96,16 +98,18 @@ pub(super) struct CullReadback {
 
 impl CullReadback {
     // Called by a draw completion callback after the frame's timeline wait.
-    pub(super) fn read(self) -> VulkanResult<(usize, Option<Duration>)> {
+    pub(super) fn read(self) -> VulkanResult<(usize, u64, Option<Duration>)> {
         let mut counts = self.counts.lock().unwrap();
         let map = counts.map()?;
         let mut visible = 0;
+        let mut triangles = 0;
         for group in 0..self.groups as usize {
-            let mut count = 0u32;
+            let mut count = [0u32; 4];
             // SAFETY: Every dispatched group wrote a count. The host barrier and frame
             // completion make the writes visible in this coherent mapped allocation.
-            unsafe { map.read_bytes(bytemuck::bytes_of_mut(&mut count), group * size_of::<u32>()) };
-            visible += count as usize;
+            unsafe { map.read_bytes(bytemuck::bytes_of_mut(&mut count), group * size_of::<[u32; 4]>()) };
+            visible += count[0] as usize;
+            triangles += u64::from(count[1]) + (u64::from(count[2]) << 16);
         }
         let time = self.timing.and_then(|query| {
             let mut timestamps = [0u64; 2];
@@ -115,7 +119,7 @@ impl CullReadback {
             let ticks = elapsed_timestamp_ticks(timestamps, info.timestamp_valid_bits);
             Some(Duration::from_nanos((ticks as f64 * info.timestamp_period as f64) as u64))
         });
-        Ok((visible, time))
+        Ok((visible, triangles, time))
     }
 }
 
@@ -161,7 +165,7 @@ impl SceneCulling {
         let groups_x = groups.min(MAX_GROUPS_X);
         let groups_y = groups.div_ceil(groups_x);
         let indirect_size = u64::from(candidate_count) * size_of::<vk::DrawIndexedIndirectCommand>() as u64;
-        let count_size = u64::from(groups) * size_of::<u32>() as u64;
+        let count_size = u64::from(groups) * size_of::<[u32; 4]>() as u64;
         let slot = &mut self.outputs[(engine.get_current_frame() % (QUEUE_DEPTH as u64 + 1)) as usize];
         let device = engine.device();
         if slot.as_ref().is_none_or(|slot| slot.indirect.size() < indirect_size) {

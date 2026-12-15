@@ -1963,6 +1963,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshoptimizer-rs"
+version = "0.2.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab99571085778e066aab135f33893e927ca7d74916ef33ff408b16ce8c652a2"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3879,6 +3888,7 @@ dependencies = [
  "image",
  "inline-spirv",
  "ktx2",
+ "meshoptimizer-rs",
  "raw-window-handle",
  "raw-window-metal 1.1.0",
  "rayon",

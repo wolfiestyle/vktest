@@ -60,6 +60,39 @@ materials are released. Mesh instances placed in other scenes still render
 after the source model is unloaded, so they keep the source model's material
 allocation alive. In-flight draws also retain the resources they use.
 
+## Experimental geometry clustering
+
+Pass `--cluster-size 512` to split large opaque and alpha-masked triangle
+primitives during upload. Omit the option for the original geometry. This
+setting applies to subsequent model loads and leaves the source asset intact.
+It preserves the existing draw-state grouping and frustum test. There is
+no per-frame depth sort.
+
+The spatial builder in `meshoptimizer-rs` partitions triangles into meshlets
+with up to 256 vertices and 256 triangles. Adjacent meshlets are packed into
+ordinary indexed draws up to the requested triangle limit. Draws share their
+original vertex and material records. Overlapping index ranges get private
+copies when clustered. Unbounded primitives, lines, points, blended and
+transmissive draws keep their original ranges.
+
+To compare the baseline and 1,024, 512 and 256 triangle limits on Windows,
+pass the Khronos sample assets directory and a Vulkan device name substring.
+
+```powershell
+cargo run --locked -p vkengine --profile release-prof --features winit,gltf --example cluster_bench -- "C:\src\glTF-Sample-Assets\Models" 9070 | Set-Content -Encoding utf8 cluster-9070xt.csv
+```
+
+The hidden window renders four fixed Sponza poses and VirtualCity's first four
+cameras at 1920×1080, 1× MSAA, direct swapchain rendering and VSync requested
+off. Each model's four variants stay resident together. Each of three runs
+skips 16 frames per case and takes the upper median of 48 valid samples.
+The CSV contains 96 rows. Limit 0 means clustering is disabled.
+`cluster_ms` is measured once per upload. `draws` and `visible` count draw
+candidates before and after culling. `triangles` counts submitted triangle
+instances, including blended geometry once. `batches` and `binds` describe
+the opaque pass. `combined_us` measures the median sum of GPU culling and
+graphics timestamps. It excludes presentation waits.
+
 ## Repeatable profiling runs
 
 Start from a fixed view down the main hall of Sponza. Use the model from a

@@ -6,7 +6,8 @@ const float Epsilon = 1.1920928955078125e-7;
 // Matches CullCandidate in scene/culling.rs. The fourth min component marks valid bounds.
 struct Candidate {
     vec4 bounds_min;
-    vec4 bounds_max;
+    vec3 bounds_max;
+    uint triangles;
     uint transform_offset;
     uint index_count;
     uint first_index;
@@ -31,14 +32,14 @@ layout(set = 0, binding = 2, std430) writeonly buffer Commands {
     IndexedCommand commands[];
 };
 layout(set = 0, binding = 3, std430) writeonly buffer VisibilityCounts {
-    uint visibility_counts[];
+    uvec4 visibility_counts[];
 };
 layout(push_constant) uniform CullParams {
     mat4 world_to_clip;
     uint candidate_count;
 };
 
-shared uint visible_lanes[64];
+shared uvec4 visible_lanes[64];
 
 bool intersectsFrustum(Candidate candidate) {
     uint offset = candidate.transform_offset;
@@ -77,13 +78,16 @@ void main() {
     uint lane = gl_LocalInvocationIndex;
     uint index = first + lane;
     uint visible = 0u;
+    uint triangles = 0u;
     if (index < candidate_count) {
         Candidate candidate = candidates[index];
         visible = uint(intersectsFrustum(candidate));
+        triangles = visible * candidate.triangles;
         commands[index] = IndexedCommand(candidate.index_count, visible, candidate.first_index, candidate.vertex_offset, index);
     }
 
-    visible_lanes[lane] = visible;
+    // Sum low and high halves independently so even 64 large draws cannot overflow.
+    visible_lanes[lane] = uvec4(visible, triangles & 0xffffu, triangles >> 16u, 0u);
     barrier();
     for (uint step = gl_WorkGroupSize.x / 2u; step > 0u; step >>= 1u) {
         if (lane < step) {

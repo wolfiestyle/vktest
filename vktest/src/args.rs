@@ -12,6 +12,8 @@ pub(crate) struct Arguments {
     pub model: Option<PathBuf>,
     #[arg(long, help = "Fail to load glTF models with unusable image sources")]
     pub strict_images: bool,
+    #[arg(long, value_name = "TRIANGLES", help = "Cluster large opaque and masked primitives at upload (disabled by default)")]
+    pub cluster_size: Option<std::num::NonZeroU32>,
     #[arg(long, value_name = "FACTOR", value_parser = parse_gltf_light_scale, help = "Scale imported glTF lights independently of the sky and exposure (0 to 1, default: 1)")]
     pub gltf_light_scale: Option<f32>,
     #[arg(long, num_args = 2, value_names = ["FILE", "X,Y,Z"], allow_hyphen_values = true, help = "Place a glTF model at a translation in the initial scene (repeatable)")]

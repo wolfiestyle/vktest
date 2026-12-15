@@ -222,6 +222,13 @@ impl SceneMesh {
         }));
     }
 
+    pub(super) fn visible_blended_triangles(&self) -> u64 {
+        self.visible_blended
+            .iter()
+            .map(|&i| u64::from(self.mesh.blended[i].draw.triangle_count()))
+            .sum()
+    }
+
     pub(super) fn visible_blended_count(&self) -> usize {
         self.visible_blended.len()
     }
