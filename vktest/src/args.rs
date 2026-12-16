@@ -47,6 +47,8 @@ pub(crate) struct Arguments {
     pub msaa: Option<u32>,
     #[arg(long, value_enum, help = "Set VSync at startup")]
     vsync: Option<Toggle>,
+    #[arg(long, value_enum, help = "Sort opaque draws front to back on the GPU")]
+    front_to_back: Option<Toggle>,
     #[arg(long, help = "Disable the egui overlay for the run")]
     pub no_gui: bool,
     #[arg(
@@ -110,6 +112,9 @@ impl Arguments {
         }
         if let Some(vsync) = self.vsync {
             settings.vsync = matches!(vsync, Toggle::On);
+        }
+        if let Some(sort) = self.front_to_back {
+            settings.front_to_back = matches!(sort, Toggle::On);
         }
         if self.hdr_composite || self.no_hdr_composite {
             settings.hdr_compositing = Some(self.hdr_composite);
@@ -334,6 +339,8 @@ mod tests {
             "1920x1080",
             "--msaa",
             "1",
+            "--front-to-back",
+            "on",
             "--vsync",
             "off",
             "--no-gui",
@@ -366,6 +373,7 @@ mod tests {
             RenderSettings {
                 msaa_samples: 1,
                 vsync: false,
+                front_to_back: true,
                 hdr_compositing: Some(true),
                 ..RenderSettings::default()
             }

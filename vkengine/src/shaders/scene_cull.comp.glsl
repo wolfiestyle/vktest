@@ -1,33 +1,10 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "scene_draw.inc.glsl"
 layout(local_size_x = 64) in;
 
 const float Epsilon = 1.1920928955078125e-7;
 
-// Matches CullCandidate in scene/culling.rs. The fourth min component marks valid bounds.
-struct Candidate {
-    vec4 bounds_min;
-    vec3 bounds_max;
-    uint triangles;
-    uint transform_offset;
-    uint index_count;
-    uint first_index;
-    int vertex_offset;
-};
-
-struct IndexedCommand {
-    uint index_count;
-    uint instance_count;
-    uint first_index;
-    int vertex_offset;
-    uint first_instance;
-};
-
-layout(set = 0, binding = 0, std430) readonly buffer Candidates {
-    Candidate candidates[];
-};
-layout(set = 0, binding = 1, std430) readonly buffer MeshRecords {
-    vec4 records[];
-};
 layout(set = 0, binding = 2, std430) writeonly buffer Commands {
     IndexedCommand commands[];
 };
@@ -46,7 +23,7 @@ bool intersectsFrustum(Candidate candidate) {
     if (records[offset + 7u].y == 0.0) {
         return false;
     }
-    if (candidate.bounds_min.w == 0.0) {
+    if (candidate.bounds_tag == 0u) {
         return true;
     }
 

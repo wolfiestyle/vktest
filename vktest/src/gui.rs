@@ -353,6 +353,13 @@ fn show_settings(
                     "Preferred VSync is off"
                 });
             }
+            if ui
+                .checkbox(&mut settings.front_to_back, "Front-to-back sorting")
+                .on_hover_text("Sort opaque draws on the GPU to reduce overdraw. Enabling on loaded models may pause briefly.")
+                .changed()
+            {
+                preferences.graphics.front_to_back = settings.front_to_back;
+            }
             let hdr_output_active = renderer.hdr_display_output_enabled();
             ui.add_enabled_ui(!hdr_output_active, |ui| {
                 egui::ComboBox::from_label("Tone mapping")

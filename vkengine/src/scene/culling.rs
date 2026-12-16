@@ -1,3 +1,4 @@
+use super::sorting::{SortPipelines, SortPlan};
 use crate::device::VkBuffer;
 use crate::engine::{QUEUE_DEPTH, elapsed_timestamp_ticks};
 use crate::model::Aabb;
@@ -17,7 +18,8 @@ const MAX_GROUPS_X: u32 = 65_535;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct CullCandidate {
-    bounds_min: [f32; 4],
+    bounds_min: [f32; 3],
+    bounds_tag: u32,
     bounds_max: [f32; 3],
     triangles: u32,
     transform_offset: u32,
@@ -28,18 +30,22 @@ pub(super) struct CullCandidate {
 
 impl CullCandidate {
     pub(super) fn new(draw: MeshRenderData, bounds: Option<Aabb>, transform_offset: u32) -> Self {
-        let (bounds_min, bounds_max) = bounds.map_or(([0.0; 4], [0.0; 3]), |bounds| {
-            (bounds.min.extend(1.0).to_array(), bounds.max.to_array())
-        });
+        let bounds = bounds.filter(Aabb::is_valid);
         Self {
-            bounds_min,
-            bounds_max,
+            bounds_min: bounds.map_or([0.; 3], |b| b.min.to_array()),
+            bounds_tag: u32::from(bounds.is_some()),
+            bounds_max: bounds.map_or([0.; 3], |b| b.max.to_array()),
             triangles: draw.triangle_count(),
             transform_offset,
             index_count: draw.index_count,
             first_index: draw.index_offset,
             vertex_offset: draw.vertex_offset as i32,
         }
+    }
+
+    pub(super) fn set_samples(&mut self, slot: u32) {
+        // 0 = unbounded, 1 = bounds only, 2 and above identify sample blocks.
+        self.bounds_tag = 2 + slot;
     }
 
     pub(super) fn upload(engine: &VulkanEngine, candidates: &[Self]) -> VulkanResult<Arc<VkBuffer>> {
@@ -73,12 +79,14 @@ const _: () = {
 
 pub(super) struct SceneCulling {
     commands: CmdBufferRing,
+    sort: Option<SortPipelines>,
     pipeline: Arc<Pipeline>,
     layout: Arc<VkOwned<vk::DescriptorSetLayout>>,
     outputs: [Option<CullOutput>; QUEUE_DEPTH + 1],
 }
 
 struct CullOutput {
+    count_size: u64,
     indirect: Arc<VkBuffer>,
     counts: Arc<Mutex<VkBuffer>>,
     timing: Option<Arc<VkOwned<vk::QueryPool>>>,
@@ -152,25 +160,40 @@ impl SceneCulling {
         };
         Ok(Self {
             commands: CmdBufferRing::new(device)?,
+            sort: None,
             pipeline: Arc::new(pipeline),
             layout: Arc::new(layout),
             outputs: std::array::from_fn(|_| None),
         })
     }
 
+    pub(super) fn disable_sorting(&mut self) {
+        self.sort = None;
+        // Frame payloads retain in-flight buffers until execution finishes.
+        self.outputs.fill_with(|| None);
+    }
+
     pub(super) fn record(
         &mut self, engine: &VulkanEngine, candidates: &Arc<VkBuffer>, records: &Arc<VkBuffer>, candidate_count: u32,
+        sort: Option<&SortPlan>,
     ) -> VulkanResult<CulledDraws> {
         let groups = candidate_count.div_ceil(WORKGROUP_SIZE);
         let groups_x = groups.min(MAX_GROUPS_X);
         let groups_y = groups.div_ceil(groups_x);
         let indirect_size = u64::from(candidate_count) * size_of::<vk::DrawIndexedIndirectCommand>() as u64;
+        let buffer_size = indirect_size + sort.map_or(0, |s| s.scratch_bytes());
+        if sort.is_some() && self.sort.is_none() {
+            self.sort = Some(SortPipelines::new(engine, **self.layout)?);
+        }
         let count_size = u64::from(groups) * size_of::<[u32; 4]>() as u64;
         let slot = &mut self.outputs[(engine.get_current_frame() % (QUEUE_DEPTH as u64 + 1)) as usize];
         let device = engine.device();
-        if slot.as_ref().is_none_or(|slot| slot.indirect.size() < indirect_size) {
+        if slot
+            .as_ref()
+            .is_none_or(|slot| slot.indirect.size() < buffer_size || slot.count_size < count_size)
+        {
             let indirect = device.allocate_gpu_buffer(
-                indirect_size,
+                buffer_size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
             )?;
             let counts = device.allocate_cpu_buffer(count_size, vk::BufferUsageFlags::STORAGE_BUFFER)?;
@@ -184,6 +207,7 @@ impl SceneCulling {
                 None
             };
             *slot = Some(CullOutput {
+                count_size,
                 indirect: Arc::new(indirect),
                 counts: Arc::new(Mutex::new(counts)),
                 timing,
@@ -229,6 +253,11 @@ impl SceneCulling {
         unsafe {
             commands.push_descriptor_set(0, &writes)?;
             commands.dispatch([groups_x, groups_y, 1])?;
+            if let Some(plan) = sort {
+                let mut bindings = descriptors;
+                bindings[2] = slot.indirect.descriptor_slice(0, buffer_size);
+                self.sort.as_ref().unwrap().record(engine, &mut commands, bindings, plan)?;
+            }
             let host_barrier = vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_stage_mask(vk::PipelineStageFlags2::HOST)
@@ -251,3 +280,6 @@ impl SceneCulling {
         })
     }
 }
+
+#[cfg(all(test, feature = "winit", any(target_os = "windows", target_os = "linux")))]
+mod tests;

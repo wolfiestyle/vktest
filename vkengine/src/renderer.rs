@@ -430,6 +430,10 @@ pub(crate) struct MeshGeometryBindings {
 
 #[cfg(feature = "scene")]
 impl<V> MeshGeometry<V> {
+    pub(crate) fn buffers(&self) -> (&VkBuffer, &VkBuffer, vk::IndexType) {
+        (&self.vertex_buffer, &self.index_buffer, self.index_type)
+    }
+
     pub(crate) fn bindings(&self) -> MeshGeometryBindings {
         MeshGeometryBindings {
             vertex: self.vertex_buffer.handle(),
@@ -476,8 +480,11 @@ impl<V: VertexInput + bytemuck::NoUninit> MeshGeometry<V> {
             };
             Some(Arc::new(buffer))
         };
-        let vertex_buffer = device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-        let index_buffer = device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        // A live sorting toggle may need to sample geometry uploaded with sorting off.
+        let vertex_buffer =
+            device.create_buffer_from_data(vertices, vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let index_buffer =
+            device.create_buffer_from_data(indices, vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
 
         Ok(Arc::new(Self {
             vertex_buffer: Arc::new(vertex_buffer),
@@ -742,6 +749,14 @@ pub(crate) struct IndirectBatch {
     samples_snapshot: bool,
     offset: vk::DeviceSize,
     count: u32,
+}
+
+#[cfg(feature = "scene")]
+impl IndirectBatch {
+    pub(crate) fn draw_range(&self) -> std::ops::Range<u32> {
+        let first = (self.offset / u64::from(INDEXED_INDIRECT_STRIDE)) as u32;
+        first..first + self.count
+    }
 }
 
 #[cfg(feature = "scene")]

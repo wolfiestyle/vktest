@@ -60,6 +60,37 @@ materials are released. Mesh instances placed in other scenes still render
 after the source model is unloaded, so they keep the source model's material
 allocation alive. In-flight draws also retain the resources they use.
 
+## Front-to-back sorting
+
+Turn on **Front-to-back sorting** in Graphics or use the command line for
+a session override. Sorting defaults to off. The GUI saves your selection.
+
+```sh
+cargo run --release -p vktest -- model.glb --meshlet-size 256x256 --front-to-back on
+```
+
+Sorting works with original primitives and meshlets. After frustum culling,
+the GPU groups visible opaque triangle draws into 30 logarithmic depth
+buckets within each existing indirect batch. It preserves input order inside
+each bucket. Culled draws retain zero instances. Masked, blended and
+transmissive surfaces keep their existing ordering.
+
+Small depth ranges use the bounding box center. For large ranges the GPU
+estimates depth from the median of up to 32 projected surface samples.
+A sampling miss falls back to the box center and never removes a draw.
+Samples are area-weighted in local space and shared across instances.
+The renderer caches 256 bytes of packed samples per sampled primitive on
+the CPU and uploads one copy per active scene layout. When the sample
+table exceeds the storage buffer limit, the scene uses center depths.
+
+Enabling sorting on an already loaded model can briefly pause rendering
+while the renderer reads back the packed geometry to build samples.
+Enabling it before loading prepares the samples during upload. Turning it
+off releases the caches and lets in-flight frames finish with their own
+resources. Use `--front-to-back off` to compare total GPU cost, including
+the sorting work reported in the culling timer. Benefits depend on the
+GPU and how much overlapping geometry the camera sees.
+
 ## Experimental geometry clustering
 
 Pass `--meshlet-size 256x256` to split bounded opaque and alpha-masked
@@ -167,8 +198,8 @@ plus draw, batch, and singleton counts for the transparent scene and snapshot
 redraw passes.
 CPU preparation includes command recording and excludes
 queue submission and presentation. The render timer starts after compute.
-`gpu_cull_time` measures the culling pass separately on devices with timestamp
-support. `opaque_pipeline_binds` counts the Vulkan graphics pipeline bind
+`gpu_cull_time` measures culling and optional sorting separately from rendering
+on devices with timestamp support. `opaque_pipeline_binds` counts the Vulkan graphics pipeline bind
 commands recorded for opaque and masked draws in the sampled frame.
 
 ## Using vkengine

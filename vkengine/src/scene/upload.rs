@@ -27,14 +27,14 @@ pub(super) struct ModelAssets {
 impl SceneModel {
     /// Upload native scenes using an existing engine.
     pub fn from_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Self> {
-        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default(), None, false)?;
+        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default(), None, false, false)?;
         Ok(scenes)
     }
 }
 
 pub(super) fn upload_model(
     engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads, meshlet_settings: Option<meshoptimizer_rs::MeshletSettings>,
-    cluster_colors: bool,
+    cluster_colors: bool, front_to_back: bool,
 ) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
@@ -123,7 +123,14 @@ pub(super) fn upload_model(
             if !packed.shared_extra_uvs {
                 geometry = geometry.with_local_extra_uvs(&mesh.extra_uvs)?;
             }
-            prepared_meshes.push((mesh.name.clone(), Arc::new(geometry), primitives));
+            let samples = front_to_back.then(|| {
+                super::sorting::samples::generate(
+                    &packed.vertices,
+                    &packed.indices,
+                    primitives.iter().copied().filter(|(d, _)| !d.uses_blending()),
+                )
+            });
+            prepared_meshes.push((mesh.name.clone(), Arc::new(geometry), primitives, samples));
         }
     }
     resources.upload_draw_records(&draw_records)?;
@@ -131,10 +138,10 @@ pub(super) fn upload_model(
     let resources = Arc::new(resources);
     let meshes: Vec<_> = prepared_meshes
         .into_iter()
-        .map(|(name, geometry, primitives)| {
+        .map(|(name, geometry, primitives, samples)| {
             // SAFETY: Model validation checked the local geometry and material references.
             // Packing rebased the geometry and each draw record was written at its assigned index.
-            Arc::new(unsafe { UploadedMesh::new(name, geometry, primitives, Arc::clone(&resources)) })
+            Arc::new(unsafe { UploadedMesh::new(name, geometry, primitives, Arc::clone(&resources), samples) })
         })
         .collect();
 

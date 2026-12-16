@@ -66,6 +66,7 @@ enum ToneMapperPreference {
 pub(crate) struct GraphicsPreferences {
     pub msaa_samples: Option<u32>,
     pub vsync: Option<bool>,
+    pub front_to_back: bool,
     #[serde(with = "ToneMapperPreference")]
     pub tone_mapper: ToneMapper,
     pub exposure_ev: f32,
@@ -80,6 +81,7 @@ impl GraphicsPreferences {
         RenderSettings {
             msaa_samples: self.msaa_samples.unwrap_or(defaults.msaa_samples),
             vsync: self.vsync.unwrap_or(defaults.vsync),
+            front_to_back: self.front_to_back,
             tone_mapper: self.tone_mapper,
             exposure_ev: self.exposure_ev,
             hdr_compositing: self.hdr_compositing,
@@ -270,6 +272,7 @@ mod tests {
         preferences.graphics.tone_mapper = ToneMapper::Reinhard;
         preferences.graphics.exposure_ev = -1.5;
         preferences.graphics.hdr_compositing = Some(false);
+        preferences.graphics.front_to_back = true;
         preferences.graphics.hdr_display_output = true;
         preferences.graphics.hdr_headroom = Some(6.0);
         store.update(preferences);
@@ -284,6 +287,7 @@ mod tests {
             RenderSettings {
                 msaa_samples: 4,
                 vsync: true,
+                front_to_back: true,
                 tone_mapper: ToneMapper::Reinhard,
                 exposure_ev: -1.5,
                 hdr_compositing: Some(false),

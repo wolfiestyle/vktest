@@ -12,6 +12,7 @@ pub(crate) mod material;
 mod mesh;
 mod placement;
 mod probes;
+mod sorting;
 pub(crate) mod upload;
 pub use upload::ModelUploads;
 
@@ -118,6 +119,8 @@ pub enum SkyboxView {
 pub struct RenderSettings {
     pub msaa_samples: u32,
     pub vsync: bool,
+    /// Sort opaque triangles within each indirect batch on the GPU. Defaults to off.
+    pub front_to_back: bool,
     pub tone_mapper: ToneMapper,
     pub exposure_ev: f32,
     /// Use HDR where supported by default. An explicit request for HDR requires support.
@@ -153,6 +156,7 @@ impl Default for RenderSettings {
         Self {
             msaa_samples: DEFAULT_MSAA_SAMPLES,
             vsync: DEFAULT_VSYNC,
+            front_to_back: false,
             tone_mapper: ToneMapper::default(),
             exposure_ev: 0.0,
             hdr_compositing: None,
@@ -181,7 +185,7 @@ pub struct PrimitiveVisibility {
     pub total: usize,
     /// Triangle instances submitted after culling, counting blended geometry once.
     pub triangles: u64,
-    /// GPU time for the opaque culling dispatch, when timestamps are available.
+    /// GPU time for opaque culling and optional sorting, when timestamps are available.
     pub cull_time: Option<Duration>,
     /// Opaque and masked indirect batches recorded for this frame.
     pub opaque_batches: usize,
@@ -423,7 +427,14 @@ impl SceneRenderer {
         if uploads.renderer.is_some_and(|id| id != self.id) {
             return Err(VkError::invalid_argument("model upload", "uploads", "belongs to another renderer"));
         }
-        let (rendered, assets) = upload::upload_model(&self.engine, data, &mut uploads, self.meshlet_settings, self.cluster_colors)?;
+        let (rendered, assets) = upload::upload_model(
+            &self.engine,
+            data,
+            &mut uploads,
+            self.meshlet_settings,
+            self.cluster_colors,
+            self.settings.front_to_back,
+        )?;
         #[cfg(feature = "gltf")]
         if let Some(ring) = &mut uploads.ring {
             ring.acquire_for_graphics()?;
@@ -771,6 +782,25 @@ impl SceneRenderer {
             self.hdr_compositor = create_hdr_compositor(&self.engine, samples, settings.hdr_compositing)?;
         }
         self.engine.tone_mapping = tone_mapping;
+        if settings.front_to_back != self.settings.front_to_back {
+            for model in self.models.values_mut() {
+                model.opaque_scenes.fill_with(|| None);
+                if !settings.front_to_back {
+                    for mesh in &model.assets.meshes {
+                        mesh.clear_samples();
+                    }
+                    // A live placement can outlast its source model.
+                    for scene in &model.rendered.scenes {
+                        for mesh in &scene.meshes {
+                            mesh.mesh.clear_samples();
+                        }
+                    }
+                }
+            }
+            if !settings.front_to_back {
+                self.opaque_renderer.disable_sorting();
+            }
+        }
         self.settings = settings;
         Ok(())
     }
@@ -980,7 +1010,7 @@ impl SceneRenderer {
         let scene = &mut model.rendered.scenes[frame.scene.index];
         let opaque = &mut model.opaque_scenes[frame.scene.index];
         if opaque.is_none() {
-            *opaque = Some(mesh::OpaqueScene::new(engine, &scene.meshes)?);
+            *opaque = Some(mesh::OpaqueScene::new(engine, &scene.meshes, self.settings.front_to_back)?);
         }
         let opaque = opaque.as_mut().unwrap();
         opaque.refresh(engine, &scene.meshes)?;

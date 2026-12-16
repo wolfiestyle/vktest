@@ -1,6 +1,10 @@
 use super::culling::{CullCandidate, CullReadback, SceneCulling};
 use super::frustum::Frustum;
 use super::material::ModelResources;
+use super::sorting::{
+    SortPlan,
+    samples::{self, MeshSamples},
+};
 use crate::device::VkBuffer;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
@@ -50,7 +54,7 @@ impl Scene {
 /// A mesh instance that keeps its material descriptors and textures alive.
 pub struct SceneMesh {
     pub renderer: MeshRenderer<Vertex>,
-    mesh: Arc<UploadedMesh>,
+    pub(super) mesh: Arc<UploadedMesh>,
     visible_opaque: Vec<usize>,
     visible_blended: Vec<usize>,
     prepared_blend: Option<PreparedBlend>,
@@ -70,6 +74,7 @@ struct PreparedBlend {
 pub(crate) struct UploadedMesh {
     pub(super) name: Option<String>,
     geometry: Arc<MeshGeometry<Vertex>>,
+    samples: std::sync::Mutex<Option<MeshSamples>>,
     opaque: Vec<BoundedPrimitive>,
     blended: Vec<BoundedPrimitive>,
     materials: Arc<ModelResources>,
@@ -81,12 +86,16 @@ struct BoundedPrimitive {
 }
 
 impl UploadedMesh {
+    pub(super) fn clear_samples(&self) {
+        *self.samples.lock().unwrap() = None;
+    }
+
     /// # Safety
     /// Each draw must reference valid index, vertex, and extra UV ranges in this geometry
     /// and use a draw record owned by `resources`.
     pub(super) unsafe fn new(
         name: Option<String>, geometry: Arc<MeshGeometry<Vertex>>, primitives: impl IntoIterator<Item = (MeshRenderData, Option<Aabb>)>,
-        resources: Arc<ModelResources>,
+        resources: Arc<ModelResources>, samples: Option<MeshSamples>,
     ) -> Self {
         let (opaque, blended): (Vec<_>, Vec<_>) = primitives
             .into_iter()
@@ -98,6 +107,7 @@ impl UploadedMesh {
         Self {
             name,
             geometry,
+            samples: std::sync::Mutex::new(samples),
             opaque,
             blended,
             materials: resources,
@@ -285,10 +295,12 @@ pub(super) struct OpaqueScene {
     pub(super) total_primitives: usize,
     pub(super) blended_meshes: Vec<usize>,
     pub(super) check_instances: bool,
+    front_to_back: bool,
     layout: Option<OpaqueLayout>,
 }
 
 struct OpaqueLayout {
+    sort: Option<SortPlan>,
     instances: Vec<OpaqueInstance>,
     draw_records: Vec<(u32, u32)>,
     representatives: Vec<usize>,
@@ -317,8 +329,47 @@ impl OpaqueInstance {
     }
 }
 
+// Associate each distinct uploaded primitive with one sample block, regardless
+// of instance count. Only the current layout construction uses these addresses.
+type SampleOffsets = HashMap<*const BoundedPrimitive, u32>;
+fn gather_samples(meshes: &[SceneMesh], limit: usize) -> VulkanResult<(Vec<samples::Samples>, SampleOffsets)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut groups = HashMap::new();
+    for instance in meshes {
+        let mesh = &instance.mesh;
+        if !mesh.opaque.is_empty() && seen.insert(Arc::as_ptr(mesh)) {
+            let vertex = mesh.geometry.buffers().0.handle();
+            groups.entry(vertex).or_insert_with(Vec::new).push(mesh);
+        }
+    }
+    let mut points = Vec::new();
+    let mut offsets = HashMap::new();
+    for group in groups.values() {
+        let mut source = None;
+        for mesh in group {
+            let mut cached = mesh.samples.lock().unwrap();
+            if cached.is_none() {
+                if source.is_none() {
+                    source = Some(samples::read_geometry(&mesh.geometry)?);
+                }
+                let (vertices, indices) = source.as_ref().unwrap();
+                *cached = Some(samples::generate(vertices, indices, mesh.opaque.iter().map(|p| (p.draw, p.bounds))));
+            }
+            for &(i, block) in cached.as_ref().unwrap() {
+                if points.len() == limit {
+                    // A single storage binding cannot cover this scene. Use center depths.
+                    return Ok((Vec::new(), HashMap::new()));
+                }
+                offsets.insert(std::ptr::from_ref(&mesh.opaque[i]), points.len() as u32);
+                points.push(block);
+            }
+        }
+    }
+    Ok((points, offsets))
+}
+
 impl OpaqueScene {
-    pub(super) fn new(engine: &VulkanEngine, meshes: &[SceneMesh]) -> VulkanResult<Self> {
+    pub(super) fn new(engine: &VulkanEngine, meshes: &[SceneMesh], front_to_back: bool) -> VulkanResult<Self> {
         let mut total_primitives = 0;
         let mut blended_meshes = Vec::new();
         let mut instances = Vec::new();
@@ -369,11 +420,6 @@ impl OpaqueScene {
                     front_face.as_raw(),
                 )
             });
-            let candidates: Vec<_> = draws
-                .iter()
-                .map(|&(_, _, primitive, offset)| CullCandidate::new(primitive.draw, primitive.bounds, offset))
-                .collect();
-            let candidates = CullCandidate::upload(engine, &candidates)?;
             let draw_records: Vec<_> = draws
                 .iter()
                 .map(|&(_, _, primitive, offset)| (primitive.draw.record_index, offset))
@@ -391,8 +437,27 @@ impl OpaqueScene {
                 engine.device().dev_info().indirect_draw_limit()?,
                 false,
             );
+            let mut candidates: Vec<_> = draws
+                .iter()
+                .map(|&(_, _, p, offset)| CullCandidate::new(p.draw, p.bounds, offset))
+                .collect();
+            let sort = if front_to_back {
+                SortPlan::new(engine, &indirect.batches, candidates.len(), |limit| {
+                    let (samples, offsets) = gather_samples(meshes, limit)?;
+                    for (candidate, &(_, _, p, _)) in candidates.iter_mut().zip(&draws) {
+                        if let Some(&slot) = offsets.get(&std::ptr::from_ref(p)) {
+                            candidate.set_samples(slot);
+                        }
+                    }
+                    Ok(samples)
+                })?
+            } else {
+                None
+            };
+            let candidates = CullCandidate::upload(engine, &candidates)?;
             let records = OpaqueLayout::upload_records(engine, &instances, &draw_records)?;
             Some(OpaqueLayout {
+                sort,
                 instances,
                 draw_records,
                 representatives,
@@ -406,6 +471,7 @@ impl OpaqueScene {
             total_primitives,
             blended_meshes,
             check_instances: false,
+            front_to_back,
             layout,
         })
     }
@@ -425,7 +491,7 @@ impl OpaqueScene {
                 .zip(&layout.instances)
                 .any(|(edit, previous)| edit.front_face != previous.front_face)
             {
-                *self = Self::new(engine, meshes)?;
+                *self = Self::new(engine, meshes, self.front_to_back)?;
             } else if edits().zip(&layout.instances).any(|(edit, previous)| edit != *previous) {
                 let instances: Vec<_> = edits().collect();
                 layout.records = OpaqueLayout::upload_records(engine, &instances, &layout.draw_records)?;
@@ -480,6 +546,10 @@ impl SceneOpaqueRenderer {
         })
     }
 
+    pub(super) fn disable_sorting(&mut self) {
+        self.culling.disable_sorting();
+    }
+
     pub(super) fn prepare_blended(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: &mut [SceneMesh],
         prepared: impl Iterator<Item = usize> + Clone,
@@ -514,7 +584,9 @@ impl SceneOpaqueRenderer {
             return Ok(None);
         };
         let counts = layout.counts;
-        let culled = self.culling.record(engine, &layout.candidates, &layout.records, counts.0 as u32)?;
+        let culled = self
+            .culling
+            .record(engine, &layout.candidates, &layout.records, counts.0 as u32, layout.sort.as_ref())?;
         let frame = self
             .opaque_uniforms
             .frame_with_static_records(engine, &layout.records, layout.instances.len())?;
