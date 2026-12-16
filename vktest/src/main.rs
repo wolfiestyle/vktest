@@ -128,7 +128,9 @@ fn initialize_renderer<'a>(
         startup_settings.hdr_compositing = None;
     }
     let mut renderer = SceneRenderer::new_with_settings(Arc::clone(&window), "vulkan test", Default::default(), startup_settings)?;
-    if let Some((vertices, triangles)) = args.meshlet_size {
+    if args.no_meshlets {
+        renderer.disable_meshlets();
+    } else if let Some((vertices, triangles)) = args.meshlet_size {
         renderer.set_meshlet_size(vertices, triangles)?;
     }
     renderer.set_cluster_colors(args.cluster_colors);

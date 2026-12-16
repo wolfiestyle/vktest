@@ -66,7 +66,7 @@ Turn on **Front-to-back sorting** in Graphics or use the command line for
 a session override. Sorting defaults to off. The GUI saves your selection.
 
 ```sh
-cargo run --release -p vktest -- model.glb --meshlet-size 256x256 --front-to-back on
+cargo run --release -p vktest -- model.glb --front-to-back on
 ```
 
 Sorting works with original primitives and meshlets. After frustum culling,
@@ -91,12 +91,13 @@ resources. Use `--front-to-back off` to compare total GPU cost, including
 the sorting work reported in the culling timer. Benefits depend on the
 GPU and how much overlapping geometry the camera sees.
 
-## Experimental geometry clustering
+## Geometry clustering
 
-Pass `--meshlet-size 256x256` to split bounded opaque and alpha-masked
-triangle primitives into spatial meshlets during upload. The first limit
-is vertices (3–256) and the second is triangles (1–512). Omit the option
-to keep the original primitive ranges.
+By default, the renderer splits bounded opaque and alpha-masked triangle
+primitives into spatial meshlets during upload, with up to 256 vertices and
+256 triangles each. Use `--meshlet-size 64x124` to override the vertex
+(3–256) and triangle (1–512) limits. Use `--no-meshlets` to benchmark the
+original primitive ranges. Both modes support front-to-back sorting.
 
 Each meshlet from `meshoptimizer-rs` becomes one indexed draw with its own
 bounds. Draws share the original vertex and material records. The builder

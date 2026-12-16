@@ -16,9 +16,11 @@ pub(crate) struct Arguments {
         long,
         value_name = "VERTICESxTRIANGLES",
         value_parser = parse_meshlet_size,
-        help = "Draw spatial meshlets individually (3–256 vertices, 1–512 triangles)"
+        help = "Override meshlet limits (3–256 vertices, 1–512 triangles, default 256x256)"
     )]
     pub meshlet_size: Option<(usize, usize)>,
+    #[arg(long, conflicts_with = "meshlet_size", help = "Keep original primitive ranges without meshlet clustering")]
+    pub no_meshlets: bool,
     #[arg(long, help = "Assign untextured colors per opaque or masked draw at model load")]
     pub cluster_colors: bool,
     #[arg(long, value_name = "FACTOR", value_parser = parse_gltf_light_scale, help = "Scale imported glTF lights independently of the sky and exposure (0 to 1, default: 1)")]
@@ -267,7 +269,12 @@ mod tests {
         for invalid in ["2x64", "257x128", "64x0", "64x513", "128"] {
             assert!(Arguments::try_parse_from(["vktest", "--meshlet-size", invalid]).is_err());
         }
-        assert_eq!(Arguments::try_parse_from(["vktest"]).unwrap().meshlet_size, None);
+        let defaults = Arguments::try_parse_from(["vktest"]).unwrap();
+        assert_eq!(defaults.meshlet_size, None);
+        assert!(!defaults.no_meshlets);
+        let original = Arguments::try_parse_from(["vktest", "--no-meshlets", "--front-to-back", "on"]).unwrap();
+        assert!(original.no_meshlets);
+        assert!(Arguments::try_parse_from(["vktest", "--no-meshlets", "--meshlet-size", "256x256"]).is_err());
     }
 
     #[test]

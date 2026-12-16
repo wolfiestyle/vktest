@@ -382,19 +382,22 @@ impl SceneRenderer {
             last_scene_frame: None,
             completed_visibility: Arc::new(Mutex::new(None)),
             frame_performance_window: None,
-            meshlet_settings: None,
+            meshlet_settings: Some(meshoptimizer_rs::MeshletSettings {
+                max_vertices: 256,
+                max_triangles: 256,
+            }),
             cluster_colors: false,
             settings,
             engine,
         })
     }
 
-    /// Keep original primitive ranges on subsequent uploads (the default).
+    /// Keep original primitive ranges on subsequent uploads.
     pub fn disable_meshlets(&mut self) {
         self.meshlet_settings = None;
     }
 
-    /// Emit one indexed draw per spatial meshlet on subsequent uploads.
+    /// Override the default limits of 256 vertices and 256 triangles per meshlet on subsequent uploads.
     pub fn set_meshlet_size(&mut self, max_vertices: usize, max_triangles: usize) -> VulkanResult<()> {
         meshoptimizer_rs::build_meshlets_bound(0, max_vertices, max_triangles)
             .map_err(|_| VkError::invalid_argument("meshlet size", "limits", "expected 3–256 vertices and 1–512 triangles"))?;
