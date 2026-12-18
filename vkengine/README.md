@@ -1,0 +1,135 @@
+# vkengine
+
+A Rust library for Vulkan rendering. Use `SceneRenderer` for uploaded scenes
+or work directly with the device, resources, pipelines and command buffers.
+The caller owns the window and event loop.
+
+[Workspace](../README.md) · [Architecture](../docs/architecture.md) · [Rendering](../docs/rendering.md)
+
+## Run the native example
+
+From the workspace root, run the [procedural scene](examples/native_scene.rs).
+It needs a Vulkan window and, in debug builds, the [validation layer](../docs/profiling.md#validation).
+It needs no external model files.
+
+```sh
+cargo run --locked -p vkengine --example native_scene --features winit
+```
+
+The example builds a root scene with a camera and a separate package
+containing a colored triangle. It places one instance by mesh ID and one by
+scene ID. Press **Space** to move the right triangle and **Delete** to
+remove or restore it.
+
+## Choose features
+
+In a project beside this checkout, adjust the local path as needed.
+
+```toml
+[dependencies]
+vkengine = { path = "../vktest/vkengine", features = ["winit", "gltf"] }
+```
+
+| Feature | Provides |
+| --- | --- |
+| `scene` (default) | Native model upload, scene rendering, meshlets, images and KTX2/Basis support |
+| `gltf` | Scene support and the [glTF importer](../gltf-import/README.md) |
+| `winit` | Window and input integration for winit applications |
+| `image` | Uploads from `image::DynamicImage`, also enabled by `scene` |
+| `gpu-markers` | GPU debug labels when debug utilities are available |
+
+For the base engine, set `default-features = false` and omit `scene` and
+`gltf`. This avoids glTF, Basis Universal and KTX2 dependencies. See the
+[manifest](Cargo.toml) for the full dependency list.
+
+## Upload and draw
+
+Create a `SceneRenderer` with an `Arc` to the window, an application name
+and a device selection. Use `new_with_settings` to set options such as
+sample count, VSync and front-to-back sorting before the first upload.
+
+For native content, build [ModelData](src/model.rs) and call
+`upload_model(&data)`. Define vertices, indices, primitive ranges and
+materials once per package. `SceneData::instances` references meshes by
+local `MeshId` and supplies transforms. Provide accurate local bounds to
+enable meshlet generation and frustum rejection.
+
+With `gltf` enabled, the following helper loads a model and draws one
+frame. In a render loop keep the model, scene, camera, lights and environment
+between redraws. Repeat only the `render` call with current frame inputs.
+
+```rust
+use std::path::Path;
+use vkengine::VulkanResult;
+use vkengine::scene::{Background, Frame, FrameOutcome, SceneRenderer};
+
+fn draw_once(renderer: &mut SceneRenderer, path: &Path) -> VulkanResult<FrameOutcome> {
+    let model = renderer.load_gltf(path)?;
+    let scene = renderer.default_scene(model)?;
+    let camera = renderer.initial_camera(scene)?;
+    let lights = renderer.scene(scene)?.lights.clone();
+    let environment = renderer.create_uniform_environment([128, 128, 128])?;
+
+    renderer.render(Frame {
+        scene,
+        camera: &camera,
+        lights: &lights,
+        environment: Some(environment),
+        background: Background::default(),
+        overlay: None,
+    })
+}
+```
+
+Forward resize events to `renderer.resize(width, height)`. Handle both
+`FrameOutcome::Presented` and `FrameOutcome::Skipped`. The [example event
+loop](examples/native_scene.rs) shows when to request a redraw. A call to
+`primitive_visibility(scene)` can return `None` while GPU work is pending.
+
+### Alternative loading paths
+
+- Use `load_gltf_with_image_policy` with `vkengine::gltf::GltfImagePolicy::Strict`
+  to reject unusable image sources. The default supplies a checkerboard for
+  missing base color and neutral values for other failed slots.
+- To decode on another thread, import `vkengine::gltf::import::GltfData`
+  and call `upload_gltf` on the renderer with the completed data.
+- For lower-level drawing, `vkengine::gltf::GltfModel::from_file(&engine, path)`
+  accepts a `VulkanEngine` and returns scenes with renderable meshes, cameras,
+  lights and an optional default scene index.
+- Use `load_environment` for an HDR file, `create_procedural_environment`
+  for a generated sky or `create_uniform_environment` for a solid color.
+
+## Place and remove instances
+
+Use `scene_id(model, index)` to select a specific scene. Call
+`place_scene(destination, source, transform)` for a group, or
+`place_mesh(destination, model, mesh_id, transform)` for an individual
+mesh. The destination keeps its own cameras and lights. Live placements
+in the source scene are excluded from the copy.
+
+Keep the returned `PlacementId` to call `set_placement_transform` or
+`remove_placement`. Release uploaded packages with `unload_models` and
+environments with `unload_environment`. A placed mesh can outlive its
+source handle. See [material lifetimes](../docs/architecture.md#material-lifetimes).
+
+## Native LOD groups
+
+Supply `SceneData::lod_groups` with instance indices for each alternative
+level. A mesh instance can belong to only one level. `SceneRenderer`
+[selects levels automatically](../docs/rendering.md#authored-geometry-lod).
+When drawing a `Scene` manually, call `Scene::select_lods` after updating
+the view-projection matrix. Check `SceneMesh::lod_visible()` alongside the
+caller's visibility flag.
+
+## Overlays and API reference
+
+For egui add [vkengine-egui](../vkengine-egui/src/lib.rs). Create
+`EguiOverlay` with the window and `renderer.device()`, forward window
+events to `event_input`, build the UI with `run` and pass a mutable reference
+in `Frame::overlay`. Custom overlays implement `vkengine::scene::Overlay`.
+
+Generate the API reference from the workspace root.
+
+```sh
+cargo doc --no-deps -p vkengine --features gltf,winit
+```

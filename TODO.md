@@ -1,24 +1,37 @@
 # TODO
 
-- Material system. Group objects by pipeline (shader, pipeline state), ideally
-  sorted to avoid state changes
-- Measure the cost of empty indirect slots after GPU frustum culling. Evaluate
-  command compaction and indirect-count draws on devices that support them.
-- Depth pre-pass, do shading with depth test equal + depth writes off
-- Can do alpha test in depth pre-pass, depth test equal will fail for the
-  discarded fragments, now opaque and cutout share the same pass
-- Implement order independant transparency
-- Setup for bindless (descriptor indexing). Needs a single global vertex/index
-  buffer. Index materials by push constant or gl_DrawID
-- Put all lightmaps on an single array image. Can be done for shadow maps too
-- Could use raytracing for realtime lightmap generation, also the IBL maps
-- Implement shadow maps, store results per light an only recalculate when
-  objects move. Possibly implement stencil shadows as an alternative
-- Animation could be done in series of compute pre-passes, transform vertices
-  before vertex shader
-- Light probes with spherical harmonics
-- Do async resource loading, synchronize between frames
-- Configurable settings (multisampling, anisotropic filtering, shadow quality, 
-  engine fine tuning, ...)
-- OpenXR integration. It requires special creation procedures for the instance,
-  device and uses it's own swapchain
+## Rendering
+
+- [ ] Add shadow maps for punctual lights. Cache each light's map and
+  invalidate it when the light or a relevant caster changes. Consider
+  array layers for storage and expose shadow quality in the viewer.
+  Stencil shadows remain an alternative to evaluate.
+- [ ] Evaluate order-independent transparency for intersecting surfaces
+  where [back-to-front sorting](docs/rendering.md#transparency-and-transmission)
+  produces artifacts. Check interaction with transmission.
+- [ ] Add animation playback and skinning. Evaluate a compute pass that
+  deforms vertices before drawing and account for deformation in culling bounds.
+- [ ] Explore baked lightmaps and array storage. Compare ray-traced baking
+  or updates with the existing [environment lighting](docs/rendering.md#depth-and-lighting)
+  and [irradiance probes](docs/rendering.md#irradiance-probes).
+
+## Viewer and platform support
+
+- [ ] Expose anisotropic filtering in [graphics settings](docs/usage.md#graphics-and-diagnostics).
+  The engine already supports per-sampler anisotropy. Decide how changes
+  should affect textures that are already loaded.
+- [ ] Integrate OpenXR. Account for runtime requirements during Vulkan
+  instance and device creation, then support XR swapchains and per-eye views.
+
+## Experiments to revisit only with new evidence
+
+- **Indirect draw compaction.** `experiment/portal-culling` at `d938466`
+  tested compacting before sorting and using indirect counts after sorting.
+  Neither improved median GPU time over fixed slots across the tested views.
+  Keep zero-instance commands unless a new workload or device shows a
+  bottleneck. See [timing boundaries](docs/profiling.md#timing-boundaries).
+- **Depth prepass.** The opaque overdraw benchmark on
+  `experiment/visibility-order` compared a full prepass with read-only
+  `EQUAL` shading against preordered draws. Front-to-back won the eight-layer
+  GGX cases with sorting cost excluded. A real-scene test would need to
+  include ordering costs and handle alpha cutouts in the depth pass.

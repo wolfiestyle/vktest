@@ -1,0 +1,152 @@
+# Engine architecture
+
+[Overview](../README.md) · [Rendering algorithms](rendering.md) · [Using vkengine](../vkengine/README.md)
+
+The viewer owns the window, input, preferences and choice of assets. The
+scene renderer turns those choices into Vulkan work. A native application
+can supply a model in memory and use the same rendering path without
+depending on the viewer or the glTF importer.
+
+## Crate boundaries
+
+Arrows point from a consumer to a dependency. The dashed edge is enabled
+by the engine's `gltf` feature.
+
+```mermaid
+flowchart TD
+    viewer[vktest] --> engine[vkengine]
+    viewer --> ui[vkengine-egui]
+    ui --> engine
+    engine -.-> importer[gltf-import]
+    importer --> shared[vktest-shared]
+    engine --> shared
+```
+
+| If you are changing… | Start here |
+| --- | --- |
+| Input, asset replacement or startup | [Viewer event loop](../vktest/src/main.rs) and [asset coordinator](../vktest/src/asset_loading.rs) |
+| File parsing or scene graph validation | [Standalone importer](../gltf-import/README.md) |
+| Vertex layout, index storage or tangent packing | [Shared representations](../vktest-shared/src/) |
+| Conversion from glTF to native models | [glTF adapter](../vkengine/src/gltf.rs) |
+| Placement, camera selection or pass scheduling | [SceneRenderer](../vkengine/src/scene.rs) |
+| Vulkan commands, submission or presentation | [Engine](../vkengine/src/engine.rs), [device](../vkengine/src/device.rs) and [swapchain](../vkengine/src/swapchain.rs) |
+| egui resources and draw commands | [Overlay implementation](../vkengine-egui/src/lib.rs) |
+
+## From file to scene
+
+1. **Decode.** The viewer drives an asynchronous executor on an asset
+   coordinator thread. Rayon workers handle CPU work such as mesh import
+   and image decoding. The loader limits outstanding models, including
+   decoded models waiting for upload.
+2. **Prepare uploads.** The importer keeps the document and source buffers
+   together while independent stages run. Image callbacks allow textures
+   to enter the upload queue before the whole model is ready. The viewer
+   drains texture requests on the render thread, checking its time budget
+   between uploads. A large individual upload can still occupy a frame.
+3. **Build the package.** [ModelData](../vkengine/src/model.rs) describes
+   geometry, materials, textures and scenes with package-local IDs. The
+   renderer can accept this data directly or reuse prepared texture uploads.
+   [Scene upload](../vkengine/src/scene/upload.rs) prepares GPU resources
+   and the indexed ranges used for drawing.
+4. **Place instances.** A `ModelId` identifies the uploaded package.
+   A `SceneId` selects one of its scenes. A `PlacementId` lets the caller
+   move or remove a group of mesh instances in a destination scene.
+   [Placement code](../vkengine/src/scene/placement.rs) tracks instance
+   ranges when groups are added or removed. The destination retains its
+   own cameras and lights.
+5. **Prepare a view.** On first render the scene builds its opaque draw
+   layout. Later frames refresh changed state and apply camera-dependent
+   LOD selection. Multiple instances can share the same geometry and
+   materials while using different transforms and visibility flags.
+
+## Material lifetimes
+
+[The bindless table](../vkengine/src/scene/bindless.rs) stores sampled
+images and samplers shared by loaded models. Material records reference
+slots in this table. Draws can select different materials within an
+indirect batch without binding a new texture set per primitive. Push
+descriptors supply pass-specific resources such as buffers and lighting.
+
+The renderer sizes the table once from device limits and reserves default
+slots. For scale, an Apple M4 Pro with MoltenVK 1.4.2 exposed 1,060 sampled
+image slots and 151 sampler slots in this layout. Other drivers can yield
+different capacities. A load fails if its new resources cannot fit.
+
+Unloading the source model removes its handle. A mesh placed in another
+scene can still reference its material allocation. Submitted frames also
+retain the resources they use. The allocator can recycle a slot once the
+last reference is released. When investigating table exhaustion, check
+live placements and pending frames as well as the loaded model list.
+
+## Frame lifecycle
+
+Start at `SceneRenderer::render` and follow `render_with_compute` into
+`VulkanEngine`. The diagram shows dependencies for a typical frame.
+The CPU can record graphics commands before GPU visibility results exist
+because those commands refer to an indirect buffer.
+
+```mermaid
+flowchart TD
+    A[Prepare frame and targets] --> B{Can render?}
+    B -->|No| C[Return Skipped]
+    B -->|Yes| D[Update camera, layout and LOD]
+    D --> E[Record compute and indirect draws]
+    D --> F[Prepare blends, sky and overlay]
+    E --> G[Acquire swapchain image and submit]
+    F --> G
+    G --> H[GPU culling and optional sorting]
+    H --> I[Scene draws and optional HDR composite]
+    I --> J[Present]
+    I --> K[GPU completion]
+    K --> L[Collect timestamps and release retained resources]
+```
+
+- **Prepare.** The engine handles changes to drawable size, requested
+  sample count and VSync. A hidden window or unavailable target can skip
+  a frame. Count `FrameOutcome::Presented` when measuring progress.
+- **Record.** Scoped workers prepare independent commands. The CPU prepares
+  transparent visibility and compositing order. The compute path writes
+  opaque draw commands. The engine orders the passes and makes compute
+  writes visible to indirect drawing. See [rendering](rendering.md) for
+  the pass-specific decisions.
+- **Submit.** Dynamic rendering uses the attachments selected for this
+  frame. The HDR path can insert a transmission snapshot and final
+  composite. The direct path draws to the swapchain. The overlay targets
+  the presentation image.
+- **Retire.** Results such as `primitive_visibility` reflect completed GPU
+  work and can lag the current camera. See [timing boundaries](profiling.md#timing-boundaries)
+  before correlating counters with input.
+
+## Ownership and synchronization
+
+[Instance setup](../vkengine/src/instance.rs) selects the physical device
+and required features. GPU objects retain an `Arc<VulkanDevice>`.
+Buffers and images pair Vulkan handles with allocations from `gpu-allocator`.
+Rust destruction releases owned handles and allocations. A CPU handle's
+scope alone cannot establish that a submitted GPU command has finished.
+
+The engine retains submitted draw payloads until completion. `QUEUE_DEPTH`
+is three. Command and upload rings have an extra slot for preparation.
+Before overwriting data, account for references held by recorded draws.
+Keep GPU ownership in the submitted payload when adding a pass.
+
+[Queue submission](../vkengine/src/device/submission.rs) tracks a timeline
+per actual queue. Compute and transfer roles prefer dedicated families and
+can fall back to graphics. A `GpuCompletion` identifies a queue and timeline
+value. Compare values only on the same device and queue. Use dependencies
+to order GPU work across queues. Dropping a completion handle does not wait.
+The swapchain path uses binary semaphores for image acquisition and
+presentation, with render-finished semaphores associated with images.
+
+## Shaders and pipelines
+
+[Pipeline construction](../vkengine/src/pipeline.rs) pairs compiled shaders
+with layouts and rendering state. GLSL lives under [shaders](../vkengine/src/shaders/).
+`inline_spirv` compiles it at build time. [build.rs](../vkengine/build.rs)
+tracks the shader directory so changes to shared includes cause a rebuild.
+
+When changing a GPU record, inspect both the Rust producer and the GLSL
+consumer. Check field offsets, array strides, descriptor bindings and the
+stages that read each field. For example, [scene_draw.inc.glsl](../vkengine/src/shaders/scene_draw.inc.glsl)
+is shared by the culling and sorting paths. Follow a layout change with
+[validation and a fixed-view comparison](profiling.md).
