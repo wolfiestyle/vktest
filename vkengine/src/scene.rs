@@ -6,6 +6,7 @@ pub(crate) mod bindless;
 pub use bake::{EnvironmentBake, PendingEnvironment};
 mod cluster;
 mod culling;
+mod detail;
 mod environment;
 mod frustum;
 pub(crate) mod material;
@@ -533,7 +534,13 @@ impl SceneRenderer {
             .zip(world_transforms(transform, &locals)?)
             .map(|(mesh, world)| mesh.instantiate(&self.engine, world))
             .collect::<VulkanResult<Vec<_>>>()?;
-        self.append_placement(destination, locals, meshes)
+        let groups = scene
+            .lod_groups
+            .iter()
+            .filter(|group| group.levels[0].instances[0] < source_meshes.len())
+            .cloned()
+            .collect();
+        self.append_placement(destination, locals, meshes, groups)
     }
 
     /// Place one mesh from an uploaded package, including packages with no scenes.
@@ -553,7 +560,7 @@ impl SceneRenderer {
         ))?;
         let name = asset.name.clone().unwrap_or_else(|| format!("Mesh {}", mesh.0));
         let instance = SceneMesh::new(&self.engine, Arc::clone(asset), transform, name, true)?;
-        self.append_placement(destination, vec![Affine3A::IDENTITY], vec![instance])
+        self.append_placement(destination, vec![Affine3A::IDENTITY], vec![instance], Vec::new())
     }
 
     /// Move the whole placement relative to the transforms saved when it was created.
@@ -574,6 +581,7 @@ impl SceneRenderer {
     pub fn remove_placement(&mut self, placement: PlacementId) -> VulkanResult<()> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
         let range = placements.remove(placement.id)?;
+        detail::remove_groups(&mut scene.lod_groups, range.clone());
         // Instance renderers wait for GPU work using their command buffers before dropping.
         drop(scene.meshes.drain(range));
         *opaque = None;
@@ -581,10 +589,12 @@ impl SceneRenderer {
     }
 
     fn append_placement(
-        &mut self, destination: SceneId, local_transforms: Vec<Affine3A>, meshes: Vec<SceneMesh>,
+        &mut self, destination: SceneId, local_transforms: Vec<Affine3A>, meshes: Vec<SceneMesh>, mut groups: Vec<crate::model::LodGroup>,
     ) -> VulkanResult<PlacementId> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(destination)?;
         let id = placements.append(scene.meshes.len(), local_transforms)?;
+        detail::offset_groups(&mut groups, scene.meshes.len());
+        scene.lod_groups.extend(groups);
         scene.meshes.extend(meshes);
         *opaque = None;
         Ok(PlacementId { scene: destination, id })
@@ -1017,6 +1027,10 @@ impl SceneRenderer {
         }
         let opaque = opaque.as_mut().unwrap();
         opaque.refresh(engine, &scene.meshes)?;
+        if !scene.lod_groups.is_empty() {
+            let changed = scene.select_lods(engine.view_proj);
+            opaque.select_lods(engine, &scene.meshes, changed)?;
+        }
         let mut capture = None;
         let mut projection = None;
         if self.probes_enabled
@@ -1044,6 +1058,7 @@ impl SceneRenderer {
             for &index in &opaque.blended_meshes {
                 let mesh = &mut meshes[index];
                 let visible = mesh.enabled
+                    && mesh.lod_visible
                     && match mesh.cull_blended(engine) {
                         Ok(()) => mesh.visible_blended_count() != 0,
                         Err(error) => {

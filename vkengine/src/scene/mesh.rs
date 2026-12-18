@@ -30,6 +30,7 @@ pub struct SceneModel {
 pub struct Scene {
     pub name: Option<String>,
     pub meshes: Vec<SceneMesh>,
+    pub(super) lod_groups: Vec<crate::model::LodGroup>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<LightData>,
 }
@@ -39,7 +40,7 @@ impl Scene {
     pub fn visible_bounds(&self) -> Option<Aabb> {
         self.meshes
             .iter()
-            .filter(|mesh| mesh.enabled)
+            .filter(|mesh| mesh.enabled && mesh.lod_base)
             .flat_map(|mesh| {
                 mesh.mesh
                     .opaque
@@ -61,6 +62,8 @@ pub struct SceneMesh {
     pub name: String,
     /// Visibility flag for callers to check when scheduling draws.
     pub enabled: bool,
+    pub(super) lod_base: bool,
+    pub(super) lod_visible: bool,
 }
 
 struct PreparedBlend {
@@ -75,6 +78,7 @@ pub(crate) struct UploadedMesh {
     pub(super) name: Option<String>,
     geometry: Arc<MeshGeometry<Vertex>>,
     samples: std::sync::Mutex<Option<MeshSamples>>,
+    pub(super) bounds: Option<Aabb>,
     opaque: Vec<BoundedPrimitive>,
     blended: Vec<BoundedPrimitive>,
     materials: Arc<ModelResources>,
@@ -104,7 +108,14 @@ impl UploadedMesh {
                 bounds: bounds.filter(Aabb::is_valid),
             })
             .partition(|primitive| !primitive.draw.uses_blending());
+        let bounds = opaque
+            .iter()
+            .chain(&blended)
+            .map(|p| p.bounds)
+            .reduce(|a, b| Some(a?.union(b?)))
+            .flatten();
         Self {
+            bounds,
             name,
             geometry,
             samples: std::sync::Mutex::new(samples),
@@ -116,6 +127,11 @@ impl UploadedMesh {
 }
 
 impl SceneMesh {
+    /// Whether this instance belongs to the selected level, independent of user visibility.
+    pub fn lod_visible(&self) -> bool {
+        self.lod_visible
+    }
+
     pub(crate) fn new(
         engine: &VulkanEngine, mesh: Arc<UploadedMesh>, transform: Affine3A, name: String, enabled: bool,
     ) -> VulkanResult<Self> {
@@ -142,11 +158,16 @@ impl SceneMesh {
             mesh,
             name,
             enabled,
+            lod_base: true,
+            lod_visible: true,
         })
     }
 
     pub(super) fn instantiate(&self, engine: &VulkanEngine, transform: Affine3A) -> VulkanResult<Self> {
-        Self::new(engine, Arc::clone(&self.mesh), transform, self.name.clone(), self.enabled)
+        let mut mesh = Self::new(engine, Arc::clone(&self.mesh), transform, self.name.clone(), self.enabled)?;
+        mesh.lod_base = self.lod_base;
+        mesh.lod_visible = self.lod_base;
+        Ok(mesh)
     }
 
     pub(crate) fn primitive_count(&self) -> usize {
@@ -205,6 +226,11 @@ impl SceneMesh {
 
     fn cull(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         self.prepared_blend = None;
+        if !self.lod_visible {
+            self.visible_opaque.clear();
+            self.visible_blended.clear();
+            return Ok(());
+        }
         self.validate_draw_source(engine)?;
         let frustum = Frustum::new(engine.view_proj * self.renderer.model);
         Self::collect_visible(&frustum, &self.mesh.opaque, &mut self.visible_opaque);
@@ -308,6 +334,8 @@ struct OpaqueLayout {
     counts: (usize, usize, usize),
     candidates: Arc<VkBuffer>,
     records: Arc<VkBuffer>,
+    // Camera choices must not invalidate the probe baker's full-detail snapshot.
+    view_records: Option<Arc<VkBuffer>>,
 }
 
 #[derive(PartialEq)]
@@ -323,7 +351,7 @@ impl OpaqueInstance {
         Self {
             mesh_index,
             transform: mesh.renderer.model,
-            enabled: mesh.enabled,
+            enabled: mesh.enabled && mesh.lod_base,
             front_face: mesh.renderer.front_face(),
         }
     }
@@ -465,6 +493,7 @@ impl OpaqueScene {
                 indirect,
                 candidates,
                 records,
+                view_records: None,
             })
         };
         Ok(Self {
@@ -474,6 +503,27 @@ impl OpaqueScene {
             front_to_back,
             layout,
         })
+    }
+
+    pub(super) fn select_lods(&mut self, engine: &VulkanEngine, meshes: &[SceneMesh], changed: bool) -> VulkanResult<()> {
+        let Some(layout) = &mut self.layout else { return Ok(()) };
+        if !changed && layout.view_records.is_some() {
+            return Ok(());
+        }
+        layout.view_records = None;
+        let mut instances = Vec::with_capacity(layout.instances.len());
+        for instance in &layout.instances {
+            let mesh = &meshes[instance.mesh_index];
+            let mut selected = OpaqueInstance::new(instance.mesh_index, mesh);
+            selected.enabled = mesh.enabled && mesh.lod_visible;
+            instances.push(selected);
+        }
+        layout.view_records = Some(if instances == layout.instances {
+            layout.records.clone()
+        } else {
+            OpaqueLayout::upload_records(engine, &instances, &layout.draw_records)?
+        });
+        Ok(())
     }
 
     pub(super) fn refresh(&mut self, engine: &VulkanEngine, meshes: &[SceneMesh]) -> VulkanResult<()> {
@@ -496,6 +546,7 @@ impl OpaqueScene {
                 let instances: Vec<_> = edits().collect();
                 layout.records = OpaqueLayout::upload_records(engine, &instances, &layout.draw_records)?;
                 layout.instances = instances;
+                layout.view_records = None;
             }
         }
         self.check_instances = false;
@@ -584,12 +635,13 @@ impl SceneOpaqueRenderer {
             return Ok(None);
         };
         let counts = layout.counts;
+        let records = layout.view_records.as_ref().unwrap_or(&layout.records);
         let culled = self
             .culling
-            .record(engine, &layout.candidates, &layout.records, counts.0 as u32, layout.sort.as_ref())?;
+            .record(engine, &layout.candidates, records, counts.0 as u32, layout.sort.as_ref())?;
         let frame = self
             .opaque_uniforms
-            .frame_with_static_records(engine, &layout.records, layout.instances.len())?;
+            .frame_with_static_records(engine, records, layout.instances.len())?;
         let sh_coefficient_count = lighting.sh_coefficient_count();
         let pipeline_key = (target, sh_coefficient_count);
         if self.pipeline_key != Some(pipeline_key) {

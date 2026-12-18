@@ -58,8 +58,23 @@ pub enum GltfImagePolicy {
 pub struct SceneData {
     pub name: Option<String>,
     pub instances: Vec<MeshInstance>,
+    /// Mutually exclusive sets of mesh instances, ordered from fine to coarse.
+    pub lod_groups: Vec<LodGroup>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<LightData>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LodGroup {
+    pub levels: Vec<LodLevel>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LodLevel {
+    /// Fraction of the viewport height. Below the last threshold the group disappears.
+    pub min_coverage: f32,
+    /// Indices into the owning scene. Each instance belongs to at most one level.
+    pub instances: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]

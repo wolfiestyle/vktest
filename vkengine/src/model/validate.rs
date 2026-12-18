@@ -5,6 +5,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ModelError {
+    #[error("scene {scene} has an invalid LOD group {group}")]
+    LodGroup { scene: usize, group: usize },
     #[error("default scene index {0} is out of range")]
     DefaultScene(usize),
     #[error("scene {scene}, instance {instance} references missing mesh {mesh:?}")]
@@ -40,6 +42,19 @@ impl ModelData {
             return Err(ModelError::DefaultScene(index));
         }
         for (scene, data) in self.scenes.iter().enumerate() {
+            let mut assigned = std::collections::HashSet::new();
+            for (group, lod) in data.lod_groups.iter().enumerate() {
+                if lod.levels.len() < 2
+                    || lod.levels.windows(2).any(|pair| pair[0].min_coverage <= pair[1].min_coverage)
+                    || lod.levels.iter().any(|level| {
+                        !(0.0..=1.0).contains(&level.min_coverage)
+                            || level.instances.is_empty()
+                            || level.instances.iter().any(|&i| i >= data.instances.len() || !assigned.insert(i))
+                    })
+                {
+                    return Err(ModelError::LodGroup { scene, group });
+                }
+            }
             for (instance, data) in data.instances.iter().enumerate() {
                 if data.mesh.0 >= self.meshes.len() {
                     return Err(ModelError::MeshReference {
@@ -181,6 +196,30 @@ mod tests {
             }],
             default_scene: Some(0),
             ..ModelData::default()
+        }
+    }
+
+    #[test]
+    fn lod_levels_require_distinct_instances_and_descending_thresholds() {
+        let mut model = model();
+        model.scenes[0].lod_groups.push(LodGroup {
+            levels: vec![
+                LodLevel {
+                    min_coverage: 0.5,
+                    instances: vec![0],
+                },
+                LodLevel {
+                    min_coverage: 0.0,
+                    instances: vec![1],
+                },
+            ],
+        });
+        assert_eq!(model.validate(), Ok(()));
+        for (index, threshold) in [(0, 0.0), (2, 0.0), (1, 0.5), (1, f32::NAN)] {
+            let level = &mut model.scenes[0].lod_groups[0].levels[1];
+            level.instances[0] = index;
+            level.min_coverage = threshold;
+            assert_eq!(model.validate(), Err(ModelError::LodGroup { scene: 0, group: 0 }));
         }
     }
 

@@ -91,6 +91,26 @@ resources. Use `--front-to-back off` to compare total GPU cost, including
 the sorting work reported in the culling timer. Benefits depend on the
 GPU and how much overlapping geometry the camera sees.
 
+## Authored geometry LOD
+
+The scene renderer automatically switches mesh subtrees linked by glTF
+`MSFT_lod`. Each group can change mesh count, materials, and blending mode.
+The CPU estimates screen coverage from the full-detail bounding sphere's
+diameter relative to viewport height. The selected level feeds both GPU
+opaque culling and CPU blend preparation. Probe captures use full detail.
+
+The importer reads descending `extras.MSFT_screencoverage` thresholds,
+including the last cutoff. Zero keeps the coarsest level at any distance.
+Missing or invalid hints default to 50%, 25%, and so on, with a final zero.
+All levels load up front. Nested groups and material-only LOD switching
+are unsupported.
+
+Native scenes can supply `SceneData::lod_groups`. Each level lists its
+scene instance indices. A mesh instance can belong to only one level.
+For manual drawing, call `Scene::select_lods` with the current view-projection
+matrix before drawing instances. `SceneMesh::lod_visible()` reports the
+current selection independently of the caller's visibility flag.
+
 ## Geometry clustering
 
 By default, the renderer splits bounded opaque and alpha-masked triangle

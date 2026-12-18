@@ -1,5 +1,7 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
+mod lod;
+
 use crate::model::{
     GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, ModelData, SceneData, TextureBinding, TextureData,
     TextureFormatSelection, TextureId, TextureImage, TextureMipSelection, TexturePixels, TextureSource, TextureUploadOptions,
@@ -100,6 +102,7 @@ impl ModelData {
             }
         }
         let mut model = convert_materials_and_textures(gltf, policy)?;
+        let groups = gltf.node_lods()?;
         model.scenes = gltf
             .scenes
             .iter()
@@ -108,16 +111,13 @@ impl ModelData {
                     name: scene.name.clone(),
                     ..SceneData::default()
                 };
+                let mut indices = HashMap::new();
                 for node in scene.nodes(gltf) {
-                    if let Some(id) = node.mesh {
-                        let mesh = &gltf[id];
-                        converted.instances.push(MeshInstance {
-                            mesh: id,
-                            transform: node.transform,
-                            name: Some(mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0))),
-                            enabled: true,
-                        });
+                    let instance = lod::instance(gltf, node, node.transform);
+                    if !groups.is_empty() {
+                        indices.insert(node.id, instance.as_ref().map(|_| converted.instances.len()));
                     }
+                    converted.instances.extend(instance);
                     if let Some(id) = node.camera {
                         converted.cameras.push(Camera::from_gltf(&gltf[id], node));
                     }
@@ -125,6 +125,7 @@ impl ModelData {
                         converted.lights.push(LightData::from_gltf(&gltf[id], node));
                     }
                 }
+                lod::append(gltf, &groups, &mut converted, &indices);
                 converted
             })
             .collect();

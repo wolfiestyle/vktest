@@ -149,7 +149,7 @@ pub(super) fn upload_model(
         .scenes
         .iter()
         .map(|scene| {
-            let instances = scene
+            let mut instances = scene
                 .instances
                 .iter()
                 .enumerate()
@@ -163,7 +163,16 @@ pub(super) fn upload_model(
                     SceneMesh::new(engine, Arc::clone(mesh), instance.transform, name, instance.enabled)
                 })
                 .collect::<VulkanResult<Vec<_>>>()?;
+            for group in &scene.lod_groups {
+                for level in &group.levels[1..] {
+                    for &i in &level.instances {
+                        instances[i].lod_base = false;
+                        instances[i].lod_visible = false;
+                    }
+                }
+            }
             Ok(Scene {
+                lod_groups: scene.lod_groups.clone(),
                 name: scene.name.clone(),
                 meshes: instances,
                 cameras: scene.cameras.clone(),

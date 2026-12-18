@@ -59,15 +59,17 @@ impl GltfImport {
     fn parse(gltf: gltf::Gltf, directory: Option<ModelDirectory>) -> ImportResult<Self> {
         // gltf-json parses volume materials with the feature enabled, but omits
         // the extension from its required-extension allowlist.
-        const EXTRA_SUPPORTED_EXTENSIONS: [&str; 2] = [DRACO_EXTENSION, "KHR_materials_volume"];
+        let mut extra_supported = vec![DRACO_EXTENSION, "KHR_materials_volume"];
+        if !gltf.document.materials().any(|m| m.extension_value("MSFT_lod").is_some()) {
+            extra_supported.push("MSFT_lod");
+        }
         // Check required extensions first because missing extension support can cause
         // cascading validation errors. allow_empty_texture admits DDS, which we cannot load.
         let unsupported: Vec<_> = gltf
             .document
             .extensions_required()
             .filter(|ext| {
-                !EXTRA_SUPPORTED_EXTENSIONS.contains(ext)
-                    && (*ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext))
+                !extra_supported.contains(ext) && (*ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext))
             })
             .map(str::to_owned)
             .collect();
@@ -81,7 +83,7 @@ impl GltfImport {
             .extensions_required
             .iter()
             .enumerate()
-            .filter(|(_, ext)| EXTRA_SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
+            .filter(|(_, ext)| extra_supported.contains(&ext.as_str()))
             .map(|(index, ext)| json::Path::new().field("extensionsRequired").index(index).value_str(ext))
             .collect();
         let mut errors = Vec::new();

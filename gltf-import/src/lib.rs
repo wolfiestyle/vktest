@@ -1,5 +1,6 @@
 mod draco;
 mod import;
+mod lod;
 mod material;
 mod mesh;
 mod scene;
@@ -7,6 +8,7 @@ mod types;
 mod uri;
 
 pub use import::*;
+pub use lod::NodeLod;
 pub use material::*;
 pub use mesh::*;
 pub use scene::*;

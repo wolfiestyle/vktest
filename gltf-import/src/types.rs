@@ -38,6 +38,9 @@ pub enum ImportError {
     #[error("glTF import requires one image and mesh result per document entry")]
     IncompleteImport,
 
+    #[error("Invalid MSFT_lod on node {node}: {reason}")]
+    InvalidLod { node: usize, reason: &'static str },
+
     #[error("Missing data blob")]
     MissingBlob,
 
