@@ -78,8 +78,15 @@ the switching threshold when the alternative has smaller bounds.
 
 The importer reads `extras.MSFT_screencoverage`. Missing or invalid hints
 default to 50%, 25% and so on with a final zero. Selection applies to
-GPU opaque records and CPU blend preparation. A switch can require a new
-view-specific record upload. Probe captures use the original high level.
+GPU opaque and masked records and CPU blend preparation. Probe captures
+keep the original full-detail records.
+
+For the camera, the renderer [reuses record buffers](../vkengine/src/scene/mesh/lod.rs)
+across LOD switches. It shares a matching buffer or patches only the
+four-byte visibility flags that differ in a free buffer. If all copies
+are still in flight, it initializes a new one. Transform and layout changes
+invalidate these copies. A scene at full detail can use the probe records
+directly.
 See [native LOD groups](../vkengine/README.md#native-lod-groups).
 
 ## Frustum culling

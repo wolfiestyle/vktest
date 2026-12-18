@@ -29,6 +29,7 @@ can enable dependencies through other crates.
 | Clip planes and bounds | `cargo test -p vkengine --lib frustum` |
 | Partitioning | `cargo test -p vkengine --lib scene::cluster` |
 | LOD transitions | `cargo test -p vkengine --lib scene::detail` |
+| Incremental LOD records | `cargo test -p vkengine --lib patch` |
 
 ## Validation
 
@@ -48,6 +49,13 @@ run the following command.
 
 ```sh
 cargo test -p vktest --test cli loads_startup_assets_before_counting_frames -- --ignored --nocapture
+```
+
+On Windows and Linux, exercise rapid LOD switches, probe captures and
+instance edits with frames in flight.
+
+```sh
+cargo test -p vkengine --lib --features winit lod_switches_and_instance_edits -- --ignored --nocapture
 ```
 
 ## Choose a build

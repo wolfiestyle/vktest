@@ -20,6 +20,8 @@ use glam::{Affine3A, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod lod;
+
 /// An uploaded model's scenes and optional default scene index.
 pub struct SceneModel {
     pub scenes: Vec<Scene>,
@@ -335,7 +337,7 @@ struct OpaqueLayout {
     candidates: Arc<VkBuffer>,
     records: Arc<VkBuffer>,
     // Camera choices must not invalidate the probe baker's full-detail snapshot.
-    view_records: Option<Arc<VkBuffer>>,
+    lod: Option<lod::LodViews>,
 }
 
 #[derive(PartialEq)]
@@ -493,7 +495,7 @@ impl OpaqueScene {
                 indirect,
                 candidates,
                 records,
-                view_records: None,
+                lod: None,
             })
         };
         Ok(Self {
@@ -503,27 +505,6 @@ impl OpaqueScene {
             front_to_back,
             layout,
         })
-    }
-
-    pub(super) fn select_lods(&mut self, engine: &VulkanEngine, meshes: &[SceneMesh], changed: bool) -> VulkanResult<()> {
-        let Some(layout) = &mut self.layout else { return Ok(()) };
-        if !changed && layout.view_records.is_some() {
-            return Ok(());
-        }
-        layout.view_records = None;
-        let mut instances = Vec::with_capacity(layout.instances.len());
-        for instance in &layout.instances {
-            let mesh = &meshes[instance.mesh_index];
-            let mut selected = OpaqueInstance::new(instance.mesh_index, mesh);
-            selected.enabled = mesh.enabled && mesh.lod_visible;
-            instances.push(selected);
-        }
-        layout.view_records = Some(if instances == layout.instances {
-            layout.records.clone()
-        } else {
-            OpaqueLayout::upload_records(engine, &instances, &layout.draw_records)?
-        });
-        Ok(())
     }
 
     pub(super) fn refresh(&mut self, engine: &VulkanEngine, meshes: &[SceneMesh]) -> VulkanResult<()> {
@@ -546,7 +527,10 @@ impl OpaqueScene {
                 let instances: Vec<_> = edits().collect();
                 layout.records = OpaqueLayout::upload_records(engine, &instances, &layout.draw_records)?;
                 layout.instances = instances;
-                layout.view_records = None;
+                layout.lod = None;
+            } else if let Some(lod) = &mut layout.lod {
+                // Editing an alternative's enabled flag doesn't change the probe records.
+                lod.current = None;
             }
         }
         self.check_instances = false;
@@ -635,7 +619,7 @@ impl SceneOpaqueRenderer {
             return Ok(None);
         };
         let counts = layout.counts;
-        let records = layout.view_records.as_ref().unwrap_or(&layout.records);
+        let records = layout.lod.as_ref().and_then(|lod| lod.current.as_ref()).unwrap_or(&layout.records);
         let culled = self
             .culling
             .record(engine, &layout.candidates, records, counts.0 as u32, layout.sort.as_ref())?;

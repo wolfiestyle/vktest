@@ -594,6 +594,11 @@ impl MeshFrameUpload {
         Ok(offset)
     }
 
+    /// Byte offset of normal.w_axis.y in the two-matrix instance record.
+    pub(crate) fn enabled_offset(index: usize) -> usize {
+        index * size_of::<[Mat4; 2]>() + size_of::<Mat4>() + 3 * size_of::<Vec4>() + size_of::<f32>()
+    }
+
     pub(crate) fn instance_offset(index: usize) -> VulkanResult<u32> {
         // A transform occupies eight uvec4 entries in the shared storage buffer.
         index
@@ -1911,6 +1916,24 @@ struct SkyboxParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "scene")]
+    #[test]
+    fn visibility_patch_matches_full_instance_upload() {
+        let make = |enabled| {
+            let mut upload = MeshFrameUpload::default();
+            upload.push_instance(Affine3A::IDENTITY, true).unwrap();
+            upload.push_instance(Affine3A::from_scale(Vec3::new(-2., 3., 4.)), enabled).unwrap();
+            upload.push_draw(5, 8).unwrap();
+            let mut bytes = bytemuck::cast_slice::<_, u8>(&upload.transforms).to_vec();
+            bytes.extend_from_slice(bytemuck::cast_slice(&upload.draws));
+            bytes
+        };
+        let mut records = make(false);
+        let offset = MeshFrameUpload::enabled_offset(1);
+        records[offset..offset + 4].copy_from_slice(&1f32.to_ne_bytes());
+        assert_eq!(records, make(true));
+    }
 
     #[cfg(feature = "scene")]
     #[test]

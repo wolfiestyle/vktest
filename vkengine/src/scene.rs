@@ -1029,7 +1029,7 @@ impl SceneRenderer {
         opaque.refresh(engine, &scene.meshes)?;
         if !scene.lod_groups.is_empty() {
             let changed = scene.select_lods(engine.view_proj);
-            opaque.select_lods(engine, &scene.meshes, changed)?;
+            opaque.select_lods(engine, scene, changed)?;
         }
         let mut capture = None;
         let mut projection = None;
