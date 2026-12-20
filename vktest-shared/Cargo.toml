@@ -7,3 +7,4 @@ edition = "2024"
 bytemuck = { workspace = true }
 bytemuck_derive = { workspace = true }
 glam = { workspace = true }
+thiserror = { workspace = true }

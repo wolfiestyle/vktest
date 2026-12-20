@@ -49,6 +49,7 @@ also disable the replacement.
 | `Document` | Uploaded package with shared topology and resources, addressed by `DocumentId` |
 | `Prefab` | Selection of roots in one document. Authored selections have a document-local `PrefabId` |
 | `NodeId` | Stable index within one immutable document |
+| `Binding<T>` | Immutable association of a document node with a typed resource |
 | `Scene` | Runtime owner of instances, with an implicit identity root and independent `SceneId` |
 | `PrefabInstance` | One occurrence of a prefab, with an `InstanceId`, parent, transform and per-node state |
 | `NodeRef` | An `InstanceId` and a document-local `NodeId` identifying one runtime node |
@@ -97,9 +98,6 @@ struct Node {
     subtree_end: usize,
     local: LocalTransform,
     visible: bool,
-    mesh: Option<MeshId>,
-    camera: Option<CameraId>,
-    light: Option<LightId>,
 }
 
 enum LocalTransform {
@@ -128,6 +126,56 @@ and an optional parent slot within the list. Selected roots have no parent
 slot even when the document node has a parent. Resolve document IDs to
 slots at the API boundary. Only the selected entries need mutable state.
 The evaluation order need not dictate draw order or camera enumeration.
+
+## Typed resource bindings
+
+A node defines a coordinate system and inherited properties. Any number
+of resources can share it, including several of the same kind. Use a
+child node when a resource needs its own transform, visibility or
+animation target. An empty grouping node or a skeleton joint needs no
+resource slots.
+
+The [shared binding types](../vktest-shared/src/bindings.rs) keep one
+immutable collection per resource type alongside the spatial hierarchy.
+The document owns the resource definitions. Multiple bindings can refer
+to the same definition.
+
+```rust
+struct Binding<T> {
+    node: NodeId,
+    resource: T,
+}
+
+struct BoundHierarchy {
+    hierarchy: Hierarchy,
+    meshes: Bindings<MeshId>,
+    cameras: Bindings<CameraId>,
+    lights: Bindings<LightId>,
+}
+```
+
+For example, a streetlamp can bind two meshes and two lights to one
+node. Both meshes use the same evaluated transform. A future mesh
+binding can carry a skin reference and morph weights specific to that
+occurrence without adding fields to every node. A runtime **attachment**
+parents an instance to a target and can change independently of these
+authored bindings.
+
+Build each collection after assigning native preorder IDs. Validate the
+node IDs and sort stably by `NodeId`, preserving input order for ties.
+The glTF adapter expands its optional source references into individual
+bindings, including those on detached nodes. Resource IDs retain their
+document-local indices.
+
+For a subtree rooted at `i`, binary search for the first binding at or
+after `i` and the first at or after `subtree_end`. The slice between
+them includes the root and excludes its next sibling. A single-node
+lookup uses the same approach with an inclusive upper bound of `i`.
+With `B` bindings of one type, finding either slice costs O(log B) and
+visiting its `k` entries costs O(k). No allocation or descendant walk
+is required. A prefab visits one slice per root in selection order.
+Keep compatibility ordering for cameras and transparent draws explicit
+when preparing the renderer's flat lists.
 
 ## Runtime changes
 
@@ -203,19 +251,22 @@ retire adapters only after migrating native examples and viewer callers.
 
 ### 1. Preserve the hierarchy on the CPU
 
-Add a validated forest builder, typed IDs, prefab views and local
-transforms in `vktest-shared`. Reuse the hierarchy already read by
+Add a validated forest builder, typed IDs, prefab views, local transforms
+and sorted mesh, camera and light bindings in `vktest-shared`.
+Reuse the hierarchy already read by
 [gltf-import](../gltf-import/src/scene.rs). Preserve TRS before the
 current conversion to affine matrices. Leave Vulkan and the viewer alone.
 
 **Verify** with CPU tests for out-of-order source IDs, multiple roots,
 overlapping views, empty nodes, invalid links, cycles, duplicate parents,
-subtree boundaries, negative scales and matrix-authored nodes.
+subtree boundaries, negative scales and matrix-authored nodes. Check
+same-node binding order, source ID remapping and disjoint prefab ranges.
 
 ### 2. Derive today's flat scenes from prefab views
 
 Replace the flattening loop in [the engine adapter](../vkengine/src/gltf.rs)
-with a default-pose evaluator feeding existing `SceneData`. Preserve
+with a default-pose evaluator joining typed bindings to node transforms
+and feeding existing `SceneData`. Preserve
 camera order, lights, mesh sharing, transparent tie order and LOD group
 indices. Detached [LOD alternatives](../vkengine/src/gltf/lod.rs)
 inherit the high-detail root's parent transform as siblings.
@@ -239,8 +290,8 @@ instantiated and teardown with GPU work in flight.
 
 ### 4. Enable node edits and inherited visibility
 
-Add per-instance state, setters, dirty propagation and bindings to meshes,
-lights and cameras. Import `KHR_node_visibility`. Support disabling and
+Add per-instance state, setters and dirty propagation from evaluated
+nodes to bound meshes, lights and cameras. Import `KHR_node_visibility`. Support disabling and
 restoring nodes. Initially reuse the existing renderer refresh path.
 
 **Verify** hiding a parent and restoring it preserves hidden children.

@@ -40,3 +40,88 @@ fn visits_all_nodes_in_the_selected_scene() {
     assert_eq!(first_scene_nodes, [0, 1, 2, 3]);
     assert_eq!(data.scenes[1].nodes(&data).map(|node| node.id).collect::<Vec<_>>(), [NodeId(4)]);
 }
+
+#[test]
+fn native_views_share_nodes_and_preserve_authored_transforms() {
+    use vktest_shared::hierarchy::{LocalTransform, NodeId as NativeId, PrefabId};
+    let mut data = GltfData::from_memory(
+        br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[
+            {"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,4,5,6,1]},
+            {"name":"Parent","children":[0],"scale":[1,-2,3]},
+            {}
+        ],
+        "scenes":[{"name":"Both","nodes":[2,1]},{"nodes":[1]}],
+        "scene":1
+    }"#,
+    )
+    .unwrap();
+    let h = data.hierarchy().unwrap();
+    assert_eq!(h.prefab_count(), 2);
+    assert_eq!(h.default_prefab(), Some(PrefabId(1)));
+    let both = h.prefab(PrefabId(0)).unwrap();
+    assert_eq!(both.name, Some("Both"));
+    assert_eq!(both.roots(), &[NativeId(2), NativeId(0)]);
+    assert_eq!(h.prefab(PrefabId(1)).unwrap().roots(), &[NativeId(0)]);
+    assert_eq!(h.resolve(NodeId(0)), Some(NativeId(1)));
+    let parent = &h.nodes()[0].data;
+    assert_eq!(parent.name.as_deref(), Some("Parent"));
+    assert!(matches!(parent.local, LocalTransform::Trs {scale, ..} if scale == Vec3::new(1.,-2.,3.)));
+    let child = h.nodes()[1].data.local;
+    assert!(matches!(child, LocalTransform::Matrix(_)));
+    assert_eq!(parent.local.to_affine() * child.to_affine(), data.nodes[0].transform);
+    data.nodes[1].local_transform = glam::Affine3A::IDENTITY;
+    assert_eq!(
+        data.hierarchy().unwrap().nodes()[0].data.local,
+        LocalTransform::Matrix(glam::Affine3A::IDENTITY)
+    );
+}
+
+#[test]
+fn native_document_without_scenes_keeps_detached_nodes() {
+    let data = GltfData::from_memory(br#"{"asset":{"version":"2.0"},"nodes":[{}]}"#).unwrap();
+    let h = data.hierarchy().unwrap();
+    assert_eq!(h.default_prefab(), None);
+    assert_eq!(h.prefab_count(), 0);
+    let root = h.resolve(NodeId(0)).unwrap();
+    assert_eq!(h.select(&[root]).unwrap().entries().count(), 1);
+}
+
+#[test]
+fn native_bindings_follow_preorder_and_keep_detached_resources() {
+    use gltf_import::{CameraId, LightId, MeshId};
+    use vktest_shared::hierarchy::{NodeId as NativeId, PrefabId};
+    let data = GltfData::from_memory(
+        br#"{
+        "asset":{"version":"2.0"},
+        "extensionsUsed":["KHR_lights_punctual"],
+        "extensions":{"KHR_lights_punctual":{"lights":[{"type":"point"}]}},
+        "cameras":[{"type":"perspective","perspective":{"yfov":1,"znear":0.1}}],
+        "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "nodes":[
+            {"mesh":0,"camera":0,"extensions":{"KHR_lights_punctual":{"light":0}}},
+            {"children":[0],"mesh":0},
+            {"camera":0}
+        ],
+        "scenes":[{"nodes":[1]}]
+    }"#,
+    )
+    .unwrap();
+    let bound = data.bound_hierarchy().unwrap();
+    let prefab = bound.hierarchy.prefab(PrefabId(0)).unwrap();
+    let child = bound.hierarchy.resolve(NodeId(0)).unwrap();
+    assert_eq!(child, NativeId(1));
+    assert_eq!(bound.meshes.for_node(child)[0].resource, MeshId(0));
+    assert_eq!(
+        bound.meshes.for_prefab(prefab).map(|entry| entry.node).collect::<Vec<_>>(),
+        [NativeId(0), child]
+    );
+    assert_eq!(bound.lights.for_node(child)[0].resource, LightId(0));
+    assert_eq!(bound.cameras.for_node(child)[0].resource, CameraId(0));
+    assert_eq!(bound.cameras.as_slice().len(), 2);
+    assert_eq!(bound.cameras.for_prefab(prefab).count(), 1);
+}

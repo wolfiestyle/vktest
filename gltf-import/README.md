@@ -51,6 +51,20 @@ model tree. Memory imports have no directory to resolve external files.
   Each node retains its local transform, accumulated transform, hierarchy
   links and optional mesh, camera and light IDs. Use `validate_scene_graph`
   to recheck root and child references and cycles after edits.
+- `GltfData::hierarchy()` builds a [native forest](../vktest-shared/src/hierarchy.rs)
+  on demand. Each scene becomes a prefab view. Use `hierarchy.resolve(node.id)`
+  to map a source ID to preorder, including detached LOD nodes. Use
+  `hierarchy.select(&roots)` for a custom view. The builder rejects cycles,
+  repeated children, multiple parents and overlapping roots within one view.
+  Authored TRS and matrix transforms stay distinct. Edits to the existing
+  affine `local_transform` field take precedence as matrices.
+- `GltfData::bound_hierarchy()` also collects [typed bindings](../vktest-shared/src/bindings.rs)
+  for meshes, cameras and lights, sorted by native preorder ID. Given
+  `let bound = data.bound_hierarchy()?;`, use
+  `bound.meshes.for_node(id)` for a single native node or
+  `bound.meshes.for_subtree(&bound.hierarchy, id)` for the whole branch.
+  `bound.meshes.for_prefab(view)` follows the selected root order. Use
+  IDs and views from the same hierarchy as the bindings.
 - [Mesh data](src/mesh.rs) includes shared vertex and index storage and
   primitive ranges. The loader can generate missing tangents with
   MikkTSpace. The shared [mesh types](../vktest-shared/src/mesh.rs) also

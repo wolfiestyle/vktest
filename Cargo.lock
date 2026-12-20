@@ -3947,6 +3947,7 @@ dependencies = [
  "bytemuck",
  "bytemuck_derive",
  "glam",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
