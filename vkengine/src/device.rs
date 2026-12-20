@@ -7,8 +7,8 @@ use crate::types::*;
 use ash::khr;
 use ash::vk;
 use glam::UVec2;
-use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
+use gpu_allocator::{AllocationSizes, MemoryLocation};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::{ManuallyDrop, size_of};
@@ -28,6 +28,7 @@ mod rgb;
 pub(crate) use compute::ComputeRecording;
 
 const TRANSFER_LABEL_COLOR: [f32; 4] = [0.25, 0.60, 0.65, 1.0];
+const MEMORY_BLOCK_SIZE: u64 = 64 * 1024 * 1024;
 const BUFFER_UPLOAD_CHUNK_SIZE: usize = 32 * 1024 * 1024;
 const IMAGE_ATTACHMENT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
@@ -110,7 +111,7 @@ impl VulkanDevice {
             physical_device: dev_info.phys_dev,
             debug_settings: Default::default(),
             buffer_device_address: false,
-            allocation_sizes: Default::default(),
+            allocation_sizes: AllocationSizes::new(MEMORY_BLOCK_SIZE, MEMORY_BLOCK_SIZE),
         })?;
 
         let queues = timelines

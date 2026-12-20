@@ -218,7 +218,13 @@ impl TextureBatch {
             } else {
                 size
             };
-            self.staging.push((queue, device.allocate_cpu_buffer(capacity, usage)?));
+            // GpuToCpu prefers coherent, host-cached memory. For texture uploads this
+            // can avoid the cost of mapping device-local memory on discrete GPUs.
+            let params = BufferParams {
+                usage,
+                location: MemoryLocation::GpuToCpu,
+            };
+            self.staging.push((queue, device.allocate_buffer(capacity, params)?));
             let last = self.staging.len() - 1;
             self.staging.swap(index, last);
         }

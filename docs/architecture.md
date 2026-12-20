@@ -125,6 +125,12 @@ Buffers and images pair Vulkan handles with allocations from `gpu-allocator`.
 Rust destruction releases owned handles and allocations. A CPU handle's
 scope alone cannot establish that a submitted GPU command has finished.
 
+The allocator uses 64 MiB blocks for both device and host-visible memory.
+Texture staging requests host-cached memory through the `GpuToCpu` placement
+hint to reduce mapping costs. The CPU still writes the texture data and the
+GPU reads it. If no compatible cached type exists, the allocator falls back
+to host-visible, coherent memory. Other CPU upload buffers use `CpuToGpu`.
+
 The engine retains submitted draw payloads until completion. `QUEUE_DEPTH`
 is three. Command and upload rings have an extra slot for preparation.
 Before overwriting data, account for references held by recorded draws.
