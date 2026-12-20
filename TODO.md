@@ -2,6 +2,9 @@
 
 ## Rendering
 
+- [ ] Preserve authored hierarchies and support mutable prefab instances.
+  Follow the [incremental plan](docs/prefabs.md#incremental-plan), starting
+  with a CPU-only hierarchy and a compatibility path for flat scenes.
 - [ ] Add shadow maps for punctual lights. Cache each light's map and
   invalidate it when the light or a relevant caster changes. Consider
   array layers for storage and expose shadow quality in the viewer.

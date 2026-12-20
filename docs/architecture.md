@@ -7,6 +7,10 @@ scene renderer turns those choices into Vulkan work. A native application
 can supply a model in memory and use the same rendering path without
 depending on the viewer or the glTF importer.
 
+The [document and prefab proposal](prefabs.md) describes a planned
+separation between authored scenes and mutable runtime scenes. This
+guide describes the current implementation.
+
 ## Crate boundaries
 
 Arrows point from a consumer to a dependency. The dashed edge is enabled
