@@ -49,6 +49,11 @@ flowchart TD
    between uploads. A large individual upload can still occupy a frame.
 3. **Build the package.** [ModelData](../vkengine/src/model.rs) describes
    geometry, materials, textures and scenes with package-local IDs. The
+   [glTF adapter](../vkengine/src/gltf/prefab.rs) evaluates each native
+   prefab's default pose from local transforms, then emits the existing
+   flat mesh, camera and light lists in breadth-first order. Detached
+   LOD alternatives inherit the selected high root's parent transform.
+   The intermediate hierarchy is released after conversion. The
    renderer can accept this data directly or reuse prepared texture uploads.
    [Scene upload](../vkengine/src/scene/upload.rs) prepares GPU resources
    and the indexed ranges used for drawing.

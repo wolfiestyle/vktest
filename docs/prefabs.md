@@ -1,8 +1,9 @@
 # Documents, prefabs and runtime scenes
 
-**Status — design proposal.** See [Engine architecture](architecture.md)
-for the current implementation and the [incremental plan](#incremental-plan)
-for the migration. Names in this document describe the intended API.
+**Status — phases 1 and 2 implemented.** The [glTF adapter](../vkengine/src/gltf/prefab.rs)
+now derives flat scenes from native prefab views. Runtime ownership and
+editing remain proposals. See [Engine architecture](architecture.md)
+and the [incremental plan](#incremental-plan) for the migration.
 
 Keep the authored hierarchy in an immutable document. A **prefab** is a
 view into that document, defined by an ordered selection of subtree roots.
@@ -275,6 +276,9 @@ inherit the high-detail root's parent transform as siblings.
 document with no scenes and multiple scenes sharing resources. Compare
 color and depth captures with identical camera, LOD and sorting settings.
 Exercise opaque, masked, blended and transmissive geometry.
+For the optional [sample comparison](../vkengine/tests/prefab.rs), set
+`GLTF_SAMPLE_MODELS` to the sample checkout's `Models` directory and run
+`cargo test --locked -p vkengine --features gltf --test prefab -- --include-ignored`.
 
 ### 3. Separate runtime scenes from uploaded assets
 

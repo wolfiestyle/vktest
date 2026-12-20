@@ -1,6 +1,7 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
 mod lod;
+mod prefab;
 
 use crate::model::{
     GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, ModelData, SceneData, TextureBinding, TextureData,
@@ -102,34 +103,10 @@ impl ModelData {
             }
         }
         let mut model = convert_materials_and_textures(gltf, policy)?;
+        let bound = gltf.bound_hierarchy()?;
         let groups = gltf.node_lods()?;
-        model.scenes = gltf
-            .scenes
-            .iter()
-            .map(|scene| {
-                let mut converted = SceneData {
-                    name: scene.name.clone(),
-                    ..SceneData::default()
-                };
-                let mut indices = HashMap::new();
-                for node in scene.nodes(gltf) {
-                    let instance = lod::instance(gltf, node, node.transform);
-                    if !groups.is_empty() {
-                        indices.insert(node.id, instance.as_ref().map(|_| converted.instances.len()));
-                    }
-                    converted.instances.extend(instance);
-                    if let Some(id) = node.camera {
-                        converted.cameras.push(Camera::from_gltf(&gltf[id], node));
-                    }
-                    if let Some(id) = node.light {
-                        converted.lights.push(LightData::from_gltf(&gltf[id], node));
-                    }
-                }
-                lod::append(gltf, &groups, &mut converted, &indices);
-                converted
-            })
-            .collect();
-        model.default_scene = gltf.document.default_scene().map(|scene| scene.index());
+        model.scenes = prefab::scenes(gltf, &bound, &groups)?;
+        model.default_scene = bound.hierarchy.default_prefab().map(|id| id.0);
         Ok(model)
     }
 }
@@ -546,8 +523,12 @@ fn decoded_gltf_texture<'a>(
 
 impl Camera {
     pub fn from_gltf(camera: &gltf_import::Camera, node: &gltf_import::Node) -> Self {
+        Self::from_gltf_transform(camera, node.transform)
+    }
+
+    fn from_gltf_transform(camera: &gltf_import::Camera, transform: glam::Affine3A) -> Self {
         let mut this = Self::default();
-        this.set_transform(node.transform);
+        this.set_transform(transform);
         this.projection = camera.projection;
         this
     }
@@ -555,8 +536,12 @@ impl Camera {
 
 impl LightData {
     pub fn from_gltf(light: &gltf_import::Light, node: &gltf_import::Node) -> Self {
-        let pos = Vec3::from(node.transform.translation);
-        let direction = node.transform.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+        Self::from_gltf_transform(light, node.transform)
+    }
+
+    fn from_gltf_transform(light: &gltf_import::Light, transform: glam::Affine3A) -> Self {
+        let pos = Vec3::from(transform.translation);
+        let direction = transform.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
         let color = Vec3::from(light.color) * light.intensity;
         use gltf_import::LightType;
 

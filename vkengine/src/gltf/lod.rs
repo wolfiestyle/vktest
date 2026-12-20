@@ -1,32 +1,33 @@
 use super::*;
 use crate::model::{LodGroup, LodLevel};
 use glam::Affine3A;
-use gltf_import::{NodeId, NodeLod};
+use gltf_import::NodeLod;
+use vktest_shared::bindings::BoundHierarchy;
+use vktest_shared::hierarchy::{NodeId, PosedNode};
 
-pub(super) fn instance(gltf: &GltfData, node: &gltf_import::Node, transform: Affine3A) -> Option<MeshInstance> {
-    let id = node.mesh?;
-    let mesh = &gltf[id];
-    Some(MeshInstance {
-        mesh: id,
-        transform,
-        name: Some(mesh.name.clone().unwrap_or_else(|| format!("Node {}", node.id.0))),
-        enabled: true,
-    })
+pub(super) struct Location {
+    pub slot: usize,
+    pub instances: std::ops::Range<usize>,
 }
 
-pub(super) fn append(gltf: &GltfData, groups: &[NodeLod], scene: &mut SceneData, indices: &HashMap<NodeId, Option<usize>>) {
+pub(super) fn append(
+    gltf: &GltfData, bound: &BoundHierarchy, groups: &[NodeLod], scene: &mut SceneData, pose: &[PosedNode],
+    indices: &HashMap<NodeId, Location>,
+) -> VulkanResult<()> {
+    let hierarchy = &bound.hierarchy;
+    let resolve = |id| {
+        hierarchy
+            .resolve(id)
+            .ok_or_else(|| VkError::invalid_argument("glTF LOD", "node", "unknown LOD node"))
+    };
     for group in groups {
-        if !indices.contains_key(&group.root) {
+        let root = resolve(group.root)?;
+        let Some(location) = indices.get(&root) else {
             continue;
-        }
-        let mut stack = vec![group.root];
-        let mut high = Vec::new();
-        while let Some(id) = stack.pop() {
-            if let Some(&Some(index)) = indices.get(&id) {
-                high.push(index);
-            }
-            stack.extend(gltf[id].children.iter().rev());
-        }
+        };
+        let high: Vec<_> = (root.0..hierarchy.nodes()[root.0].subtree_end)
+            .flat_map(|i| indices[&NodeId(i)].instances.clone())
+            .collect();
         if high.is_empty() {
             continue;
         }
@@ -48,17 +49,13 @@ pub(super) fn append(gltf: &GltfData, groups: &[NodeLod], scene: &mut SceneData,
             min_coverage: threshold(0),
             instances: high,
         }];
-        let parent = gltf[group.root].parent.map_or(Affine3A::IDENTITY, |id| gltf[id].transform);
+        let parent = pose[location.slot].parent.map_or(Affine3A::IDENTITY, |slot| pose[slot].world);
         let start = scene.instances.len();
         for (level, &root) in group.alternatives.iter().enumerate() {
             // An alternative is a sibling of the high node, not its child.
-            let mut pending = vec![(root, parent)];
             let first = scene.instances.len();
-            while let Some((id, parent)) = pending.pop() {
-                let node = &gltf[id];
-                let transform = parent * node.local_transform;
-                scene.instances.extend(instance(gltf, node, transform));
-                pending.extend(node.children.iter().rev().map(|&id| (id, transform)));
+            for entry in hierarchy.select(&[resolve(root)?])?.default_pose(Some(parent)) {
+                prefab::append_meshes(gltf, bound, &entry, scene)?;
             }
             levels.push(LodLevel {
                 min_coverage: threshold(level + 1),
@@ -72,6 +69,7 @@ pub(super) fn append(gltf: &GltfData, groups: &[NodeLod], scene: &mut SceneData,
             scene.lod_groups.push(LodGroup { levels });
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -114,6 +112,27 @@ mod tests {
         assert_eq!(scene.instances[0].transform.translation.x, 11.);
         assert_eq!(scene.instances[2].transform.translation.x, 15.);
         assert!(model.scenes[1].lod_groups.is_empty());
+    }
+
+    #[test]
+    fn lod_uses_preorder_membership_and_prefab_relative_parent() {
+        let mut data = asset("{}", "[4]");
+        // Put one high mesh below the other branch's depth. The high
+        // level lists preorder membership in a breadth-first output array.
+        data.nodes[2].children.push(import::NodeId(6));
+        let mut leaf = data.nodes[3].clone();
+        leaf.id = import::NodeId(6);
+        leaf.parent = Some(import::NodeId(2));
+        data.nodes.push(leaf);
+        data.scenes[1].root_nodes = vec![import::NodeId(1)];
+        let model = ModelData::try_from(data).unwrap();
+        for (scene, offset) in model.scenes.iter().zip([10., 0.]) {
+            let levels = &scene.lod_groups[0].levels;
+            assert_eq!(levels[0].instances, [0, 2, 1]);
+            assert_eq!(levels[1].instances, [3]);
+            assert_eq!(scene.instances[0].transform.translation.x, offset + 1.);
+            assert_eq!(scene.instances[3].transform.translation.x, offset + 5.);
+        }
     }
 
     #[test]

@@ -60,6 +60,26 @@ fn invalid_forests_and_views_are_rejected() {
 }
 
 #[test]
+fn default_pose_respects_selected_roots_and_inherited_visibility() {
+    use glam::{Affine3A, Vec3};
+    let mut nodes = vec![node(&[1]), node(&[2]), node(&[]), node(&[])];
+    for source in &mut nodes {
+        source.data.local = LocalTransform::Matrix(Affine3A::from_translation(Vec3::X));
+    }
+    nodes[0].data.visible = false;
+    let h = build(nodes).unwrap();
+    let pose = h.select(&[NodeId(0), NodeId(3)]).unwrap().default_pose(None);
+    assert_eq!(pose.iter().map(|n| n.visible).collect::<Vec<_>>(), [false, false, false, true]);
+    assert_eq!(pose[2].world.translation.x, 3.);
+    let subtree = h
+        .select(&[NodeId(1)])
+        .unwrap()
+        .default_pose(Some(Affine3A::from_translation(Vec3::X * 10.)));
+    assert!(subtree.iter().all(|n| n.visible));
+    assert_eq!(subtree[1].world.translation.x, 12.);
+}
+
+#[test]
 fn deep_chain_uses_no_recursive_walk() {
     let depth = 50_000;
     let mut nodes: Vec<_> = (1..depth).map(|i| node(&[i])).collect();

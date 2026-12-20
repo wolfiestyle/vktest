@@ -111,6 +111,9 @@ pub enum VkError {
     #[error("glTF import failed: {0}")]
     GltfImport(#[from] gltf_import::ImportError),
     #[cfg(feature = "scene")]
+    #[error("invalid scene hierarchy: {0}")]
+    Hierarchy(#[from] vktest_shared::hierarchy::HierarchyError),
+    #[cfg(feature = "scene")]
     #[error("Failed to load environment {path}: {source}")]
     EnvironmentImage {
         path: std::path::PathBuf,

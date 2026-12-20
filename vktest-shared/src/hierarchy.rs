@@ -264,7 +264,37 @@ pub struct Prefab<'a> {
     roots: &'a [NodeId],
 }
 
+/// One evaluated entry in a prefab's compact preorder array.
+#[derive(Debug, Clone, Copy)]
+pub struct PosedNode {
+    pub node: NodeId,
+    pub parent: Option<usize>,
+    pub world: Affine3A,
+    pub visible: bool,
+    pub depth: usize,
+}
+
 impl<'a> Prefab<'a> {
+    /// Evaluate authored locals once. Selected roots ignore their document
+    /// ancestors. An optional external transform places the entire forest.
+    pub fn default_pose(self, placement: Option<Affine3A>) -> Vec<PosedNode> {
+        let mut pose: Vec<PosedNode> = Vec::new();
+        for (node, parent) in self.entries() {
+            let data = &self.hierarchy.nodes[node.0].data;
+            let local = data.local.to_affine();
+            let ancestor = parent.map(|slot| &pose[slot]);
+            let transform = ancestor.map(|p| p.world).or(placement);
+            pose.push(PosedNode {
+                node,
+                parent,
+                world: transform.map_or(local, |world| world * local),
+                visible: data.visible && ancestor.is_none_or(|p| p.visible),
+                depth: ancestor.map_or(0, |p| p.depth + 1),
+            });
+        }
+        pose
+    }
+
     pub fn hierarchy(self) -> &'a Hierarchy {
         self.hierarchy
     }
