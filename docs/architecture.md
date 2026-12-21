@@ -77,7 +77,8 @@ flowchart TD
 
 [The bindless table](../vkengine/src/scene/bindless.rs) stores sampled
 images and samplers shared by loaded models. Material records reference
-slots in this table. Draws can select different materials within an
+slots in this table. Within one model, textures with the same image view
+and layout share an image slot even when their samplers differ. Draws can select different materials within an
 indirect batch without binding a new texture set per primitive. Push
 descriptors supply pass-specific resources such as buffers and lighting.
 

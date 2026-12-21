@@ -62,6 +62,8 @@ impl TableCapacity {
 pub(super) struct TextureSlot {
     pub(super) image: u32,
     pub(super) sampler: u32,
+    // Only the first reference in a lease writes and releases the image descriptor.
+    owns_image: bool,
 }
 
 struct Slots {
@@ -80,14 +82,18 @@ impl Slots {
     }
 
     fn reserve(&mut self, images: &[vk::DescriptorImageInfo]) -> VulkanResult<Vec<TextureSlot>> {
+        let mut views = images
+            .iter()
+            .map(|image| ((image.image_view, image.image_layout), None))
+            .collect::<HashMap<_, _>>();
         let new_samplers = images
             .iter()
             .map(|image| image.sampler)
             .filter(|sampler| !self.samplers.contains_key(sampler))
             .collect::<HashSet<_>>();
-        if images.len() > self.images.len() || new_samplers.len() > self.sampler_slots.len() {
+        if views.len() > self.images.len() || new_samplers.len() > self.sampler_slots.len() {
             return Err(VkError::BindlessTextureTableFull {
-                requested_images: images.len(),
+                requested_images: views.len(),
                 requested_samplers: new_samplers.len(),
                 free_images: self.images.len(),
                 free_samplers: self.sampler_slots.len(),
@@ -101,8 +107,10 @@ impl Slots {
                     Entry::Vacant(entry) => entry.insert((self.sampler_slots.pop().unwrap(), 0)),
                 };
                 *users += 1;
+                let slot = views.get_mut(&(image.image_view, image.image_layout)).unwrap();
                 TextureSlot {
-                    image: self.images.pop().unwrap(),
+                    owns_image: slot.is_none(),
+                    image: *slot.get_or_insert_with(|| self.images.pop().unwrap()),
                     sampler: *sampler,
                 }
             })
@@ -111,7 +119,9 @@ impl Slots {
 
     fn release(&mut self, slots: &[TextureSlot], samplers: &[vk::Sampler]) {
         for (slot, sampler) in slots.iter().zip(samplers) {
-            self.images.push(slot.image);
+            if slot.owns_image {
+                self.images.push(slot.image);
+            }
             let Entry::Occupied(mut entry) = self.samplers.entry(*sampler) else {
                 unreachable!("a slot lease retains its sampler");
             };
@@ -236,12 +246,14 @@ impl TextureTable {
         let mut writes = Vec::with_capacity(slots.len());
         for (info, slot) in images.iter().zip(slots) {
             let write = vk::WriteDescriptorSet::default().dst_set(set).image_info(slice::from_ref(info));
-            writes.push(
-                write
-                    .dst_binding(1)
-                    .dst_array_element(slot.image)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE),
-            );
+            if slot.owns_image {
+                writes.push(
+                    write
+                        .dst_binding(1)
+                        .dst_array_element(slot.image)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE),
+                );
+            }
             if written_samplers.insert(info.sampler) {
                 writes.push(
                     write
@@ -307,16 +319,43 @@ mod tests {
     }
 
     #[test]
+    fn repeated_views_share_one_image_slot_per_lease_with_independent_samplers() {
+        let mut slots = Slots::new(TableCapacity { images: 100, samplers: 2 });
+        let images = (0..10_000)
+            .map(|i| {
+                vk::DescriptorImageInfo::default()
+                    .image_view(vk::ImageView::from_raw(1 + i % 100))
+                    .sampler(vk::Sampler::from_raw(1 + (i / 100) % 2))
+            })
+            .collect::<Vec<_>>();
+        let entries = slots.reserve(&images).unwrap();
+        assert_eq!(entries.iter().filter(|entry| entry.owns_image).count(), 100);
+        assert_eq!(entries[0].image, entries[100].image);
+        assert_ne!(entries[0].sampler, entries[100].sampler);
+        assert!(slots.images.is_empty());
+        let samplers = images.iter().map(|image| image.sampler).collect::<Vec<_>>();
+        slots.release(&entries, &samplers);
+        assert_eq!(slots.images.len(), 100);
+        assert_eq!(slots.images.iter().collect::<HashSet<_>>().len(), 100);
+        assert_eq!(slots.sampler_slots.len(), 2);
+        assert!(slots.samplers.is_empty());
+    }
+
+    #[test]
     fn reserves_whole_batches_and_reuses_slots_after_last_release() {
         let mut slots = Slots::new(TableCapacity { images: 3, samplers: 2 });
         let shared = vk::Sampler::from_raw(1);
         let second = vk::Sampler::from_raw(2);
         let third = vk::Sampler::from_raw(3);
-        let image = |sampler| vk::DescriptorImageInfo::default().sampler(sampler);
+        let image = |sampler: vk::Sampler| {
+            vk::DescriptorImageInfo::default()
+                .image_view(vk::ImageView::from_raw(sampler.as_raw()))
+                .sampler(sampler)
+        };
         let first_model = slots.reserve(&[image(shared), image(second)]).unwrap();
 
         assert!(matches!(
-            slots.reserve(&[image(shared), image(shared)]),
+            slots.reserve(&[image(shared), image(second)]),
             Err(VkError::BindlessTextureTableFull {
                 requested_images: 2,
                 requested_samplers: 0,
