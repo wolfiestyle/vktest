@@ -60,7 +60,7 @@ impl GltfImport {
             }
             result => result?,
         };
-        Self::parse(gltf, Some(directory))
+        Self::parse(gltf, Some(directory), Some(path))
     }
 
     // gltf-json requires a target node even for optional pointer channels.
@@ -112,7 +112,7 @@ impl GltfImport {
         Ok(gltf::Gltf { document, blob })
     }
 
-    fn parse(gltf: gltf::Gltf, directory: Option<ModelDirectory>) -> ImportResult<Self> {
+    fn parse(gltf: gltf::Gltf, directory: Option<ModelDirectory>, path: Option<&Path>) -> ImportResult<Self> {
         // gltf-json parses volume materials with the feature enabled, but omits
         // the extension from its required-extension allowlist.
         let mut extra_supported = vec![DRACO_EXTENSION, "KHR_materials_volume", "KHR_node_visibility"];
@@ -121,16 +121,20 @@ impl GltfImport {
         }
         // Check required extensions first because missing extension support can cause
         // cascading validation errors. allow_empty_texture admits DDS, which we cannot load.
-        let unsupported: Vec<_> = gltf
-            .document
-            .extensions_required()
-            .filter(|ext| {
-                !extra_supported.contains(ext) && (*ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext))
-            })
-            .map(str::to_owned)
-            .collect();
-        if !unsupported.is_empty() {
-            return Err(ImportError::UnsupportedExtensions(unsupported));
+        let unsupported = |ext: &&str| {
+            !extra_supported.contains(ext) && (*ext == "MSFT_texture_dds" || !json::extensions::ENABLED_EXTENSIONS.contains(ext))
+        };
+        let required: Vec<_> = gltf.document.extensions_required().filter(unsupported).map(str::to_owned).collect();
+        if !required.is_empty() {
+            return Err(ImportError::UnsupportedExtensions(required));
+        }
+        let optional: Vec<_> = gltf.document.extensions_used().filter(unsupported).collect();
+        if !optional.is_empty() {
+            tracing::warn!(
+                path = path.map(|path| tracing::field::display(path.display())),
+                extensions = ?optional,
+                "Ignoring unsupported optional glTF extensions"
+            );
         }
 
         let root = gltf.document.as_json();
@@ -265,7 +269,7 @@ impl GltfData {
             Err(err @ gltf::Error::Deserialize(_)) => GltfImport::without_pointer_channels(bytes, err)?,
             result => result?,
         };
-        GltfImport::parse(gltf, None)?.import()
+        GltfImport::parse(gltf, None, None)?.import()
     }
 
     /// Check root and child references and reject cycles in the node graph.

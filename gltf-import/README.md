@@ -88,6 +88,8 @@ model tree. Memory imports have no directory to resolve external files.
 
 The loader checks required extensions before document validation. An
 unsupported required extension, including `MSFT_texture_dds`, fails import.
+For unsupported optional entries in `extensionsUsed`, the loader logs a
+warning through `tracing` and continues importing the model.
 Reading alternative texture references and decoding the selected GPU
 format are separate operations. KTX2 data can reach the renderer as bytes.
 

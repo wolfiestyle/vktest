@@ -30,6 +30,47 @@ fn reports_unrelated_viewless_accessors_when_draco_is_required() {
 }
 
 #[test]
+fn warns_only_for_unsupported_optional_extensions() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Logs(Mutex<Vec<u8>>);
+
+    impl std::io::Write for &Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let logs = Arc::new(Logs::default());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(Arc::clone(&logs))
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let model = br#"{
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_materials_volume", "KHR_texture_basisu", "MSFT_texture_dds", "EXT_meshopt_compression"]
+    }"#;
+    GltfData::from_memory(model).unwrap();
+
+    let bytes = logs.0.lock().unwrap();
+    let output = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(output.lines().count(), 1, "{output}");
+    assert!(output.contains("WARN"), "{output}");
+    assert!(output.contains("MSFT_texture_dds"), "{output}");
+    assert!(output.contains("EXT_meshopt_compression"), "{output}");
+    assert!(!output.contains("KHR_materials_volume"), "{output}");
+    assert!(!output.contains("KHR_texture_basisu"), "{output}");
+}
+
+#[test]
 fn lists_all_unsupported_required_extensions_in_one_error() {
     let model = br#"{
         "asset": {"version": "2.0"},
