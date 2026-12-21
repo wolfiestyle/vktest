@@ -155,6 +155,39 @@ Use `visible_lights()` and `mesh_visible(index)` to inspect default visibility
 before upload. For uploaded meshes, `SceneMesh::is_visible()` combines
 node visibility with the `enabled` override before LOD and frustum culling.
 
+### Compose instances at runtime
+
+Use `define_prefab(model, &[root])` to register a reusable subtree view.
+It also accepts multiple disjoint roots in selection order. Roots keep
+their local transforms and start without their former ancestors. The new
+`PrefabRef` reuses uploaded resources and appends to the model's prefab
+list. glTF import supplies the camera and light templates and required
+skin joints in `ModelData::prefab_resources`. Native authors can fill
+the template arrays by resource ID and specify node dependencies.
+
+```rust,no_run
+use glam::Affine3A;
+use vkengine::scene::{DetachMode, InstanceId, NodeRef, SceneRenderer};
+
+fn equip_and_drop(renderer: &mut SceneRenderer, hand: NodeRef, sword: InstanceId,
+                  light: InstanceId, grip: Affine3A) -> vkengine::VulkanResult<()> {
+    renderer.attach(sword, hand, grip)?;
+    renderer.attach(light, sword, Affine3A::IDENTITY)?;
+    // The light stays attached to the sword when it leaves the hand.
+    renderer.detach(sword, DetachMode::KeepWorld)
+}
+```
+
+`create_group(scene, transform)` creates an empty instance. Attachments
+inherit transforms, visibility and enablement from their target.
+Use `set_instance_visible` and `set_instance_enabled` for whole groups.
+`instance_transform` is local to the target. Read `instance_state(id)?.world`
+for the composed transform and `instance_parent` for the link.
+`DetachMode::KeepLocal` makes the existing local transform scene-relative.
+`remove_instance` recursively removes attached instances. To preserve
+direct children and their descendants in place, call
+`remove_instance_with_policy(id, RemovalPolicy::DetachChildren)`.
+
 ## Legacy model-owned scenes
 
 `upload_model` and `load_gltf` also create model-owned render scenes.

@@ -64,7 +64,7 @@ Detached alternatives inherit the high root's visibility and enablement
 so a distance switch cannot reveal a hidden object. Their transforms
 remain relative to the high root's parent.
 
-The [glTF adapter](../vkengine/src/gltf/lod.rs) expands node-based
+The [prefab builder](../vkengine/src/model/lod.rs) expands node-based
 `MSFT_lod` groups. Each level can replace an entire subtree, changing
 mesh counts, materials and blending. All levels are resident. A tiled
 terrain can switch tiles independently if each has its own group.

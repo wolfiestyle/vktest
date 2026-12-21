@@ -1,11 +1,11 @@
 //! Import and upload glTF models for the engine's mesh renderer.
 
+#[cfg(test)]
 mod lod;
-mod prefab;
 
 use crate::model::{
-    GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, MeshInstance, ModelData, SceneData, TextureBinding, TextureData,
-    TextureFormatSelection, TextureId, TextureImage, TextureMipSelection, TexturePixels, TextureSource, TextureUploadOptions,
+    GltfImageDiagnostics, GltfImageFailure, ImageId, MaterialDesc, ModelData, TextureBinding, TextureData, TextureFormatSelection,
+    TextureId, TextureImage, TextureMipSelection, TexturePixels, TextureSource, TextureUploadOptions,
 };
 use crate::scene::upload::upload_texture;
 use crate::scene::{ModelId, SceneModel, SceneRenderer};
@@ -104,8 +104,47 @@ impl ModelData {
         }
         let mut model = convert_materials_and_textures(gltf, policy)?;
         let bound = gltf.bound_hierarchy()?;
-        let groups = gltf.node_lods()?;
-        model.scenes = prefab::scenes(gltf, &bound, &groups)?;
+        use vktest_shared::hierarchy::{PrefabId, SourceNodeId};
+        let resources = &mut model.prefab_resources;
+        resources.cameras = gltf
+            .cameras
+            .iter()
+            .map(|c| Camera::from_gltf_transform(c, glam::Affine3A::IDENTITY))
+            .collect();
+        resources.lights = gltf
+            .lights
+            .iter()
+            .map(|l| LightData::from_gltf_transform(l, glam::Affine3A::IDENTITY))
+            .collect();
+        resources.groups = gltf
+            .node_lods()?
+            .into_iter()
+            .map(|g| crate::model::NodeLod {
+                root: g.root,
+                alternatives: g.alternatives,
+                coverage: g.coverage,
+            })
+            .collect();
+        let resolve = |i| {
+            bound
+                .hierarchy
+                .resolve(SourceNodeId(i))
+                .ok_or_else(|| VkError::invalid_argument("glTF skin", "node", "missing skin node"))
+        };
+        for node in gltf.document.nodes() {
+            if let Some(skin) = node.skin() {
+                let joints = skin
+                    .joints()
+                    .map(|joint| resolve(joint.index()))
+                    .collect::<VulkanResult<Vec<_>>>()?;
+                resources.dependencies.push((resolve(node.index())?, joints));
+            }
+        }
+        let names = |i: usize| gltf.meshes.get(i).map(|mesh| mesh.name.clone());
+        for index in 0..bound.hierarchy.prefab_count() {
+            let prefab = bound.hierarchy.prefab(PrefabId(index)).expect("in-range prefab");
+            model.scenes.push(resources.build(&bound, prefab, &names)?);
+        }
         model.default_scene = bound.hierarchy.default_prefab().map(|id| id.0);
         model.hierarchy = Some(std::sync::Arc::new(bound));
         Ok(model)

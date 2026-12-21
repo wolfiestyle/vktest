@@ -1,9 +1,9 @@
 # Documents, prefabs and runtime scenes
 
-**Status — phases 1 through 4 implemented.** The [glTF adapter](../vkengine/src/gltf/prefab.rs)
+**Status — phases 1 through 5 implemented.** The [prefab builder](../vkengine/src/model/prefab.rs)
 derives flat scenes from native prefab views. [Runtime worlds](../vkengine/src/scene/runtime.rs)
-own instances independently of uploaded models and support node edits.
-Attachments and playback remain proposals. See [Engine architecture](architecture.md)
+own instances independently of uploaded models and support node edits and
+attachments. Animation playback remains planned. See [Engine architecture](architecture.md)
 and the [incremental plan](#incremental-plan) for the migration.
 
 Keep the authored hierarchy in an immutable document. A **prefab** is a
@@ -204,7 +204,7 @@ pose for unchanged instances is a possible later optimization.
 | Disable | Suppress the authored subtree and its attachments through an independent application override. Preserve identity and state for reactivation |
 | Attach | Make the instance transform relative to the target. Reject cycles, stale targets and cross-scene links |
 | Detach | Explicitly preserve either world or local transform |
-| Remove | Destroy a runtime instance. Proposed default is recursive removal of attachments, with an explicit option to detach children in world space |
+| Remove | Destroy a runtime instance. The default is recursive removal of attachments, with an explicit option to detach children in world space |
 
 Keep [KHR_node_visibility](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_node_visibility/README.md)
 separate from application enablement, viewer mesh overrides, LOD and
@@ -271,7 +271,7 @@ Replace the flattening loop in [the engine adapter](../vkengine/src/gltf.rs)
 with a default-pose evaluator joining typed bindings to node transforms
 and feeding existing `SceneData`. Preserve
 camera order, lights, mesh sharing, transparent tie order and LOD group
-indices. Detached [LOD alternatives](../vkengine/src/gltf/lod.rs)
+indices. Detached [LOD alternatives](../vkengine/src/model/lod.rs)
 inherit the high-detail root's parent transform as siblings.
 
 **Verify** old and new flat outputs on the same fixtures, including a
@@ -304,8 +304,8 @@ instantiated and teardown with GPU work in flight.
 
 ### 4. Enable node edits and inherited visibility
 
-The [node API](../vkengine/src/scene/nodes.rs) stages edits to a single
-instance and updates its flat records immediately. It scans the instance
+The [node API](../vkengine/src/scene/nodes.rs) stages instance edits
+and updates flat records immediately. It scans the instance
 in parent-first order and skips evaluation where local and inherited
 inputs are unchanged. A failed transform leaves the prior pose intact.
 Detached LOD levels inherit their high root's visibility and enablement,
@@ -320,9 +320,17 @@ to confirm that moving only the camera causes no hierarchy work.
 
 ### 5. Compose instances dynamically
 
-Expose application-defined subtree views, empty grouping roots, attachment,
-detachment and removal policies. Validate external dependencies and
-propagate changes in attachment order.
+`define_prefab` registers a view of one or more disjoint roots on a
+live model. Authored indices stay stable. The builder resolves detached
+LOD alternatives and checks required joint membership. Skin deformation
+is separate work.
+
+[Runtime links](../vkengine/src/scene/attachment.rs) connect an instance
+to another instance's implicit root or an authored node. Each instance
+tracks its parent target and direct children. Changes propagate in
+parent-first order only when the target's world transform or inherited
+flags change. All affected poses and views must validate before publishing
+any changes. The renderer continues to consume flat arrays.
 
 **Verify** a moving hand holding a sword with an attached light, both
 detach modes, disabled parents, nested removal, cycle rejection and a

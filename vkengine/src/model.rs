@@ -8,7 +8,15 @@
 //! Asset IDs are indices into their own model package. A scene can reference a
 //! mesh any number of times. IDs from different packages have independent scope.
 
+#[cfg(feature = "scene")]
+mod lod;
+#[cfg(feature = "scene")]
+mod prefab;
 mod validate;
+#[cfg(feature = "gltf")]
+pub(crate) use prefab::NodeLod;
+#[cfg(feature = "scene")]
+pub use prefab::PrefabResources;
 
 use crate::{Camera, LightData, MeshAlphaMode, MeshShading, SamplerOptions, TextureOptions};
 use ash::vk;
@@ -30,6 +38,9 @@ pub struct ImageId(pub usize);
 pub struct ModelData {
     /// Shared authored topology, when available. Flat native scenes can omit it.
     pub hierarchy: Option<std::sync::Arc<vktest_shared::bindings::BoundHierarchy>>,
+    /// Templates and dependency metadata used when selecting additional roots.
+    #[cfg(feature = "scene")]
+    pub prefab_resources: PrefabResources,
     pub meshes: Vec<MeshData>,
     pub materials: Vec<MaterialDesc>,
     /// Image payloads shared by texture entries in this model.

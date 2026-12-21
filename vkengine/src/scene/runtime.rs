@@ -29,6 +29,7 @@ pub(super) struct PrefabAsset {
     pub scene: SceneData,
     pub hierarchy: Option<Arc<BoundHierarchy>>,
     pub index: usize,
+    pub roots: Option<Vec<NodeId>>,
 }
 
 pub(super) struct PrefabInstance {
@@ -133,6 +134,31 @@ impl SceneRenderer {
         self.upload_package(data, uploads, false)
     }
 
+    /// Register an ordered view of disjoint document subtrees without uploading assets again.
+    /// Each root keeps its own local transform and drops its former ancestors.
+    pub fn define_prefab(&mut self, model: ModelId, roots: &[NodeId]) -> VulkanResult<PrefabRef> {
+        let package = self.model(model)?;
+        let hierarchy = package
+            .hierarchy
+            .as_ref()
+            .ok_or_else(|| VkError::invalid_argument("define prefab", "model", "missing hierarchy"))?;
+        if roots.is_empty() {
+            return Err(VkError::invalid_argument("define prefab", "roots", "select at least one node"));
+        }
+        let view = hierarchy.hierarchy.select(roots)?;
+        let names = |i: usize| package.assets.meshes.get(i).map(|mesh| mesh.name.clone());
+        let scene = package.resources.build(hierarchy, view, &names)?;
+        let index = package.prefabs.len();
+        let asset = Arc::new(PrefabAsset {
+            scene,
+            hierarchy: Some(hierarchy.clone()),
+            index,
+            roots: Some(roots.to_vec()),
+        });
+        self.models.get_mut(&model.index).expect("validated model").prefabs.push(asset);
+        Ok(PrefabRef { model, index })
+    }
+
     pub fn prefab_count(&self, model: ModelId) -> VulkanResult<usize> {
         Ok(self.model(model)?.prefabs.len())
     }
@@ -186,19 +212,22 @@ impl SceneRenderer {
     /// The retained authored view, if the instance originated from a hierarchy.
     pub fn instance_prefab(&self, instance: InstanceId) -> VulkanResult<Option<Prefab<'_>>> {
         let entry = self.world(instance.scene)?.placements.get(instance.id)?;
-        Ok(entry
-            .prefab
-            .as_ref()
-            .and_then(|p| p.asset.hierarchy.as_ref()?.hierarchy.prefab(PrefabId(p.asset.index))))
+        Ok(entry.prefab.as_ref().and_then(|p| {
+            let hierarchy = &p.asset.hierarchy.as_ref()?.hierarchy;
+            match &p.asset.roots {
+                Some(roots) => hierarchy.select(roots).ok(),
+                None => hierarchy.prefab(PrefabId(p.asset.index)),
+            }
+        }))
     }
 
     pub fn set_instance_transform(&mut self, instance: InstanceId, transform: Affine3A) -> VulkanResult<()> {
         self.set_placement_transform(instance, transform)
     }
 
-    /// Root transform of an instance in a runtime scene.
+    /// Local transform relative to the attachment target or the scene.
     pub fn instance_transform(&self, instance: InstanceId) -> VulkanResult<Affine3A> {
-        Ok(self.world(instance.scene)?.placements.get(instance.id)?.transform)
+        Ok(self.instance_state(instance)?.local.to_affine())
     }
 
     pub fn remove_instance(&mut self, instance: InstanceId) -> VulkanResult<()> {

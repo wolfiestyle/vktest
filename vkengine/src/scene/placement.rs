@@ -11,7 +11,11 @@ pub(super) struct Placements {
 
 pub(super) struct Placement {
     pub(super) prefab: Option<PrefabInstance>,
-    pub(super) transform: Affine3A,
+    pub(super) root: super::NodeState,
+    pub(super) parent: Option<super::Attachment>,
+    pub(super) children: Vec<u64>,
+    // Legacy scene copies have no pose to reconstruct authored visibility.
+    pub(super) source_visibility: Option<Vec<bool>>,
     id: u64,
     start: usize,
     local_transforms: Vec<Affine3A>,
@@ -39,18 +43,14 @@ impl Placements {
     pub(super) fn append(
         &mut self, start: usize, local_transforms: Vec<Affine3A>, transform: Affine3A, prefab: Option<PrefabInstance>,
     ) -> VulkanResult<u64> {
-        if prefab.is_none() && local_transforms.is_empty() {
-            return Err(VkError::invalid_argument(
-                "scene placement",
-                "local_transforms",
-                "placement needs at least one mesh instance",
-            ));
-        }
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(VkError::PlacementIdsExhausted)?;
         self.entries.push(Placement {
             prefab,
-            transform,
+            root: super::NodeState::root(transform),
+            parent: None,
+            children: Vec::new(),
+            source_visibility: None,
             id,
             start,
             local_transforms,
@@ -88,6 +88,9 @@ impl Placements {
     pub(super) fn remove(&mut self, id: u64) -> VulkanResult<Range<usize>> {
         let index = self.index(id)?;
         let removed = self.entries.remove(index);
+        if let Some(parent) = removed.parent {
+            self.get_mut(parent.instance().id)?.children.retain(|&child| child != id);
+        }
         let range = removed.range();
         for placement in &mut self.entries[index..] {
             placement.start -= range.len();

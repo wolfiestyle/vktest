@@ -4,6 +4,7 @@ mod bake;
 pub(crate) mod basis_texture;
 pub(crate) mod bindless;
 pub use bake::{EnvironmentBake, PendingEnvironment};
+mod attachment;
 mod cluster;
 mod culling;
 mod detail;
@@ -11,6 +12,7 @@ mod environment;
 mod frustum;
 pub(crate) mod material;
 mod mesh;
+pub use attachment::{Attachment, DetachMode, RemovalPolicy};
 mod nodes;
 pub use nodes::{NodeRef, NodeState};
 pub use vktest_shared::hierarchy::{LocalTransform, NodeId};
@@ -246,6 +248,8 @@ pub struct SceneMeshMut<'a> {
 }
 
 struct RegisteredModel {
+    hierarchy: Option<Arc<vktest_shared::bindings::BoundHierarchy>>,
+    resources: crate::model::PrefabResources,
     prefabs: Vec<Arc<runtime::PrefabAsset>>,
     rendered: SceneModel,
     assets: ModelAssets,
@@ -472,6 +476,8 @@ impl SceneRenderer {
         let placements = (0..rendered.scenes.len()).map(|_| Placements::default()).collect();
         let opaque_scenes = (0..rendered.scenes.len()).map(|_| None).collect();
         Ok(self.register_model(RegisteredModel {
+            hierarchy: data.hierarchy.clone(),
+            resources: data.prefab_resources.clone(),
             prefabs: data
                 .scenes
                 .iter()
@@ -480,6 +486,7 @@ impl SceneRenderer {
                     Arc::new(runtime::PrefabAsset {
                         scene: scene.clone(),
                         hierarchy: data.hierarchy.clone(),
+                        roots: None,
                         index,
                     })
                 })
@@ -612,42 +619,28 @@ impl SceneRenderer {
     /// Move the whole placement relative to the transforms saved when it was created.
     pub fn set_placement_transform(&mut self, placement: PlacementId, transform: Affine3A) -> VulkanResult<()> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
-        if placements
-            .get(placement.id)?
-            .prefab
-            .as_ref()
-            .is_some_and(|p| p.asset.scene.node_bindings.is_some())
-        {
-            return nodes::update(scene, placements, opaque, placement.id, nodes::Edit::Root(transform));
-        }
-        let placement = placements.get_mut(placement.id)?;
-        let transforms = placement.transforms(transform)?;
-        if let Some(prefab) = &placement.prefab {
-            let (cameras, lights) = prefab.asset.transformed(transform)?;
-            scene.cameras[prefab.cameras()].copy_from_slice(&cameras);
-            scene.lights[prefab.lights()].copy_from_slice(&lights);
-        }
-        for (mesh, world) in scene.meshes[placement.range()].iter_mut().zip(transforms) {
-            mesh.renderer.model = world;
-        }
-        placement.transform = transform;
-        if let Some(opaque) = opaque {
-            opaque.check_instances = true;
-        }
-        Ok(())
+        nodes::update(scene, placements, opaque, placement.id, nodes::Edit::Root(transform))
     }
 
-    /// Remove the placed instances. The source package remains available for future placements.
+    /// Recursively remove the placement and attached instances. Source assets remain available.
     pub fn remove_placement(&mut self, placement: PlacementId) -> VulkanResult<()> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
-        if let Some(prefab) = &placements.get(placement.id)?.prefab {
-            scene.cameras.drain(prefab.cameras());
-            scene.lights.drain(prefab.lights());
+        let mut ids = vec![placement.id];
+        let mut i = 0;
+        while i < ids.len() {
+            ids.extend_from_slice(&placements.get(ids[i])?.children);
+            i += 1;
         }
-        let range = placements.remove(placement.id)?;
-        detail::remove_groups(&mut scene.lod_groups, range.clone());
-        // Instance renderers wait for GPU work using their command buffers before dropping.
-        drop(scene.meshes.drain(range));
+        for id in ids.into_iter().rev() {
+            if let Some(prefab) = &placements.get(id)?.prefab {
+                scene.cameras.drain(prefab.cameras());
+                scene.lights.drain(prefab.lights());
+            }
+            let range = placements.remove(id)?;
+            detail::remove_groups(&mut scene.lod_groups, range.clone());
+            // Instance renderers wait for GPU work using their command buffers before dropping.
+            drop(scene.meshes.drain(range));
+        }
         *opaque = None;
         Ok(())
     }
@@ -657,7 +650,17 @@ impl SceneRenderer {
         mut groups: Vec<crate::model::LodGroup>,
     ) -> VulkanResult<PlacementId> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(destination)?;
+        if local_transforms.is_empty() {
+            return Err(VkError::invalid_argument(
+                "scene placement",
+                "local_transforms",
+                "placement needs at least one mesh instance",
+            ));
+        }
         let id = placements.append(scene.meshes.len(), local_transforms, transform, None)?;
+        if meshes.iter().any(|mesh| !mesh.node_visible) {
+            placements.get_mut(id)?.source_visibility = Some(meshes.iter().map(|mesh| mesh.node_visible).collect());
+        }
         detail::offset_groups(&mut groups, scene.meshes.len());
         scene.lod_groups.extend(groups);
         scene.meshes.extend(meshes);

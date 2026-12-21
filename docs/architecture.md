@@ -49,7 +49,7 @@ flowchart TD
    between uploads. A large individual upload can still occupy a frame.
 3. **Build the package.** [ModelData](../vkengine/src/model.rs) describes
    geometry, materials, textures and scenes with package-local IDs. The
-   [glTF adapter](../vkengine/src/gltf/prefab.rs) evaluates each native
+   [prefab builder](../vkengine/src/model/prefab.rs) evaluates each native
    prefab's default pose from local transforms, then emits the existing
    flat mesh, camera and light lists in breadth-first order. Detached
    LOD alternatives inherit the selected high root's parent transform.
@@ -62,8 +62,10 @@ flowchart TD
    for each authored prefab. An `InstanceId` identifies one occurrence
    within a world. [Placement code](../vkengine/src/scene/placement.rs)
    tracks mesh, camera and light ranges as objects move or disappear.
-   [Node edits](../vkengine/src/scene/nodes.rs) update the instance pose
-   and refresh these ranges before returning. Camera movement alone
+   Applications can select additional roots with `define_prefab` and
+   [attach instances](../vkengine/src/scene/attachment.rs) within a world.
+   [Node edits](../vkengine/src/scene/nodes.rs) validate affected poses
+   in attachment order and refresh these ranges before returning. Camera movement alone
    does not evaluate the hierarchy.
    Legacy model-owned scenes and mesh-only placements remain available.
 5. **Prepare a view.** On first render the scene builds its opaque draw

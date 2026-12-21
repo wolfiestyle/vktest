@@ -40,6 +40,26 @@ fn independent_worlds_retain_prefabs_after_unload() -> Result<(), Box<dyn std::e
     )?)?;
     let model = renderer.upload_prefabs(&data)?;
     let other = renderer.upload_model(&data)?;
+    let hidden = ModelData::try_from(GltfData::from_memory(
+        br#"{
+        "asset":{"version":"2.0"},
+        "extensionsUsed":["KHR_node_visibility"],
+        "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "nodes":[{"mesh":0,"extensions":{"KHR_node_visibility":{"visible":false}}}],
+        "scenes":[{"nodes":[0]}]
+    }"#,
+    )?)?;
+    let hidden = renderer.upload_model(&hidden)?;
+    let copy = renderer.place_scene(a, renderer.default_scene(hidden)?, Affine3A::IDENTITY)?;
+    renderer.set_instance_transform(copy, Affine3A::from_translation(Vec3::X))?;
+    renderer.set_instance_visible(copy, false)?;
+    renderer.set_instance_visible(copy, true)?;
+    assert!(!renderer.scene(a)?.meshes[0].is_visible());
+    renderer.remove_instance(copy)?;
+    renderer.unload_models(&[hidden])?;
     drop(data);
     let template = renderer.default_prefab(model)?;
     assert_eq!(template.index(), 1);
@@ -124,7 +144,89 @@ fn independent_worlds_retain_prefabs_after_unload() -> Result<(), Box<dyn std::e
     renderer.remove_instance(first)?;
     assert!(renderer.node_state(parent).is_err());
     assert!(renderer.remove_instance(first).is_err());
+    use vkengine::scene::{Attachment, DetachMode, RemovalPolicy};
+    let world = renderer.create_scene();
+    let identity = Affine3A::IDENTITY;
+    let x = |amount| Affine3A::from_translation(Vec3::X * amount);
+    assert!(renderer.define_prefab(model, &[NodeId(0), NodeId(1)]).is_err());
+    assert!(renderer.define_prefab(model, &[NodeId(42)]).is_err());
+    let lamp = renderer.define_prefab(model, &[NodeId(1)])?;
+    assert_eq!(lamp.index(), 2);
+    // Create children first so updating the parent must handle earlier view ranges.
+    let torch = renderer.instantiate(world, lamp, identity)?;
+    let sword = renderer.place_mesh(world, model, MeshId(0), identity)?;
+    let actor = renderer.instantiate(world, template, identity)?;
+    let group = renderer.create_group(world, x(2.))?;
+    let hand = NodeRef {
+        instance: actor,
+        node: NodeId(0),
+    };
+    renderer.attach(actor, group, x(1.))?;
+    renderer.attach(sword, hand, x(4.))?;
+    renderer.attach(torch, sword, x(5.))?;
+    assert_eq!(renderer.instance_parent(sword)?, Some(Attachment::Node(hand)));
+    assert_eq!(renderer.instance_prefab(torch)?.unwrap().roots(), &[NodeId(1)]);
+    assert_eq!(renderer.scene(world)?.lights[0].pos, Vec3::new(12., 0., -2.));
+    assert!(renderer.attach(group, torch, identity).is_err());
+    assert!(renderer.attach(actor, hand, identity).is_err());
+    assert!(renderer.attach(torch, second, identity).is_err());
+    assert!(
+        renderer
+            .attach(
+                torch,
+                NodeRef {
+                    instance: sword,
+                    node: NodeId(0)
+                },
+                identity
+            )
+            .is_err()
+    );
+    renderer.set_node_transform(hand, LocalTransform::Matrix(x(6.)))?;
+    assert_eq!(renderer.scene(world)?.lights[0].pos, Vec3::new(18., 0., 1.));
+    assert_eq!(renderer.scene(world)?.meshes[0].renderer.model, x(13.));
+    assert!(renderer.set_instance_transform(sword, Affine3A::from_scale(Vec3::ZERO)).is_err());
+    assert_eq!(renderer.instance_state(sword)?.world, x(13.));
+    assert_eq!(renderer.scene(world)?.lights[0].pos.x, 18.);
+    renderer.set_node_visible(hand, false)?;
+    assert!(renderer.scene(world)?.lights.is_empty());
+    assert_eq!(renderer.scene(world)?.cameras.len(), 2);
+    assert!(!renderer.scene(world)?.meshes[0].is_visible());
+    renderer.set_node_enabled(hand, false)?;
+    renderer.set_node_visible(hand, true)?;
+    assert!(renderer.scene(world)?.cameras.is_empty());
+    // Replacement beside the disabled original.
+    renderer.attach(sword, actor, x(4.))?;
+    assert!(renderer.scene(world)?.meshes[0].is_visible());
+    assert!(!renderer.scene(world)?.meshes[1].is_visible());
+    assert_eq!(renderer.scene(world)?.lights[0].pos.x, 12.);
+    renderer.set_instance_enabled(group, false)?;
+    assert!(renderer.scene(world)?.cameras.is_empty());
+    renderer.set_instance_enabled(group, true)?;
+    renderer.set_instance_visible(group, false)?;
+    assert!(renderer.scene(world)?.lights.is_empty());
+    renderer.set_instance_visible(group, true)?;
+    renderer.detach(sword, DetachMode::KeepWorld)?;
+    assert_eq!(renderer.instance_transform(sword)?, x(7.));
+    renderer.attach(sword, actor, x(4.))?;
+    renderer.detach(sword, DetachMode::KeepLocal)?;
+    assert_eq!(renderer.instance_state(sword)?.world, x(4.));
+    renderer.attach(sword, actor, x(4.))?;
+    renderer.remove_instance_with_policy(actor, RemovalPolicy::DetachChildren)?;
+    assert_eq!(renderer.instance_parent(sword)?, None);
+    assert_eq!(renderer.instance_state(sword)?.world, x(7.));
+    assert_eq!(renderer.instance_state(torch)?.world, x(12.));
+    assert!(renderer.attach(sword, hand, identity).is_err());
+    renderer.attach(sword, group, Affine3A::from_translation(Vec3::new(-2., 0., -3.)))?;
     renderer.unload_models(&[model])?;
+    assert_eq!(renderer.instance_prefab(torch)?.unwrap().roots(), &[NodeId(1)]);
+    assert_eq!(draw(&mut renderer, world)?, FrameOutcome::Presented);
+    renderer.remove_instance(group)?;
+    assert_eq!(renderer.instances(world)?.count(), 0);
+    assert!(renderer.scene(world)?.meshes.is_empty());
+    assert!(renderer.scene(world)?.lights.is_empty());
+    assert!(renderer.scene(world)?.cameras.is_empty());
+    renderer.destroy_scene(world)?;
     assert!(renderer.instantiate(a, template, Affine3A::IDENTITY).is_err());
     assert_eq!(renderer.instance_prefab(second)?.unwrap().name, Some("Triangle"));
     let light = NodeRef {
