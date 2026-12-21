@@ -28,6 +28,8 @@ pub struct ImageId(pub usize);
 
 #[derive(Debug, Default)]
 pub struct ModelData {
+    /// Shared authored topology, when available. Flat native scenes can omit it.
+    pub hierarchy: Option<std::sync::Arc<vktest_shared::bindings::BoundHierarchy>>,
     pub meshes: Vec<MeshData>,
     pub materials: Vec<MaterialDesc>,
     /// Image payloads shared by texture entries in this model.
@@ -54,7 +56,7 @@ pub enum GltfImagePolicy {
     Strict,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SceneData {
     pub name: Option<String>,
     pub instances: Vec<MeshInstance>,

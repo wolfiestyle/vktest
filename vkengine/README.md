@@ -99,7 +99,45 @@ loop](examples/native_scene.rs) shows when to request a redraw. A call to
 - Use `load_environment` for an HDR file, `create_procedural_environment`
   for a generated sky or `create_uniform_environment` for a solid color.
 
-## Place and remove instances
+## Runtime scenes and prefabs
+
+Use `create_scene()` to start an empty world. Upload a package once and
+instantiate its prefabs in any number of worlds. The
+[native scene example](examples/native_scene.rs) uses this path.
+
+```rust
+use glam::Affine3A;
+use vkengine::model::ModelData;
+use vkengine::scene::{SceneId, SceneRenderer};
+use vkengine::VulkanResult;
+
+fn make_world(renderer: &mut SceneRenderer, data: &ModelData) -> VulkanResult<SceneId> {
+    let model = renderer.upload_prefabs(data)?;
+    let prefab = renderer.default_prefab(model)?;
+    let world = renderer.create_scene();
+    renderer.instantiate(world, prefab, Affine3A::IDENTITY)?;
+    renderer.unload_models(&[model])?;
+    Ok(world)
+}
+```
+
+Use `prefab_count(model)` and `prefab(model, index)` for explicit selection.
+`default_prefab` falls back to the first prefab. Packages without scenes
+can still supply individual meshes through `place_mesh`. Each prefab
+instance includes its mesh occurrences, LOD groups, cameras and lights.
+The application chooses which camera and lights to pass to each frame.
+
+Keep the returned `InstanceId` for `set_instance_transform` and
+`remove_instance`. Movement uses the original local values each time.
+`instance_prefab` exposes the retained hierarchy view when available.
+Unloading a model prevents new instantiations and leaves live instances
+intact. Use `destroy_scene` or `destroy_scenes` for runtime worlds.
+Destruction and model unload currently wait for GPU completion.
+
+## Legacy model-owned scenes
+
+`upload_model` and `load_gltf` also create model-owned render scenes.
+`upload_prefabs` skips those copies. Both paths provide prefab definitions.
 
 Use `scene_id(model, index)` to select a specific scene. Call
 `place_scene(destination, source, transform)` for a group, or

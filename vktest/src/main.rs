@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use vkengine::gltf::GltfImagePolicy;
-use vkengine::model::{ModelData, SceneData};
+use vkengine::model::ModelData;
 use vkengine::scene::{EnvironmentId, EnvironmentOptions, Frame, FrameOutcome, ModelId, ModelUploads, SceneId, SceneRenderer};
 use vkengine::{Camera, ProceduralSky, VkError, VulkanResult};
 use winit::dpi::PhysicalSize;
@@ -147,14 +147,10 @@ fn initialize_renderer<'a>(
         }
     }
     renderer.set_settings(settings)?;
-    let empty = renderer.upload_model(&ModelData {
-        scenes: vec![SceneData::default()],
-        ..ModelData::default()
-    })?;
-    let mut model = None;
-    let mut cur_scene = renderer.default_scene(empty)?;
+    let mut cur_scene = renderer.create_scene();
+    let mut worlds = vec![cur_scene];
     let mut startup_scene = cur_scene;
-    let mut scene_models = vec![empty];
+    let mut scene_models = Vec::new();
     let mut camera = renderer.initial_camera(cur_scene)?;
     camera.set_rotation(0.0, 0.0, 0.0);
     if args.model.is_none() && placements.is_empty() {
@@ -313,12 +309,17 @@ fn initialize_renderer<'a>(
                 let mut new_view = None;
                 let result: Result<(), Box<dyn Error>> = match (source, decoded) {
                     (AssetSource::Placement(translation), Ok(ReadyAsset::Model(data))) => (|| {
-                        let placed = renderer.upload_model_with_textures(&data, uploads)?;
-                        let scene = renderer.default_scene(placed)?;
-                        renderer.place_scene(startup_scene, scene, Affine3A::from_translation(translation))?;
+                        let placed = renderer.upload_prefabs_with_textures(&data, uploads)?;
+                        let result = renderer
+                            .default_prefab(placed)
+                            .and_then(|prefab| renderer.instantiate(startup_scene, prefab, Affine3A::from_translation(translation)));
+                        if let Err(err) = result {
+                            renderer.unload_models(&[placed])?;
+                            return Err(err.into());
+                        }
                         scene_models.push(placed);
                         if cur_scene == startup_scene {
-                            new_view = Some(startup_camera(&renderer, startup_scene, args, model.is_none())?);
+                            new_view = Some(startup_camera(&renderer, startup_scene, args)?);
                         }
                         Ok(())
                     })(),
@@ -327,18 +328,19 @@ fn initialize_renderer<'a>(
                         let startup = source.is_startup().then_some(args);
                         match upload_loaded_model(&mut renderer, &data, uploads, startup) {
                             Ok(loaded) => {
-                                if let Err(err) = renderer.unload_models(&scene_models) {
+                                if let Err(err) = renderer
+                                    .destroy_scenes(&worlds)
+                                    .and_then(|()| renderer.unload_models(&scene_models))
+                                {
                                     *error = Some(err.into());
                                     elwt.exit();
                                     return;
                                 }
                                 scene_models.clear();
                                 scene_models.push(loaded.model);
-                                model = Some(loaded.model);
+                                worlds = loaded.worlds;
                                 cur_scene = loaded.scene;
-                                if source.is_startup() {
-                                    startup_scene = cur_scene;
-                                }
+                                startup_scene = cur_scene;
                                 new_view = Some((loaded.camera, loaded.camera_index));
                                 if environment.is_none() && !source.is_startup() {
                                     environment = create_default_environment(&mut renderer, environment_options, args.solid_background);
@@ -421,7 +423,8 @@ fn initialize_renderer<'a>(
                 &window,
                 GuiFrame {
                     renderer: &mut renderer,
-                    model,
+                    worlds: &worlds,
+                    has_model: !scene_models.is_empty(),
                     cur_scene: &mut cur_scene,
                     settings: &mut settings,
                     preferences: &mut edited_preferences,
@@ -465,6 +468,7 @@ fn initialize_renderer<'a>(
 
 struct LoadedModel {
     model: ModelId,
+    worlds: Vec<SceneId>,
     scene: SceneId,
     camera: Camera,
     camera_index: usize,
@@ -473,27 +477,47 @@ struct LoadedModel {
 fn upload_loaded_model(
     renderer: &mut SceneRenderer, data: &ModelData, uploads: ModelUploads, startup: Option<&Arguments>,
 ) -> VulkanResult<LoadedModel> {
-    let model = renderer.upload_model_with_textures(data, uploads)?;
-    let scene = match startup.and_then(|args| args.scene) {
-        Some(index) => renderer.scene_id(model, index)?,
-        None => renderer.default_scene(model)?,
-    };
-    let (camera, camera_index) = match startup {
-        Some(args) => startup_camera(renderer, scene, args, false)?,
-        None => (renderer.initial_camera(scene)?, 0),
+    let model = renderer.upload_prefabs_with_textures(data, uploads)?;
+    let mut worlds = Vec::with_capacity(data.scenes.len());
+    // Build the replacement completely before retiring the current worlds.
+    let result = (|| -> VulkanResult<_> {
+        let selected = match startup.and_then(|args| args.scene) {
+            Some(index) => renderer.prefab(model, index)?,
+            None => renderer.default_prefab(model)?,
+        };
+        for index in 0..data.scenes.len() {
+            let scene = renderer.create_scene();
+            worlds.push(scene);
+            renderer.instantiate(scene, renderer.prefab(model, index)?, Affine3A::IDENTITY)?;
+        }
+        let scene = worlds[selected.index()];
+        let view = match startup {
+            Some(args) => startup_camera(renderer, scene, args)?,
+            None => (renderer.initial_camera(scene)?, 0),
+        };
+        Ok((scene, view))
+    })();
+    let (scene, (camera, camera_index)) = match result {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            renderer.destroy_scenes(&worlds)?;
+            renderer.unload_models(&[model])?;
+            return Err(err);
+        }
     };
     Ok(LoadedModel {
         model,
+        worlds,
         scene,
         camera,
         camera_index,
     })
 }
 
-fn startup_camera(renderer: &SceneRenderer, scene: SceneId, args: &Arguments, empty_root: bool) -> VulkanResult<(Camera, usize)> {
+fn startup_camera(renderer: &SceneRenderer, scene: SceneId, args: &Arguments) -> VulkanResult<(Camera, usize)> {
     let scene_data = renderer.scene(scene)?;
     let index = args.camera.map_or(0, |number| (number - 1) as usize);
-    let mut camera = if args.camera.is_some() {
+    let camera = if args.camera.is_some() {
         scene_data.cameras.get(index).copied().ok_or(VkError::invalid_argument(
             "camera selection",
             "--camera",
@@ -502,9 +526,6 @@ fn startup_camera(renderer: &SceneRenderer, scene: SceneId, args: &Arguments, em
     } else {
         renderer.initial_camera(scene)?
     };
-    if empty_root && scene_data.meshes.is_empty() {
-        camera.set_rotation(0.0, 0.0, 0.0);
-    }
     Ok((args.configure_camera(camera)?, index))
 }
 

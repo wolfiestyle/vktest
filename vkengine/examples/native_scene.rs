@@ -64,20 +64,6 @@ fn triangle_asset() -> ModelData {
     }
 }
 
-fn root_scene() -> ModelData {
-    ModelData {
-        scenes: vec![SceneData {
-            cameras: vec![Camera {
-                position: Vec3::new(0.0, 0.0, 3.0),
-                ..Camera::default()
-            }],
-            ..SceneData::default()
-        }],
-        default_scene: Some(0),
-        ..ModelData::default()
-    }
-}
-
 fn second_transform(raised: bool) -> Affine3A {
     Affine3A::from_scale_rotation_translation(
         Vec3::splat(0.85),
@@ -106,14 +92,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         event_loop.create_window(Window::default_attributes().with_title("vkengine native scene (Space: move, Delete: toggle)"))?;
     let window = std::sync::Arc::new(window);
     let mut renderer = SceneRenderer::new(window.clone(), "vkengine native scene", Default::default())?;
-    let root = renderer.upload_model(&root_scene())?;
-    let scene = renderer.default_scene(root)?;
-    let camera = renderer.initial_camera(scene)?;
-    let asset = renderer.upload_model(&triangle_asset())?;
-    let template = renderer.default_scene(asset)?;
+    let scene = renderer.create_scene();
+    let camera = Camera {
+        position: Vec3::new(0.0, 0.0, 3.0),
+        ..Camera::default()
+    };
+    let asset = renderer.upload_prefabs(&triangle_asset())?;
+    let template = renderer.default_prefab(asset)?;
     renderer.place_mesh(scene, asset, MeshId(0), Affine3A::from_translation(Vec3::new(-0.6, 0.0, 0.0)))?;
     let mut raised = false;
-    let mut second = Some(renderer.place_scene(scene, template, second_transform(raised))?);
+    let mut second = Some(renderer.instantiate(scene, template, second_transform(raised))?);
 
     let mut render_error = None;
     let mut last_counts = None;
@@ -147,11 +135,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             let result = match (key, second) {
                 (KeyCode::Space, Some(id)) => {
                     raised = !raised;
-                    renderer.set_placement_transform(id, second_transform(raised))
+                    renderer.set_instance_transform(id, second_transform(raised))
                 }
-                (KeyCode::Delete, Some(id)) => renderer.remove_placement(id).map(|()| second = None),
+                (KeyCode::Delete, Some(id)) => renderer.remove_instance(id).map(|()| second = None),
                 (KeyCode::Delete, None) => renderer
-                    .place_scene(scene, template, second_transform(raised))
+                    .instantiate(scene, template, second_transform(raised))
                     .map(|id| second = Some(id)),
                 _ => return,
             };

@@ -5,6 +5,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ModelError {
+    #[error("authored prefab count does not match the number of flat scenes")]
+    PrefabCount,
     #[error("scene {scene} has an invalid LOD group {group}")]
     LodGroup { scene: usize, group: usize },
     #[error("default scene index {0} is out of range")]
@@ -38,6 +40,13 @@ pub enum ModelError {
 impl ModelData {
     /// Check package references and CPU-side geometry and texture data before upload.
     pub fn validate(&self) -> Result<(), ModelError> {
+        if self
+            .hierarchy
+            .as_ref()
+            .is_some_and(|bound| bound.hierarchy.prefab_count() != self.scenes.len())
+        {
+            return Err(ModelError::PrefabCount);
+        }
         if let Some(index) = self.default_scene.filter(|&index| index >= self.scenes.len()) {
             return Err(ModelError::DefaultScene(index));
         }

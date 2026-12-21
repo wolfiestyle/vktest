@@ -2,8 +2,8 @@
 
 ## Rendering
 
-- [ ] Separate runtime scene ownership from uploaded assets and support
-  mutable prefab instances. Continue with phase 3 of the
+- [ ] Add per-instance node edits and inherited visibility, including
+  `KHR_node_visibility`. Continue with phase 4 of the
   [incremental plan](docs/prefabs.md#incremental-plan).
 - [ ] Add shadow maps for punctual lights. Cache each light's map and
   invalidate it when the light or a relevant caster changes. Consider

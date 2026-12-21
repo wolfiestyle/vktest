@@ -107,6 +107,7 @@ impl ModelData {
         let groups = gltf.node_lods()?;
         model.scenes = prefab::scenes(gltf, &bound, &groups)?;
         model.default_scene = bound.hierarchy.default_prefab().map(|id| id.0);
+        model.hierarchy = Some(std::sync::Arc::new(bound));
         Ok(model)
     }
 }

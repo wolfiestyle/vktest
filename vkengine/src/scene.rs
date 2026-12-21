@@ -13,6 +13,8 @@ pub(crate) mod material;
 mod mesh;
 mod placement;
 mod probes;
+mod runtime;
+pub use runtime::PrefabRef;
 mod sorting;
 pub(crate) mod upload;
 pub use upload::ModelUploads;
@@ -60,22 +62,27 @@ pub struct ModelId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SceneId {
-    model: ModelId,
+    renderer: u64,
+    model: Option<ModelId>,
     index: usize,
 }
 
 impl SceneId {
+    /// Model-local scene index for legacy scenes, opaque world key otherwise.
     pub fn index(self) -> usize {
         self.index
     }
 }
 
-/// A group of mesh instances placed into a scene after upload.
+/// An occurrence of a prefab or individual mesh in one scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlacementId {
+pub struct InstanceId {
     scene: SceneId,
     id: u64,
 }
+
+/// Compatibility name for the mesh placement API.
+pub type PlacementId = InstanceId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvironmentId {
@@ -236,6 +243,7 @@ pub struct SceneMeshMut<'a> {
 }
 
 struct RegisteredModel {
+    prefabs: Vec<Arc<runtime::PrefabAsset>>,
     rendered: SceneModel,
     assets: ModelAssets,
     placements: Vec<Placements>,
@@ -288,6 +296,7 @@ pub struct SceneRenderer {
     id: u64,
     next_asset_index: usize,
     models: HashMap<usize, RegisteredModel>,
+    worlds: HashMap<usize, runtime::World>,
     #[cfg(feature = "gltf")]
     retiring_uploads: crate::GpuRetirementQueue<ModelUploads>,
     environments: HashMap<usize, Environment>,
@@ -362,6 +371,7 @@ impl SceneRenderer {
             id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
             next_asset_index: 0,
             models: HashMap::new(),
+            worlds: HashMap::new(),
             #[cfg(feature = "gltf")]
             retiring_uploads: Default::default(),
             environments: HashMap::new(),
@@ -427,7 +437,11 @@ impl SceneRenderer {
     /// Reuse submitted textures and upload any remaining assets. The next
     /// frame waits on the GPU for texture sampling. Other uploads including
     /// geometry can still require synchronous transfers.
-    pub fn upload_model_with_textures(&mut self, data: &ModelData, mut uploads: ModelUploads) -> VulkanResult<ModelId> {
+    pub fn upload_model_with_textures(&mut self, data: &ModelData, uploads: ModelUploads) -> VulkanResult<ModelId> {
+        self.upload_package(data, uploads, true)
+    }
+
+    fn upload_package(&mut self, data: &ModelData, mut uploads: ModelUploads, legacy_scenes: bool) -> VulkanResult<ModelId> {
         if uploads.renderer.is_some_and(|id| id != self.id) {
             return Err(VkError::invalid_argument("model upload", "uploads", "belongs to another renderer"));
         }
@@ -438,6 +452,7 @@ impl SceneRenderer {
             self.meshlet_settings,
             self.cluster_colors,
             self.settings.front_to_back,
+            legacy_scenes,
         )?;
         #[cfg(feature = "gltf")]
         if let Some(ring) = &mut uploads.ring {
@@ -454,6 +469,18 @@ impl SceneRenderer {
         let placements = (0..rendered.scenes.len()).map(|_| Placements::default()).collect();
         let opaque_scenes = (0..rendered.scenes.len()).map(|_| None).collect();
         Ok(self.register_model(RegisteredModel {
+            prefabs: data
+                .scenes
+                .iter()
+                .enumerate()
+                .map(|(index, scene)| {
+                    Arc::new(runtime::PrefabAsset {
+                        scene: scene.clone(),
+                        hierarchy: data.hierarchy.clone(),
+                        index,
+                    })
+                })
+                .collect(),
             rendered,
             assets,
             placements,
@@ -484,19 +511,19 @@ impl SceneRenderer {
         for model in models {
             self.models.remove(&model.index);
         }
-        if self
-            .last_scene_frame
-            .as_ref()
-            .is_some_and(|frame| models.contains(&frame.scene.model))
-        {
+        self.forget_scenes(|scene| scene.model.is_some_and(|model| models.contains(&model)));
+        Ok(())
+    }
+
+    fn forget_scenes(&mut self, removed: impl Fn(SceneId) -> bool) {
+        if self.last_scene_frame.as_ref().is_some_and(|frame| removed(frame.scene)) {
             self.last_scene_frame = None;
             self.probes = None;
         }
         let mut completed = self.completed_visibility.lock().unwrap();
-        if completed.as_ref().is_some_and(|frame| models.contains(&frame.scene.model)) {
+        if completed.as_ref().is_some_and(|frame| removed(frame.scene)) {
             *completed = None;
         }
-        Ok(())
     }
 
     pub fn scenes(&self, model: ModelId) -> VulkanResult<&[Scene]> {
@@ -511,13 +538,26 @@ impl SceneRenderer {
         if index >= self.scenes(model)?.len() {
             return Err(VkError::invalid_argument("SceneRenderer::scene_id", "index", "unknown scene index"));
         }
-        Ok(SceneId { model, index })
+        Ok(SceneId {
+            renderer: self.id,
+            model: Some(model),
+            index,
+        })
     }
 
     pub fn scene(&self, scene: SceneId) -> VulkanResult<&Scene> {
-        self.scenes(scene.model)?
-            .get(scene.index)
-            .ok_or(VkError::invalid_argument("SceneRenderer::scene", "scene", "unknown scene index"))
+        if scene.renderer != self.id {
+            return Err(VkError::invalid_argument(
+                "SceneRenderer::scene",
+                "scene",
+                "belongs to another renderer",
+            ));
+        }
+        match scene.model {
+            Some(model) => self.scenes(model)?.get(scene.index),
+            None => self.worlds.get(&scene.index).map(|world| &world.scene),
+        }
+        .ok_or(VkError::invalid_argument("SceneRenderer::scene", "scene", "unknown scene index"))
     }
 
     /// Place instances of the source scene's original meshes in the destination.
@@ -526,7 +566,10 @@ impl SceneRenderer {
     pub fn place_scene(&mut self, destination: SceneId, source: SceneId, transform: Affine3A) -> VulkanResult<PlacementId> {
         self.scene(destination)?;
         let scene = self.scene(source)?;
-        let placements = &self.model(source.model)?.placements[source.index];
+        let model = source
+            .model
+            .ok_or(VkError::invalid_argument("place_scene", "source", "expected an uploaded scene"))?;
+        let placements = &self.model(model)?.placements[source.index];
         let source_meshes = &scene.meshes[..placements.original_len(scene.meshes.len())];
         let locals: Vec<_> = source_meshes.iter().map(|mesh| mesh.renderer.model).collect();
         let meshes = source_meshes
@@ -540,7 +583,7 @@ impl SceneRenderer {
             .filter(|group| group.levels[0].instances[0] < source_meshes.len())
             .cloned()
             .collect();
-        self.append_placement(destination, locals, meshes, groups)
+        self.append_placement(destination, transform, locals, meshes, groups)
     }
 
     /// Place one mesh from an uploaded package, including packages with no scenes.
@@ -560,17 +603,23 @@ impl SceneRenderer {
         ))?;
         let name = asset.name.clone().unwrap_or_else(|| format!("Mesh {}", mesh.0));
         let instance = SceneMesh::new(&self.engine, Arc::clone(asset), transform, name, true)?;
-        self.append_placement(destination, vec![Affine3A::IDENTITY], vec![instance], Vec::new())
+        self.append_placement(destination, transform, vec![Affine3A::IDENTITY], vec![instance], Vec::new())
     }
 
     /// Move the whole placement relative to the transforms saved when it was created.
     pub fn set_placement_transform(&mut self, placement: PlacementId, transform: Affine3A) -> VulkanResult<()> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
-        let placement = placements.get(placement.id)?;
+        let placement = placements.get_mut(placement.id)?;
         let transforms = placement.transforms(transform)?;
+        if let Some(prefab) = &placement.prefab {
+            let (cameras, lights) = prefab.asset.transformed(transform)?;
+            scene.cameras[prefab.cameras()].copy_from_slice(&cameras);
+            scene.lights[prefab.lights()].copy_from_slice(&lights);
+        }
         for (mesh, world) in scene.meshes[placement.range()].iter_mut().zip(transforms) {
             mesh.renderer.model = world;
         }
+        placement.transform = transform;
         if let Some(opaque) = opaque {
             opaque.check_instances = true;
         }
@@ -580,6 +629,10 @@ impl SceneRenderer {
     /// Remove the placed instances. The source package remains available for future placements.
     pub fn remove_placement(&mut self, placement: PlacementId) -> VulkanResult<()> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
+        if let Some(prefab) = &placements.get(placement.id)?.prefab {
+            scene.cameras.drain(prefab.cameras());
+            scene.lights.drain(prefab.lights());
+        }
         let range = placements.remove(placement.id)?;
         detail::remove_groups(&mut scene.lod_groups, range.clone());
         // Instance renderers wait for GPU work using their command buffers before dropping.
@@ -589,10 +642,11 @@ impl SceneRenderer {
     }
 
     fn append_placement(
-        &mut self, destination: SceneId, local_transforms: Vec<Affine3A>, meshes: Vec<SceneMesh>, mut groups: Vec<crate::model::LodGroup>,
+        &mut self, destination: SceneId, transform: Affine3A, local_transforms: Vec<Affine3A>, meshes: Vec<SceneMesh>,
+        mut groups: Vec<crate::model::LodGroup>,
     ) -> VulkanResult<PlacementId> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(destination)?;
-        let id = placements.append(scene.meshes.len(), local_transforms)?;
+        let id = placements.append(scene.meshes.len(), local_transforms, transform, None)?;
         detail::offset_groups(&mut groups, scene.meshes.len());
         scene.lod_groups.extend(groups);
         scene.meshes.extend(meshes);
@@ -628,7 +682,11 @@ impl SceneRenderer {
 
     fn scene_with_placements_mut(&mut self, scene: SceneId) -> VulkanResult<(&mut Scene, &mut Placements, &mut Option<mesh::OpaqueScene>)> {
         self.scene(scene)?;
-        let model = self.models.get_mut(&scene.model.index).unwrap();
+        let Some(id) = scene.model else {
+            let world = self.worlds.get_mut(&scene.index).unwrap();
+            return Ok((&mut world.scene, &mut world.placements, &mut world.opaque));
+        };
+        let model = self.models.get_mut(&id.index).unwrap();
         Ok((
             &mut model.rendered.scenes[scene.index],
             &mut model.placements[scene.index],
@@ -796,6 +854,14 @@ impl SceneRenderer {
         }
         self.engine.tone_mapping = tone_mapping;
         if settings.front_to_back != self.settings.front_to_back {
+            for world in self.worlds.values_mut() {
+                world.opaque = None;
+                if !settings.front_to_back {
+                    for mesh in &world.scene.meshes {
+                        mesh.mesh.clear_samples();
+                    }
+                }
+            }
             for model in self.models.values_mut() {
                 model.opaque_scenes.fill_with(|| None);
                 if !settings.front_to_back {
@@ -1019,9 +1085,19 @@ impl SceneRenderer {
                 }
             },
         );
-        let model = self.models.get_mut(&frame.scene.model.index).unwrap();
-        let scene = &mut model.rendered.scenes[frame.scene.index];
-        let opaque = &mut model.opaque_scenes[frame.scene.index];
+        let (scene, opaque) = match frame.scene.model {
+            Some(id) => {
+                let model = self.models.get_mut(&id.index).unwrap();
+                (
+                    &mut model.rendered.scenes[frame.scene.index],
+                    &mut model.opaque_scenes[frame.scene.index],
+                )
+            }
+            None => {
+                let world = self.worlds.get_mut(&frame.scene.index).unwrap();
+                (&mut world.scene, &mut world.opaque)
+            }
+        };
         if opaque.is_none() {
             *opaque = Some(mesh::OpaqueScene::new(engine, &scene.meshes, self.settings.front_to_back)?);
         }

@@ -120,7 +120,7 @@ fn lod_switches_and_instance_edits_preserve_in_flight_frames() -> Result<(), Box
         for _ in 0..3 {
             for (z, n) in [(2., 2), (4., 1), (8., 3), (16., 4), (32., 5), (64., 0), (4., 1), (4., 1)] {
                 step(&mut r, z, n)?;
-                let opaque = r.models[&scene.model.index].opaque_scenes[scene.index].as_ref().unwrap();
+                let opaque = r.models[&model.index].opaque_scenes[scene.index].as_ref().unwrap();
                 let layout = opaque.layout.as_ref().unwrap();
                 let original = base.get_or_insert_with(|| layout.records.clone());
                 assert!(Arc::ptr_eq(original, &layout.records));

@@ -1,8 +1,9 @@
 # Documents, prefabs and runtime scenes
 
-**Status — phases 1 and 2 implemented.** The [glTF adapter](../vkengine/src/gltf/prefab.rs)
-now derives flat scenes from native prefab views. Runtime ownership and
-editing remain proposals. See [Engine architecture](architecture.md)
+**Status — phases 1 through 3 implemented.** The [glTF adapter](../vkengine/src/gltf/prefab.rs)
+derives flat scenes from native prefab views. [Runtime worlds](../vkengine/src/scene/runtime.rs)
+own instances independently of uploaded models. Node editing and attachments
+remain proposals. See [Engine architecture](architecture.md)
 and the [incremental plan](#incremental-plan) for the migration.
 
 Keep the authored hierarchy in an immutable document. A **prefab** is a
@@ -287,6 +288,14 @@ Support authored prefabs and bare meshes first. Migrate the viewer's
 empty startup scene, open, add and scene selection paths. Keep legacy
 `place_scene` mesh-only semantics during migration. New prefab instances
 include lights and cameras. Selecting an active camera remains viewer policy.
+
+The implementation retains `ModelData` and `ModelId` as the document
+package and handle. `PrefabRef` combines a model handle and prefab index.
+`upload_prefabs` skips legacy render scenes. `upload_model` also constructs
+those scenes for existing callers. Each runtime instance retains the
+immutable flat definition and optional native hierarchy. Mesh occurrences
+hold their own references to uploaded geometry and materials. The viewer
+creates one world per authored scene so switching preserves instance edits.
 
 **Verify** two worlds sharing a document, two instances with independent
 transforms, removing the first loaded asset, stale handles, unload while

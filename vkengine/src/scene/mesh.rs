@@ -29,6 +29,7 @@ pub struct SceneModel {
 }
 
 /// An uploaded scene with mesh instances, cameras, and lights.
+#[derive(Default)]
 pub struct Scene {
     pub name: Option<String>,
     pub meshes: Vec<SceneMesh>,

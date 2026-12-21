@@ -7,9 +7,9 @@ scene renderer turns those choices into Vulkan work. A native application
 can supply a model in memory and use the same rendering path without
 depending on the viewer or the glTF importer.
 
-The [document and prefab proposal](prefabs.md) describes a planned
-separation between authored scenes and mutable runtime scenes. This
-guide describes the current implementation.
+The [document and prefab design](prefabs.md) explains the separation
+between authored scenes and mutable runtime scenes and the remaining
+work on node editing, attachments and animation.
 
 ## Crate boundaries
 
@@ -53,16 +53,16 @@ flowchart TD
    prefab's default pose from local transforms, then emits the existing
    flat mesh, camera and light lists in breadth-first order. Detached
    LOD alternatives inherit the selected high root's parent transform.
-   The intermediate hierarchy is released after conversion. The
+   Imported models retain the shared hierarchy alongside flat lists. The
    renderer can accept this data directly or reuse prepared texture uploads.
    [Scene upload](../vkengine/src/scene/upload.rs) prepares GPU resources
    and the indexed ranges used for drawing.
-4. **Place instances.** A `ModelId` identifies the uploaded package.
-   A `SceneId` selects one of its scenes. A `PlacementId` lets the caller
-   move or remove a group of mesh instances in a destination scene.
-   [Placement code](../vkengine/src/scene/placement.rs) tracks instance
-   ranges when groups are added or removed. The destination retains its
-   own cameras and lights.
+4. **Instantiate prefabs.** A `ModelId` identifies the uploaded package.
+   The viewer creates an independent [runtime scene](../vkengine/src/scene/runtime.rs)
+   for each authored prefab. An `InstanceId` identifies one occurrence
+   within a world. [Placement code](../vkengine/src/scene/placement.rs)
+   tracks mesh, camera and light ranges as objects move or disappear.
+   Legacy model-owned scenes and mesh-only placements remain available.
 5. **Prepare a view.** On first render the scene builds its opaque draw
    layout. Later frames refresh changed state and apply camera-dependent
    LOD selection. Multiple instances can share the same geometry and
@@ -81,8 +81,8 @@ slots. For scale, an Apple M4 Pro with MoltenVK 1.4.2 exposed 1,060 sampled
 image slots and 151 sampler slots in this layout. Other drivers can yield
 different capacities. A load fails if its new resources cannot fit.
 
-Unloading the source model removes its handle. A mesh placed in another
-scene can still reference its material allocation. Submitted frames also
+Unloading the source model removes its handle. Live instances in independent
+worlds retain their prefab definitions and mesh resources. Submitted frames also
 retain the resources they use. The allocator can recycle a slot once the
 last reference is released. When investigating table exhaustion, check
 live placements and pending frames as well as the loaded model list.

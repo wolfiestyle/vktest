@@ -1,3 +1,4 @@
+use super::runtime::PrefabInstance;
 use crate::{VkError, VulkanResult};
 use glam::Affine3A;
 use std::ops::Range;
@@ -9,6 +10,8 @@ pub(super) struct Placements {
 }
 
 pub(super) struct Placement {
+    pub(super) prefab: Option<PrefabInstance>,
+    pub(super) transform: Affine3A,
     id: u64,
     start: usize,
     local_transforms: Vec<Affine3A>,
@@ -29,8 +32,10 @@ impl Placements {
         self.entries.first().map_or(scene_len, |placement| placement.start)
     }
 
-    pub(super) fn append(&mut self, start: usize, local_transforms: Vec<Affine3A>) -> VulkanResult<u64> {
-        if local_transforms.is_empty() {
+    pub(super) fn append(
+        &mut self, start: usize, local_transforms: Vec<Affine3A>, transform: Affine3A, prefab: Option<PrefabInstance>,
+    ) -> VulkanResult<u64> {
+        if prefab.is_none() && local_transforms.is_empty() {
             return Err(VkError::invalid_argument(
                 "scene placement",
                 "local_transforms",
@@ -40,6 +45,8 @@ impl Placements {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(VkError::PlacementIdsExhausted)?;
         self.entries.push(Placement {
+            prefab,
+            transform,
             id,
             start,
             local_transforms,
@@ -57,11 +64,21 @@ impl Placements {
         Ok(&self.entries[self.index(id)?])
     }
 
+    pub(super) fn get_mut(&mut self, id: u64) -> VulkanResult<&mut Placement> {
+        let index = self.index(id)?;
+        Ok(&mut self.entries[index])
+    }
+
     pub(super) fn remove(&mut self, id: u64) -> VulkanResult<Range<usize>> {
         let index = self.index(id)?;
-        let range = self.entries.remove(index).range();
+        let removed = self.entries.remove(index);
+        let range = removed.range();
         for placement in &mut self.entries[index..] {
             placement.start -= range.len();
+            if let (Some(old), Some(next)) = (&removed.prefab, &mut placement.prefab) {
+                next.camera_start -= old.asset.scene.cameras.len();
+                next.light_start -= old.asset.scene.lights.len();
+            }
         }
         Ok(range)
     }
@@ -92,9 +109,9 @@ mod tests {
             next_id: u64::MAX - 1,
             ..Default::default()
         };
-        let last = placements.append(0, vec![Affine3A::IDENTITY]).unwrap();
+        let last = placements.append(0, vec![Affine3A::IDENTITY], Affine3A::IDENTITY, None).unwrap();
         assert!(matches!(
-            placements.append(1, vec![Affine3A::IDENTITY]),
+            placements.append(1, vec![Affine3A::IDENTITY], Affine3A::IDENTITY, None),
             Err(VkError::PlacementIdsExhausted)
         ));
         assert_eq!(placements.entries.len(), 1);
@@ -104,9 +121,9 @@ mod tests {
     #[test]
     fn removing_placements_keeps_other_ids_and_scene_order() {
         let mut placements = Placements::default();
-        let first = placements.append(4, vec![Affine3A::IDENTITY; 2]).unwrap();
-        let middle = placements.append(6, vec![Affine3A::IDENTITY; 3]).unwrap();
-        let last = placements.append(9, vec![Affine3A::IDENTITY]).unwrap();
+        let first = placements.append(4, vec![Affine3A::IDENTITY; 2], Affine3A::IDENTITY, None).unwrap();
+        let middle = placements.append(6, vec![Affine3A::IDENTITY; 3], Affine3A::IDENTITY, None).unwrap();
+        let last = placements.append(9, vec![Affine3A::IDENTITY], Affine3A::IDENTITY, None).unwrap();
         assert_eq!(placements.original_len(10), 4);
         assert_eq!(placements.remove(middle).unwrap(), 6..9);
         assert_eq!(placements.get(first).unwrap().range(), 4..6);
@@ -118,7 +135,7 @@ mod tests {
         assert_eq!(placements.original_len(5), 4);
         assert_eq!(placements.remove(last).unwrap(), 4..5);
         assert_eq!(placements.original_len(4), 4);
-        let next = placements.append(4, vec![Affine3A::IDENTITY]).unwrap();
+        let next = placements.append(4, vec![Affine3A::IDENTITY], Affine3A::IDENTITY, None).unwrap();
         assert!(next > last);
     }
 
@@ -126,7 +143,12 @@ mod tests {
     fn placement_transform_preserves_relative_mesh_transforms() {
         let mut placements = Placements::default();
         let id = placements
-            .append(0, vec![Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)])
+            .append(
+                0,
+                vec![Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)],
+                Affine3A::IDENTITY,
+                None,
+            )
             .unwrap();
         let placement = placements.get(id).unwrap();
         let transform = Affine3A::from_translation(Vec3::Y) * Affine3A::from_scale(Vec3::splat(2.0));

@@ -23,10 +23,12 @@ Keep a `.gltf` file together with its external buffers and images.
   the current asset in place.
 - `--scene` selects a **zero-based** scene index. `--camera` selects a
   **one-based** camera number as shown in the GUI. Both require a model.
-- Repeat `--place FILE X,Y,Z` to add mesh groups to the initial scene.
-  Each placement takes the source's default scene or its first scene.
-  The root scene supplies lights and cameras. Omit the primary model to
-  place objects in an empty scene.
+- Repeat `--place FILE X,Y,Z` to add prefab instances to the initial scene.
+  Each placement takes the source's default scene or its first scene,
+  including its meshes, cameras and lights. The primary scene's cameras
+  come first, followed by placed cameras in placement order. Omit the
+  primary model to place objects in an empty world. Switching scenes in
+  the viewer preserves each world's instances.
 
 See [glTF support](../gltf-import/README.md#format-support) for supported
 extensions. Node-based `MSFT_lod` groups switch automatically. Ordinary

@@ -27,14 +27,14 @@ pub(super) struct ModelAssets {
 impl SceneModel {
     /// Upload native scenes using an existing engine.
     pub fn from_model(engine: &VulkanEngine, data: &ModelData) -> VulkanResult<Self> {
-        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default(), None, false, false)?;
+        let (scenes, _) = upload_model(engine, data, &mut ModelUploads::default(), None, false, false, true)?;
         Ok(scenes)
     }
 }
 
 pub(super) fn upload_model(
     engine: &VulkanEngine, data: &ModelData, uploads: &mut ModelUploads, meshlet_settings: Option<meshoptimizer_rs::MeshletSettings>,
-    cluster_colors: bool, front_to_back: bool,
+    cluster_colors: bool, front_to_back: bool, legacy_scenes: bool,
 ) -> VulkanResult<(SceneModel, ModelAssets)> {
     let started = Instant::now();
     data.validate()?;
@@ -145,44 +145,26 @@ pub(super) fn upload_model(
         })
         .collect();
 
-    let scenes = data
-        .scenes
-        .iter()
-        .map(|scene| {
-            let mut instances = scene
-                .instances
-                .iter()
-                .enumerate()
-                .map(|(index, instance)| {
-                    let mesh = &meshes[instance.mesh.0];
-                    let name = instance
-                        .name
-                        .clone()
-                        .or_else(|| mesh.name.clone())
-                        .unwrap_or_else(|| format!("Mesh instance {index}"));
-                    SceneMesh::new(engine, Arc::clone(mesh), instance.transform, name, instance.enabled)
+    let scenes = if legacy_scenes {
+        data.scenes
+            .iter()
+            .map(|scene| {
+                let instances = instantiate_meshes(engine, &meshes, scene, scene.instances.iter().map(|i| i.transform))?;
+                Ok(Scene {
+                    lod_groups: scene.lod_groups.clone(),
+                    name: scene.name.clone(),
+                    meshes: instances,
+                    cameras: scene.cameras.clone(),
+                    lights: scene.lights.clone(),
                 })
-                .collect::<VulkanResult<Vec<_>>>()?;
-            for group in &scene.lod_groups {
-                for level in &group.levels[1..] {
-                    for &i in &level.instances {
-                        instances[i].lod_base = false;
-                        instances[i].lod_visible = false;
-                    }
-                }
-            }
-            Ok(Scene {
-                lod_groups: scene.lod_groups.clone(),
-                name: scene.name.clone(),
-                meshes: instances,
-                cameras: scene.cameras.clone(),
-                lights: scene.lights.clone(),
             })
-        })
-        .collect::<VulkanResult<Vec<_>>>()?;
+            .collect::<VulkanResult<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
 
     tracing::info!(
-        scenes = scenes.len(),
+        scenes = data.scenes.len(),
         meshes = meshes.len(),
         textures = data.textures.len(),
         early_images,
@@ -207,6 +189,38 @@ pub(super) fn upload_model(
             _resources: resources,
         },
     ))
+}
+
+pub(super) fn instantiate_meshes(
+    engine: &VulkanEngine, meshes: &[Arc<UploadedMesh>], scene: &crate::model::SceneData,
+    transforms: impl ExactSizeIterator<Item = glam::Affine3A>,
+) -> VulkanResult<Vec<SceneMesh>> {
+    debug_assert_eq!(scene.instances.len(), transforms.len());
+    let mut instances = scene
+        .instances
+        .iter()
+        .zip(transforms)
+        .enumerate()
+        .map(|(index, (instance, transform))| {
+            let mesh = &meshes[instance.mesh.0];
+            let name = instance
+                .name
+                .clone()
+                .or_else(|| mesh.name.clone())
+                .unwrap_or_else(|| format!("Mesh instance {index}"));
+            SceneMesh::new(engine, Arc::clone(mesh), transform, name, instance.enabled)
+        })
+        .collect::<VulkanResult<Vec<_>>>()?;
+    for group in &scene.lod_groups {
+        for level in &group.levels[1..] {
+            for &i in &level.instances {
+                instances[i].lod_base = false;
+                instances[i].lod_visible = false;
+            }
+        }
+    }
+
+    Ok(instances)
 }
 
 struct PackedGeometry {

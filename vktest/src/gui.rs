@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vkengine::scene::{
-    Background, DiffuseIrradiance, EXPOSURE_EV_RANGE, FrameStats, HDR_HEADROOM_RANGE, ModelId, Overlay, RenderSettings, SceneId,
-    SceneRenderer, SkyboxView, ToneMapper, TransmissionPasses,
+    Background, DiffuseIrradiance, EXPOSURE_EV_RANGE, FrameStats, HDR_HEADROOM_RANGE, Overlay, RenderSettings, SceneId, SceneRenderer,
+    SkyboxView, ToneMapper, TransmissionPasses,
 };
 use vkengine::{Camera, CameraProjection, LightData, LightType, VulkanDevice, VulkanResult};
 use vkengine_egui::{EguiOverlay, egui};
@@ -30,7 +30,8 @@ pub(crate) struct Gui {
 
 pub(crate) struct GuiFrame<'a> {
     pub renderer: &'a mut SceneRenderer,
-    pub model: Option<ModelId>,
+    pub worlds: &'a [SceneId],
+    pub has_model: bool,
     pub cur_scene: &'a mut SceneId,
     pub settings: &'a mut RenderSettings,
     pub preferences: &'a mut Preferences,
@@ -116,7 +117,8 @@ impl Gui {
     pub(crate) fn run(&mut self, window: &Window, frame: GuiFrame<'_>) -> GuiOutput {
         let GuiFrame {
             renderer,
-            model,
+            worlds,
+            has_model,
             cur_scene,
             settings,
             preferences,
@@ -152,7 +154,7 @@ impl Gui {
         let mut output = GuiOutput::default();
         overlay.run(window, |ui| {
             let ctx = ui.ctx();
-            if loading_path.is_some() || (model.is_none() && renderer.scene(*cur_scene).is_ok_and(|scene| scene.meshes.is_empty())) {
+            if loading_path.is_some() || !has_model {
                 output.loading_indicator_visible |= show_asset_prompt(ctx, loading_path);
             }
             if let Some(error) = load_error.as_ref() {
@@ -167,17 +169,14 @@ impl Gui {
                 .show(ui.ctx(), |ui| {
                     show_stats(ui, renderer, *cur_scene, timings);
                     ui.add_space(10.0);
-                    if let Some(model) = model {
+                    if has_model {
                         let previous_scene = *cur_scene;
+                        let selected = worlds.iter().position(|&id| id == previous_scene).unwrap();
                         egui::ComboBox::from_label("Scene")
-                            .selected_text(format!("Scene {}", cur_scene.index()))
+                            .selected_text(format!("Scene {selected}"))
                             .show_ui(ui, |ui| {
-                                let mut s = cur_scene.index();
-                                for i in 0..renderer.scenes(model).unwrap().len() {
-                                    ui.selectable_value(&mut s, i, format!("Scene {i}"));
-                                }
-                                if s != cur_scene.index() {
-                                    *cur_scene = renderer.scene_id(model, s).unwrap();
+                                for (i, &id) in worlds.iter().enumerate() {
+                                    ui.selectable_value(cur_scene, id, format!("Scene {i}"));
                                 }
                             });
                         let scene = renderer.scene(*cur_scene).unwrap();
@@ -258,7 +257,7 @@ impl Gui {
                     light_controls(ui, lights, num_lights);
                     ui.add_space(10.0);
                     let meshes = &renderer.scene(*cur_scene).unwrap().meshes;
-                    if model.is_some() || !meshes.is_empty() {
+                    if has_model || !meshes.is_empty() {
                         let mut edits = Vec::new();
                         ui.collapsing(format!("{} Meshes", meshes.len()), |ui| {
                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
