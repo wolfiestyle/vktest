@@ -183,7 +183,15 @@ impl VulkanInstance {
         let (dev_infos, missing_scene_features): (Vec<_>, Vec<_>) = dev_infos
             .into_iter()
             .partition(|dev| dev.bindless_materials.is_ok() && dev.indirect_draw_limit.is_ok());
-        if let Some(device) = choose(dev_infos) {
+        if let Some(mut device) = choose(dev_infos) {
+            // Stride alignment only affects rendering. Avoid querying legacy portability
+            // properties on unused drivers, as newer validation layers don't recognize them.
+            if device.extensions.contains(khr::portability_subset::NAME) {
+                let mut portability = vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
+                let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut portability);
+                unsafe { self.instance.get_physical_device_properties2(device.phys_dev, &mut props) };
+                device.vertex_input_stride_alignment = portability.min_vertex_input_binding_stride_alignment.max(1);
+            }
             return Ok(device);
         }
         #[cfg(feature = "scene")]
@@ -229,14 +237,36 @@ impl VulkanInstance {
         let limits = &props.limits;
         let msaa_support = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
 
+        // supported extensions
+        let ext_list = unsafe {
+            self.instance
+                .enumerate_device_extension_properties(phys_dev)
+                .describe_err("Failed to enumerate device extensions")?
+        };
+        let extensions: BTreeSet<_> = ext_list
+            .iter()
+            .map(|ext| ext.extension_name_as_c_str().unwrap_or_default().to_owned())
+            .collect();
+        let missing_ext: Vec<_> = DEVICE_EXTENSIONS
+            .into_iter()
+            .filter_map(|(name, required)| required.then_some(name))
+            .filter(|&ext_name| !extensions.contains(ext_name))
+            .collect();
+        if !missing_ext.is_empty() {
+            tracing::debug!(device = %name, missing_extensions = ?missing_ext, "Skipping device missing required extensions");
+            return Err(VkError::UnsuitableDevice);
+        }
+
         // features
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut portability = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut features12)
-            .push_next(&mut features13)
-            .push_next(&mut portability);
+            .push_next(&mut features13);
+        if extensions.contains(khr::portability_subset::NAME) {
+            features = features.push_next(&mut portability);
+        }
         unsafe { self.instance.get_physical_device_features2(phys_dev, &mut features) };
         #[cfg(feature = "scene")]
         let dynamic_sampled_image_indexing = features.features.shader_sampled_image_array_dynamic_indexing != vk::FALSE;
@@ -303,36 +333,11 @@ impl VulkanInstance {
         unique_families.sort_unstable();
         unique_families.dedup();
 
-        // supported extensions
-        let ext_list = unsafe {
-            self.instance
-                .enumerate_device_extension_properties(phys_dev)
-                .describe_err("Failed to enumerate device extensions")?
-        };
-        let extensions: BTreeSet<_> = ext_list
-            .iter()
-            .map(|ext| ext.extension_name_as_c_str().unwrap_or_default().to_owned())
-            .collect();
-        let missing_ext: Vec<_> = DEVICE_EXTENSIONS
-            .into_iter()
-            .filter_map(|(name, required)| required.then_some(name))
-            .filter(|&ext_name| !extensions.contains(ext_name))
-            .collect();
-        if !missing_ext.is_empty() {
-            tracing::debug!(device = %name, missing_extensions = ?missing_ext, "Skipping device missing required extensions");
-            return Err(VkError::UnsuitableDevice);
-        }
-
         if extensions.contains(khr::portability_subset::NAME) && portability.image_view_format_swizzle == vk::FALSE {
             tracing::debug!(device = %name, required_feature = "imageViewFormatSwizzle", "Skipping device missing a required portability feature");
             return Err(VkError::UnsuitableDevice);
         }
 
-        let mut portability_props = vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
-        if extensions.contains(khr::portability_subset::NAME) {
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut portability_props);
-            unsafe { self.instance.get_physical_device_properties2(phys_dev, &mut props2) };
-        }
         Ok(DeviceInfo {
             phys_dev,
             dev_type,
@@ -349,7 +354,7 @@ impl VulkanInstance {
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             max_storage_buffer_range: limits.max_storage_buffer_range,
             max_vertex_input_bindings: limits.max_vertex_input_bindings,
-            vertex_input_stride_alignment: portability_props.min_vertex_input_binding_stride_alignment.max(1),
+            vertex_input_stride_alignment: 1,
             max_compute_work_group_count: limits.max_compute_work_group_count,
             max_framebuffer_extent: vk::Extent2D {
                 width: limits.max_framebuffer_width,
