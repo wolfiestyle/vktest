@@ -134,6 +134,27 @@ Unloading a model prevents new instantiations and leaves live instances
 intact. Use `destroy_scene` or `destroy_scenes` for runtime worlds.
 Destruction and model unload currently wait for GPU completion.
 
+### Edit nodes in a prefab instance
+
+For imported models, `instance_nodes(instance)` yields each `NodeRef`,
+depth and current state in preorder. Native callers can supply
+`SceneData::node_bindings` via `NodeBindings::from_prefab` for flat
+arrays ordered like the prefab's typed bindings. A `NodeRef` pairs the
+instance with a native node ID. Map glTF indices with `Hierarchy::resolve`.
+
+- `set_node_transform` replaces a local TRS or affine matrix.
+- `set_node_visible` controls inherited mesh and light visibility.
+  Cameras continue to track the node.
+- `set_node_enabled` suppresses all subtree outputs, including cameras.
+  Re-enabling preserves local visibility and descendant edits.
+- `node_state` reads local values, world transform and inherited flags.
+
+Edits update the scene immediately. Refresh application-owned camera or
+light copies after edits. `SceneData::lights` contains all authored lights.
+Use `visible_lights()` and `mesh_visible(index)` to inspect default visibility
+before upload. For uploaded meshes, `SceneMesh::is_visible()` combines
+node visibility with the `enabled` override before LOD and frustum culling.
+
 ## Legacy model-owned scenes
 
 `upload_model` and `load_gltf` also create model-owned render scenes.

@@ -14,6 +14,85 @@ use winit::platform::windows::EventLoopBuilderExtWindows as _;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::EventLoopBuilderExtX11 as _;
 
+#[cfg(feature = "gltf")]
+#[test]
+#[ignore = "requires a Vulkan device, validation layers and a window system"]
+#[allow(deprecated)]
+fn node_visibility_survives_lod_switches() -> Result<(), Box<dyn Error>> {
+    use crate::scene::{NodeId, NodeRef, mesh::RECORD_UPLOADS, nodes::EVALUATED};
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let events = EventLoop::builder().with_any_thread(true).build()?;
+    let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    let mut r = SceneRenderer::new(window, "Node visibility", Default::default())?;
+    let data = ModelData::try_from(gltf_import::GltfData::from_memory(br#"{
+        "asset":{"version":"2.0"},
+        "extensionsUsed":["MSFT_lod","KHR_node_visibility"],
+        "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+        "materials":[{"alphaMode":"BLEND"},{"alphaMode":"MASK"}],
+        "meshes":[
+            {"primitives":[{"attributes":{"POSITION":0}},{"attributes":{"POSITION":0},"material":0},{"attributes":{"POSITION":0},"material":1}]},
+            {"primitives":[{"attributes":{"POSITION":0}},{"attributes":{"POSITION":0},"material":0}]}
+        ],
+        "nodes":[{"children":[1],"translation":[-0.5,-0.5,0]},
+                 {"mesh":0,"extensions":{"MSFT_lod":{"ids":[2]},"KHR_node_visibility":{"visible":false}}},
+                 {"mesh":1}],
+        "scenes":[{"nodes":[0]}]
+    }"#)?)?;
+    let model = r.upload_prefabs(&data)?;
+    let scene = r.create_scene();
+    let instance = r.instantiate(scene, r.default_prefab(model)?, Affine3A::IDENTITY)?;
+    let high = NodeRef { instance, node: NodeId(1) };
+    let root = NodeRef { instance, node: NodeId(0) };
+    let mut expected = std::collections::VecDeque::new();
+    let mut draw = |r: &mut SceneRenderer, z: f32, count: usize| -> Result<(), Box<dyn Error>> {
+        let camera = Camera {
+            position: Vec3::Z * z,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.render(Frame {
+                scene,
+                camera: &camera,
+                lights: &[],
+                environment: None,
+                background: Default::default(),
+                overlay: None
+            })?,
+            FrameOutcome::Presented
+        );
+        expected.push_back(count);
+        if expected.len() > QUEUE_DEPTH {
+            assert_eq!(r.primitive_visibility(scene).unwrap().visible, expected.pop_front().unwrap());
+        }
+        Ok(())
+    };
+    assert!(r.scene(scene)?.visible_bounds().is_none());
+    draw(&mut r, 2., 0)?;
+    draw(&mut r, 40., 0)?;
+    r.set_node_visible(high, true)?;
+    draw(&mut r, 2., 3)?;
+    EVALUATED.set(0);
+    RECORD_UPLOADS.set(0);
+    for z in [2.1, 2.2, 2.3] {
+        draw(&mut r, z, 3)?;
+    }
+    assert_eq!((EVALUATED.get(), RECORD_UPLOADS.get()), (0, 0));
+    draw(&mut r, 40., 2)?;
+    r.set_node_visible(root, false)?;
+    draw(&mut r, 40., 0)?;
+    r.set_node_visible(root, true)?;
+    draw(&mut r, 40., 2)?;
+    r.set_node_enabled(high, false)?;
+    draw(&mut r, 2., 0)?;
+    r.set_node_enabled(high, true)?;
+    for _ in 0..=QUEUE_DEPTH {
+        draw(&mut r, 2., 3)?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a Vulkan device, validation layers and a window system"]
 #[allow(deprecated)]

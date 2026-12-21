@@ -15,6 +15,7 @@ pub struct Node {
     pub local_transform: Affine3A,
     /// Original transform representation, including signed TRS scales.
     pub authored_transform: LocalTransform,
+    pub visible: bool,
     pub mesh: Option<MeshId>,
     pub camera: Option<CameraId>,
     pub light: Option<LightId>,
@@ -43,6 +44,10 @@ impl From<gltf::Node<'_>> for Node {
             transform,
             local_transform: transform,
             authored_transform,
+            visible: node
+                .extension_value("KHR_node_visibility")
+                .and_then(|ext| ext["visible"].as_bool())
+                .unwrap_or(true),
             mesh: node.mesh().map(|m| MeshId(m.index())),
             camera: node.camera().map(|c| CameraId(c.index())),
             light: node.light().map(|l| LightId(l.index())),
@@ -71,7 +76,7 @@ impl GltfData {
                     data: NodeData {
                         name: node.name.clone(),
                         local,
-                        ..Default::default()
+                        visible: node.visible,
                     },
                     children: node.children.clone(),
                 }

@@ -34,6 +34,13 @@ See [glTF support](../gltf-import/README.md#format-support) for supported
 extensions. Node-based `MSFT_lod` groups switch automatically. Ordinary
 meshes retain their authored detail at every distance.
 
+Open **Node visibility** below the light controls to toggle a node and its
+descendants within one instance. Bracketed numbers are source node indices.
+Checkboxes show the local value. A checked node can still be hidden by a
+parent. Hiding affects meshes and lights, while cameras remain available.
+Changing the number of visible lights reloads the light controls from the
+scene.
+
 ## Navigate
 
 | Mode | Controls |

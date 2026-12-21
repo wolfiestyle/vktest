@@ -1,6 +1,80 @@
 use glam::Vec3;
 use gltf_import::{GltfData, NodeId};
 
+#[test]
+fn optional_pointer_channels_keep_core_animation_and_binary_data() {
+    let json = br#"{
+        "asset":{"version":"2.0"},
+        "extensionsUsed":["KHR_animation_pointer","KHR_node_visibility"],
+        "nodes":[{"extensions":{"KHR_node_visibility":{"visible":false}}}],
+        "buffers":[{"byteLength":16}],
+        "bufferViews":[{"buffer":0,"byteLength":16}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":1,"type":"SCALAR","min":[0],"max":[0]},
+            {"bufferView":0,"byteOffset":4,"componentType":5126,"count":1,"type":"VEC3"}
+        ],
+        "animations":[{
+            "samplers":[{"input":0,"output":1}],
+            "channels":[
+                {"sampler":0,"target":{"node":0,"path":"translation"}},
+                {"sampler":0,"target":{"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":"/nodes/0/extensions/KHR_node_visibility/visible"}}}}
+            ]
+        }]
+    }"#;
+    let bytes = gltf::binary::Glb {
+        header: gltf::binary::Header {
+            magic: *b"glTF",
+            version: 2,
+            length: 0,
+        },
+        json: std::borrow::Cow::Borrowed(json),
+        bin: Some(std::borrow::Cow::Borrowed(&[0; 16])),
+    }
+    .to_vec()
+    .unwrap();
+    let data = GltfData::from_memory(&bytes).unwrap();
+    assert_eq!(data.buffers[0].data.len(), 16);
+    assert!(!data.nodes[0].visible);
+    let channel = data.document.animations().next().unwrap();
+    assert_eq!(channel.channels().count(), 1);
+    assert_eq!(
+        channel.channels().next().unwrap().target().property(),
+        gltf::animation::Property::Translation
+    );
+    let required = std::str::from_utf8(json).unwrap().replace("extensionsUsed", "extensionsRequired");
+    assert!(matches!(
+        GltfData::from_memory(required.as_bytes()),
+        Err(gltf_import::ImportError::UnsupportedExtensions(_))
+    ));
+}
+
+#[test]
+fn node_visibility_supports_required_extension_and_defaults() {
+    let json = r#"{
+        "asset":{"version":"2.0"},
+        "extensionsUsed":["KHR_node_visibility"],
+        "extensionsRequired":["KHR_node_visibility"],
+        "nodes":[
+            {"children":[1,2],"extensions":{"KHR_node_visibility":{"visible":false}}},
+            {"extensions":{"KHR_node_visibility":{}}}, {}
+        ],
+        "scenes":[{"nodes":[0]}]
+    }"#;
+    let data = GltfData::from_memory(json.as_bytes()).unwrap();
+    assert!(!data.nodes[0].visible);
+    assert!(data.nodes[1].visible && data.nodes[2].visible);
+    let h = data.hierarchy().unwrap();
+    let pose = h.prefab(vktest_shared::hierarchy::PrefabId(0)).unwrap().default_pose(None);
+    assert!(pose.iter().all(|entry| !entry.visible));
+    for value in ["null", "1", "\"false\""] {
+        let invalid = json.replace("false", value);
+        assert!(matches!(
+            GltfData::from_memory(invalid.as_bytes()),
+            Err(gltf_import::ImportError::InvalidNodeVisibility { node: 0 })
+        ));
+    }
+}
+
 const MODEL: &[u8] = br#"{
     "asset": {"version": "2.0"},
     "nodes": [

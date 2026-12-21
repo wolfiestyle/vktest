@@ -41,6 +41,9 @@ pub enum ImportError {
     #[error("Invalid MSFT_lod on node {node}: {reason}")]
     InvalidLod { node: usize, reason: &'static str },
 
+    #[error("Invalid KHR_node_visibility on node {node}: expected an object with an optional boolean visible")]
+    InvalidNodeVisibility { node: usize },
+
     #[error("Missing data blob")]
     MissingBlob,
 

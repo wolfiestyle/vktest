@@ -58,12 +58,87 @@ pub enum GltfImagePolicy {
 
 #[derive(Debug, Default, Clone)]
 pub struct SceneData {
+    /// Mapping from flat draw and view records to their authored pose slots.
+    pub node_bindings: Option<std::sync::Arc<NodeBindings>>,
     pub name: Option<String>,
     pub instances: Vec<MeshInstance>,
     /// Mutually exclusive sets of mesh instances, ordered from fine to coarse.
     pub lod_groups: Vec<LodGroup>,
     pub cameras: Vec<Camera>,
     pub lights: Vec<LightData>,
+}
+
+/// Parent-first evaluation layout shared by all instances of this scene.
+#[derive(Debug, Default)]
+pub struct NodeBindings {
+    pub(crate) authored_len: usize,
+    pub(crate) nodes: Vec<NodeLink>,
+    pub(crate) meshes: Vec<usize>,
+    pub(crate) cameras: Vec<usize>,
+    pub(crate) lights: Vec<usize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct NodeLink {
+    pub node: vktest_shared::hierarchy::NodeId,
+    pub depth: usize,
+    pub parent: Option<usize>,
+    // Detached alternatives inherit the high root's visibility, but use its parent's transform.
+    pub visibility_parent: Option<usize>,
+    pub visible: bool,
+}
+
+impl NodeBindings {
+    /// Bind flat arrays in prefab preorder, preserving same-node binding order.
+    /// The glTF compatibility adapter supplies its own breadth-first order.
+    pub fn from_prefab(bound: &vktest_shared::bindings::BoundHierarchy, id: vktest_shared::hierarchy::PrefabId) -> Option<Self> {
+        let pose = bound.hierarchy.prefab(id)?.default_pose(None);
+        let mut map = Self::from_pose(&pose);
+        for (slot, entry) in pose.iter().enumerate() {
+            map.meshes
+                .extend(std::iter::repeat_n(slot, bound.meshes.for_node(entry.node).len()));
+            map.cameras
+                .extend(std::iter::repeat_n(slot, bound.cameras.for_node(entry.node).len()));
+            map.lights
+                .extend(std::iter::repeat_n(slot, bound.lights.for_node(entry.node).len()));
+        }
+        Some(map)
+    }
+
+    pub(crate) fn from_pose(pose: &[vktest_shared::hierarchy::PosedNode]) -> Self {
+        let nodes = pose
+            .iter()
+            .map(|entry| NodeLink {
+                node: entry.node,
+                depth: entry.depth,
+                parent: entry.parent,
+                visibility_parent: entry.parent,
+                visible: entry.visible,
+            })
+            .collect();
+        Self {
+            nodes,
+            authored_len: pose.len(),
+            ..Default::default()
+        }
+    }
+}
+
+impl SceneData {
+    /// Default visibility after applying the mesh override and inherited node state.
+    pub fn mesh_visible(&self, index: usize) -> bool {
+        self.instances[index].enabled && self.node_bindings.as_ref().is_none_or(|map| map.nodes[map.meshes[index]].visible)
+    }
+
+    /// Lights contributing to the default pose, in authored scene order.
+    pub fn visible_lights(&self) -> impl Iterator<Item = &LightData> {
+        self.lights.iter().enumerate().filter_map(|(i, light)| {
+            self.node_bindings
+                .as_ref()
+                .is_none_or(|map| map.nodes[map.lights[i]].visible)
+                .then_some(light)
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

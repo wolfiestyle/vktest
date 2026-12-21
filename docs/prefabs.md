@@ -1,9 +1,9 @@
 # Documents, prefabs and runtime scenes
 
-**Status — phases 1 through 3 implemented.** The [glTF adapter](../vkengine/src/gltf/prefab.rs)
+**Status — phases 1 through 4 implemented.** The [glTF adapter](../vkengine/src/gltf/prefab.rs)
 derives flat scenes from native prefab views. [Runtime worlds](../vkengine/src/scene/runtime.rs)
-own instances independently of uploaded models. Node editing and attachments
-remain proposals. See [Engine architecture](architecture.md)
+own instances independently of uploaded models and support node edits.
+Attachments and playback remain proposals. See [Engine architecture](architecture.md)
 and the [incremental plan](#incremental-plan) for the migration.
 
 Keep the authored hierarchy in an immutable document. A **prefab** is a
@@ -211,8 +211,9 @@ separate from application enablement, viewer mesh overrides, LOD and
 frustum tests. Visibility defaults to true. Animation can change local
 visibility without undoing an application disable. Continue evaluating
 transforms required by cameras or skin joints even under hidden nodes.
-Define behavior for disabled camera selection and external joint consumers
-before adding those consumers. Use an affine transform when preserving
+Disabled cameras leave the active scene list until re-enabled. Applications
+own their current view and should refresh camera selection after disabling
+a camera. Define external joint behavior when adding skins. Use an affine transform when preserving
 world space would otherwise lose shear.
 
 ## From instances to indirect draws
@@ -303,9 +304,14 @@ instantiated and teardown with GPU work in flight.
 
 ### 4. Enable node edits and inherited visibility
 
-Add per-instance state, setters and dirty propagation from evaluated
-nodes to bound meshes, lights and cameras. Import `KHR_node_visibility`. Support disabling and
-restoring nodes. Initially reuse the existing renderer refresh path.
+The [node API](../vkengine/src/scene/nodes.rs) stages edits to a single
+instance and updates its flat records immediately. It scans the instance
+in parent-first order and skips evaluation where local and inherited
+inputs are unchanged. A failed transform leaves the prior pose intact.
+Detached LOD levels inherit their high root's visibility and enablement,
+while following its parent for transforms. The renderer still uses its
+existing refresh path. Batching several edits into one scan remains an
+optimization for animation.
 
 **Verify** hiding a parent and restoring it preserves hidden children.
 Check independent copies, hidden lights, usable cameras, mirrored transforms,

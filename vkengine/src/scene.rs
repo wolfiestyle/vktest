@@ -11,6 +11,9 @@ mod environment;
 mod frustum;
 pub(crate) mod material;
 mod mesh;
+mod nodes;
+pub use nodes::{NodeRef, NodeState};
+pub use vktest_shared::hierarchy::{LocalTransform, NodeId};
 mod placement;
 mod probes;
 mod runtime;
@@ -609,6 +612,14 @@ impl SceneRenderer {
     /// Move the whole placement relative to the transforms saved when it was created.
     pub fn set_placement_transform(&mut self, placement: PlacementId, transform: Affine3A) -> VulkanResult<()> {
         let (scene, placements, opaque) = self.scene_with_placements_mut(placement.scene)?;
+        if placements
+            .get(placement.id)?
+            .prefab
+            .as_ref()
+            .is_some_and(|p| p.asset.scene.node_bindings.is_some())
+        {
+            return nodes::update(scene, placements, opaque, placement.id, nodes::Edit::Root(transform));
+        }
         let placement = placements.get_mut(placement.id)?;
         let transforms = placement.transforms(transform)?;
         if let Some(prefab) = &placement.prefab {
@@ -1133,7 +1144,7 @@ impl SceneRenderer {
             }
             for &index in &opaque.blended_meshes {
                 let mesh = &mut meshes[index];
-                let visible = mesh.enabled
+                let visible = mesh.is_visible()
                     && mesh.lod_visible
                     && match mesh.cull_blended(engine) {
                         Ok(()) => mesh.visible_blended_count() != 0,

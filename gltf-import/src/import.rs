@@ -10,7 +10,7 @@ use image::{DynamicImage, ImageFormat};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::ops;
 use std::path::Path;
 use std::sync::Arc;
@@ -52,14 +52,70 @@ impl GltfImport {
         let directory = ModelDirectory::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
         // The caller selects the model path. Only URIs from the model are confined to its directory.
         let file = File::open(path).map_err(|err| ImportError::Io(err, path.into()))?;
-        let gltf = gltf::Gltf::from_reader_without_validation(BufReader::new(file))?;
+        let mut reader = BufReader::new(file);
+        let gltf = match gltf::Gltf::from_reader_without_validation(&mut reader) {
+            Err(err @ gltf::Error::Deserialize(_)) => {
+                reader.rewind().map_err(gltf::Error::from)?;
+                Self::without_pointer_channels(reader, err)?
+            }
+            result => result?,
+        };
         Self::parse(gltf, Some(directory))
+    }
+
+    // gltf-json requires a target node even for optional pointer channels.
+    // Retry only failed deserialization, preserving ordinary channels and the GLB payload.
+    fn without_pointer_channels(mut reader: impl BufRead, original: gltf::Error) -> ImportResult<gltf::Gltf> {
+        let (mut root, blob): (json::Value, _) = if reader.fill_buf().map_err(gltf::Error::from)?.starts_with(b"glTF") {
+            let glb = gltf::binary::Glb::from_reader(reader).map_err(gltf::Error::from)?;
+            (
+                json::deserialize::from_slice(&glb.json).map_err(gltf::Error::from)?,
+                glb.bin.map(Cow::into_owned),
+            )
+        } else {
+            (json::deserialize::from_reader(reader).map_err(gltf::Error::from)?, None)
+        };
+        const POINTER: &str = "KHR_animation_pointer";
+        if root["extensionsRequired"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == POINTER))
+        {
+            return Err(ImportError::UnsupportedExtensions(vec![POINTER.into()]));
+        }
+        if !root["extensionsUsed"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == POINTER))
+        {
+            return Err(original.into());
+        }
+        let mut removed = 0;
+        if let Some(animations) = root.get_mut("animations").and_then(json::Value::as_array_mut) {
+            animations.retain_mut(|animation| {
+                let Some(channels) = animation.get_mut("channels").and_then(json::Value::as_array_mut) else {
+                    return true;
+                };
+                let before = channels.len();
+                channels.retain(|channel| {
+                    let target = &channel["target"];
+                    !(target["path"] == "pointer" && target["extensions"][POINTER]["pointer"].is_string())
+                });
+                removed += before - channels.len();
+                before == 0 || !channels.is_empty()
+            });
+        }
+        if removed == 0 {
+            return Err(original.into());
+        }
+        tracing::debug!(removed, "Skipping optional animation pointer channels");
+        let bytes = json::serialize::to_vec(&root).map_err(gltf::Error::from)?;
+        let document = Document::from_json_without_validation(json::deserialize::from_slice(&bytes).map_err(gltf::Error::from)?);
+        Ok(gltf::Gltf { document, blob })
     }
 
     fn parse(gltf: gltf::Gltf, directory: Option<ModelDirectory>) -> ImportResult<Self> {
         // gltf-json parses volume materials with the feature enabled, but omits
         // the extension from its required-extension allowlist.
-        let mut extra_supported = vec![DRACO_EXTENSION, "KHR_materials_volume"];
+        let mut extra_supported = vec![DRACO_EXTENSION, "KHR_materials_volume", "KHR_node_visibility"];
         if !gltf.document.materials().any(|m| m.extension_value("MSFT_lod").is_some()) {
             extra_supported.push("MSFT_lod");
         }
@@ -99,6 +155,13 @@ impl GltfImport {
         });
         if !errors.is_empty() {
             return Err(gltf::Error::Validation(errors).into());
+        }
+        for node in gltf.document.nodes() {
+            if let Some(ext) = node.extension_value("KHR_node_visibility")
+                && (!ext.is_object() || ext.get("visible").is_some_and(|value| !value.is_boolean()))
+            {
+                return Err(ImportError::InvalidNodeVisibility { node: node.index() });
+            }
         }
 
         let image_count = gltf.document.images().len();
@@ -198,7 +261,10 @@ impl GltfData {
     }
 
     pub fn from_memory(bytes: &[u8]) -> ImportResult<Self> {
-        let gltf = gltf::Gltf::from_slice_without_validation(bytes)?;
+        let gltf = match gltf::Gltf::from_slice_without_validation(bytes) {
+            Err(err @ gltf::Error::Deserialize(_)) => GltfImport::without_pointer_channels(bytes, err)?,
+            result => result?,
+        };
         GltfImport::parse(gltf, None)?.import()
     }
 

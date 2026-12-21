@@ -43,7 +43,7 @@ impl Scene {
     pub fn visible_bounds(&self) -> Option<Aabb> {
         self.meshes
             .iter()
-            .filter(|mesh| mesh.enabled && mesh.lod_base)
+            .filter(|mesh| mesh.is_visible() && mesh.lod_base)
             .flat_map(|mesh| {
                 mesh.mesh
                     .opaque
@@ -63,8 +63,9 @@ pub struct SceneMesh {
     visible_blended: Vec<usize>,
     prepared_blend: Option<PreparedBlend>,
     pub name: String,
-    /// Visibility flag for callers to check when scheduling draws.
+    /// Application override. Use is_visible() to include node state.
     pub enabled: bool,
+    pub(super) node_visible: bool,
     pub(super) lod_base: bool,
     pub(super) lod_visible: bool,
 }
@@ -130,6 +131,11 @@ impl UploadedMesh {
 }
 
 impl SceneMesh {
+    /// Visibility before LOD selection and frustum culling.
+    pub fn is_visible(&self) -> bool {
+        self.enabled && self.node_visible
+    }
+
     /// Whether this instance belongs to the selected level, independent of user visibility.
     pub fn lod_visible(&self) -> bool {
         self.lod_visible
@@ -161,6 +167,7 @@ impl SceneMesh {
             mesh,
             name,
             enabled,
+            node_visible: true,
             lod_base: true,
             lod_visible: true,
         })
@@ -169,6 +176,7 @@ impl SceneMesh {
     pub(super) fn instantiate(&self, engine: &VulkanEngine, transform: Affine3A) -> VulkanResult<Self> {
         let mut mesh = Self::new(engine, Arc::clone(&self.mesh), transform, self.name.clone(), self.enabled)?;
         mesh.lod_base = self.lod_base;
+        mesh.node_visible = self.node_visible;
         mesh.lod_visible = self.lod_base;
         Ok(mesh)
     }
@@ -229,7 +237,7 @@ impl SceneMesh {
 
     fn cull(&mut self, engine: &VulkanEngine) -> VulkanResult<()> {
         self.prepared_blend = None;
-        if !self.lod_visible {
+        if !self.is_visible() || !self.lod_visible {
             self.visible_opaque.clear();
             self.visible_blended.clear();
             return Ok(());
@@ -354,7 +362,7 @@ impl OpaqueInstance {
         Self {
             mesh_index,
             transform: mesh.renderer.model,
-            enabled: mesh.enabled && mesh.lod_base,
+            enabled: mesh.is_visible() && mesh.lod_base,
             front_face: mesh.renderer.front_face(),
         }
     }
@@ -539,8 +547,15 @@ impl OpaqueScene {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORD_UPLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OpaqueLayout {
     fn upload_records(engine: &VulkanEngine, instances: &[OpaqueInstance], draw_records: &[(u32, u32)]) -> VulkanResult<Arc<VkBuffer>> {
+        #[cfg(test)]
+        RECORD_UPLOADS.set(RECORD_UPLOADS.get() + 1);
         let mut upload = MeshFrameUpload::default();
         for instance in instances {
             upload.push_instance(instance.transform, instance.enabled)?;

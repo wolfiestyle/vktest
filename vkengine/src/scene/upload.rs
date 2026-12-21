@@ -155,7 +155,7 @@ pub(super) fn upload_model(
                     name: scene.name.clone(),
                     meshes: instances,
                     cameras: scene.cameras.clone(),
-                    lights: scene.lights.clone(),
+                    lights: scene.visible_lights().copied().collect(),
                 })
             })
             .collect::<VulkanResult<Vec<_>>>()?
@@ -208,7 +208,11 @@ pub(super) fn instantiate_meshes(
                 .clone()
                 .or_else(|| mesh.name.clone())
                 .unwrap_or_else(|| format!("Mesh instance {index}"));
-            SceneMesh::new(engine, Arc::clone(mesh), transform, name, instance.enabled)
+            let mut mesh = SceneMesh::new(engine, Arc::clone(mesh), transform, name, instance.enabled)?;
+            if let Some(map) = &scene.node_bindings {
+                mesh.node_visible = map.nodes[map.meshes[index]].visible;
+            }
+            Ok(mesh)
         })
         .collect::<VulkanResult<Vec<_>>>()?;
     for group in &scene.lod_groups {

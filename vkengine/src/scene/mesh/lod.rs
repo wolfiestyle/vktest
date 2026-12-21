@@ -45,7 +45,7 @@ impl LodViews {
         for (&index, desired) in self.grouped.iter().zip(&mut self.desired) {
             let instance = &instances[index];
             let mesh = &scene.meshes[instance.mesh_index];
-            *desired = mesh.enabled && mesh.lod_visible;
+            *desired = mesh.is_visible() && mesh.lod_visible;
             full_detail &= *desired == instance.enabled;
         }
         if full_detail {

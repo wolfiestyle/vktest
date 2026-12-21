@@ -33,17 +33,20 @@ pub(super) struct PrefabAsset {
 
 pub(super) struct PrefabInstance {
     pub asset: Arc<PrefabAsset>,
+    pub pose: Vec<NodeState>,
     pub camera_start: usize,
+    pub camera_count: usize,
     pub light_start: usize,
+    pub light_count: usize,
 }
 
 impl PrefabInstance {
     pub fn cameras(&self) -> Range<usize> {
-        self.camera_start..self.camera_start + self.asset.scene.cameras.len()
+        self.camera_start..self.camera_start + self.camera_count
     }
 
     pub fn lights(&self) -> Range<usize> {
-        self.light_start..self.light_start + self.asset.scene.lights.len()
+        self.light_start..self.light_start + self.light_count
     }
 }
 
@@ -108,7 +111,7 @@ impl SceneRenderer {
         Ok(())
     }
 
-    fn world(&self, scene: SceneId) -> VulkanResult<&World> {
+    pub(super) fn world(&self, scene: SceneId) -> VulkanResult<&World> {
         if scene.renderer != self.id || scene.model.is_some() {
             return Err(VkError::invalid_argument(
                 "runtime scene",
@@ -151,14 +154,23 @@ impl SceneRenderer {
         let model = self.model(source.model)?;
         let asset = Arc::clone(&model.prefabs[source.index]);
         let locals: Vec<_> = asset.scene.instances.iter().map(|mesh| mesh.transform).collect();
-        let transforms = world_transforms(transform, &locals)?;
-        let (cameras, lights) = asset.transformed(transform)?;
-        let meshes = upload::instantiate_meshes(&self.engine, &model.assets.meshes, &asset.scene, transforms)?;
+        let pose = nodes::initial_pose(&asset, transform)?;
+        let (cameras, lights) = nodes::views(&asset, &pose, transform)?;
+        let meshes = if let Some(map) = &asset.scene.node_bindings {
+            let worlds = map.meshes.iter().map(|&slot| pose[slot].world);
+            upload::instantiate_meshes(&self.engine, &model.assets.meshes, &asset.scene, worlds)?
+        } else {
+            let transforms = world_transforms(transform, &locals)?;
+            upload::instantiate_meshes(&self.engine, &model.assets.meshes, &asset.scene, transforms)?
+        };
         let mut groups = asset.scene.lod_groups.clone();
         let prefab = PrefabInstance {
             asset,
+            pose,
             camera_start: world.scene.cameras.len(),
+            camera_count: cameras.len(),
             light_start: world.scene.lights.len(),
+            light_count: lights.len(),
         };
         let (scene, placements, opaque) = self.scene_with_placements_mut(destination)?;
         let id = placements.append(scene.meshes.len(), locals, transform, Some(prefab))?;

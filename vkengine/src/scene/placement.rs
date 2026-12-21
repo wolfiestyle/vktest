@@ -28,6 +28,10 @@ impl Placement {
 }
 
 impl Placements {
+    pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.entries.iter().map(|entry| entry.id)
+    }
+
     pub(super) fn original_len(&self, scene_len: usize) -> usize {
         self.entries.first().map_or(scene_len, |placement| placement.start)
     }
@@ -69,6 +73,18 @@ impl Placements {
         Ok(&mut self.entries[index])
     }
 
+    pub(super) fn resize_views(&mut self, id: u64, cameras: usize, lights: usize) {
+        let index = self.index(id).expect("validated instance");
+        let (before, after) = self.entries.split_at_mut(index + 1);
+        let current = before[index].prefab.as_mut().expect("validated prefab");
+        for next in after.iter_mut().filter_map(|p| p.prefab.as_mut()) {
+            next.camera_start = next.camera_start - current.camera_count + cameras;
+            next.light_start = next.light_start - current.light_count + lights;
+        }
+        current.camera_count = cameras;
+        current.light_count = lights;
+    }
+
     pub(super) fn remove(&mut self, id: u64) -> VulkanResult<Range<usize>> {
         let index = self.index(id)?;
         let removed = self.entries.remove(index);
@@ -76,8 +92,8 @@ impl Placements {
         for placement in &mut self.entries[index..] {
             placement.start -= range.len();
             if let (Some(old), Some(next)) = (&removed.prefab, &mut placement.prefab) {
-                next.camera_start -= old.asset.scene.cameras.len();
-                next.light_start -= old.asset.scene.lights.len();
+                next.camera_start -= old.camera_count;
+                next.light_start -= old.light_count;
             }
         }
         Ok(range)

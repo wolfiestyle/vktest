@@ -81,6 +81,7 @@ model tree. Memory imports have no directory to resolve external files.
 | --- | --- |
 | Geometry | Indexed and non-indexed primitives, including [Draco](src/draco.rs) via `KHR_draco_mesh_compression` |
 | Lighting | Cameras and `KHR_lights_punctual` |
+| Visibility | `KHR_node_visibility` including required use. The local flag defaults to true and prefab evaluation propagates it to descendants |
 | Materials | Metallic-roughness, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_materials_ior`, `KHR_materials_transmission` and `KHR_materials_volume` |
 | Textures | `KHR_texture_transform`, alternate images from `KHR_texture_basisu` and `EXT_texture_webp` |
 | Detail levels | Node `MSFT_lod` with optional `extras.MSFT_screencoverage` |
@@ -89,6 +90,12 @@ The loader checks required extensions before document validation. An
 unsupported required extension, including `MSFT_texture_dds`, fails import.
 Reading alternative texture references and decoding the selected GPU
 format are separate operations. KTX2 data can reach the renderer as bytes.
+
+The importer reads static visibility. If the glTF parser rejects a file
+with optional `KHR_animation_pointer` channels, the importer retries
+without those channels and drops animations left empty. The returned
+document reflects that filtering. Ordinary animation channels remain.
+Required pointer animation is unsupported.
 
 For node LOD, coverage hints must decrease strictly within [0, 1] and
 include one entry per level, including the last cutoff. Invalid hints are

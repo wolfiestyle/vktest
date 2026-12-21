@@ -9,7 +9,7 @@ depending on the viewer or the glTF importer.
 
 The [document and prefab design](prefabs.md) explains the separation
 between authored scenes and mutable runtime scenes and the remaining
-work on node editing, attachments and animation.
+work on attachments and animation.
 
 ## Crate boundaries
 
@@ -62,6 +62,9 @@ flowchart TD
    for each authored prefab. An `InstanceId` identifies one occurrence
    within a world. [Placement code](../vkengine/src/scene/placement.rs)
    tracks mesh, camera and light ranges as objects move or disappear.
+   [Node edits](../vkengine/src/scene/nodes.rs) update the instance pose
+   and refresh these ranges before returning. Camera movement alone
+   does not evaluate the hierarchy.
    Legacy model-owned scenes and mesh-only placements remain available.
 5. **Prepare a view.** On first render the scene builds its opaque draw
    layout. Later frames refresh changed state and apply camera-dependent

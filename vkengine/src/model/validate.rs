@@ -7,6 +7,8 @@ use thiserror::Error;
 pub enum ModelError {
     #[error("authored prefab count does not match the number of flat scenes")]
     PrefabCount,
+    #[error("scene {scene} has inconsistent node bindings")]
+    NodeBindings { scene: usize },
     #[error("scene {scene} has an invalid LOD group {group}")]
     LodGroup { scene: usize, group: usize },
     #[error("default scene index {0} is out of range")]
@@ -51,6 +53,17 @@ impl ModelData {
             return Err(ModelError::DefaultScene(index));
         }
         for (scene, data) in self.scenes.iter().enumerate() {
+            if let Some(map) = &data.node_bindings
+                && (map.meshes.len() != data.instances.len()
+                    || map.cameras.len() != data.cameras.len()
+                    || map.lights.len() != data.lights.len()
+                    || self
+                        .hierarchy
+                        .as_ref()
+                        .is_none_or(|h| map.nodes.iter().any(|n| n.node.0 >= h.hierarchy.nodes().len())))
+            {
+                return Err(ModelError::NodeBindings { scene });
+            }
             let mut assigned = std::collections::HashSet::new();
             for (group, lod) in data.lod_groups.iter().enumerate() {
                 if lod.levels.len() < 2

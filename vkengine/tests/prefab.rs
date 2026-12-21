@@ -72,6 +72,23 @@ fn preserves_breadth_first_order_across_shared_subtrees() {
 }
 
 #[test]
+#[ignore = "set GLTF_SAMPLE_MODELS to the Models directory of glTF-Sample-Assets"]
+fn sample_visibility_defaults() {
+    let root = std::path::PathBuf::from(std::env::var_os("GLTF_SAMPLE_MODELS").unwrap());
+    for (name, mesh_count, light_count) in [("NodeVisibilityTest", 3, 0), ("CubeVisibility", 2, 0), ("LightVisibility", 1, 2)] {
+        let path = root.join(name).join("glTF").join(format!("{name}.gltf"));
+        let model = ModelData::try_from(GltfData::from_file(path).unwrap()).unwrap();
+        let scene = &model.scenes[model.default_scene.unwrap_or(0)];
+        assert_eq!(
+            (0..scene.instances.len()).filter(|&i| scene.mesh_visible(i)).count(),
+            mesh_count,
+            "{name}"
+        );
+        assert_eq!(scene.visible_lights().count(), light_count, "{name}");
+    }
+}
+
+#[test]
 fn asset_only_document_has_no_implicit_scene() {
     compare_flat_scenes(&GltfData::from_memory(br#"{"asset":{"version":"2.0"},"nodes":[{}]}"#).unwrap());
 }

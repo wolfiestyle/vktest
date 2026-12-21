@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{LodGroup, LodLevel};
+use crate::model::{LodGroup, LodLevel, NodeBindings, NodeLink};
 use glam::Affine3A;
 use gltf_import::NodeLod;
 use vktest_shared::bindings::BoundHierarchy;
@@ -12,7 +12,7 @@ pub(super) struct Location {
 
 pub(super) fn append(
     gltf: &GltfData, bound: &BoundHierarchy, groups: &[NodeLod], scene: &mut SceneData, pose: &[PosedNode],
-    indices: &HashMap<NodeId, Location>,
+    indices: &HashMap<NodeId, Location>, map: &mut NodeBindings,
 ) -> VulkanResult<()> {
     let hierarchy = &bound.hierarchy;
     let resolve = |id| {
@@ -51,11 +51,23 @@ pub(super) fn append(
         }];
         let parent = pose[location.slot].parent.map_or(Affine3A::IDENTITY, |slot| pose[slot].world);
         let start = scene.instances.len();
+        let node_start = map.nodes.len();
         for (level, &root) in group.alternatives.iter().enumerate() {
             // An alternative is a sibling of the high node, not its child.
             let first = scene.instances.len();
+            let offset = map.nodes.len();
             for entry in hierarchy.select(&[resolve(root)?])?.default_pose(Some(parent)) {
+                let slot = map.nodes.len();
+                let local_parent = entry.parent.map(|p| offset + p);
+                map.nodes.push(NodeLink {
+                    node: entry.node,
+                    depth: pose[location.slot].depth + entry.depth,
+                    parent: local_parent.or(pose[location.slot].parent),
+                    visibility_parent: local_parent.or(Some(location.slot)),
+                    visible: entry.visible && pose[location.slot].visible,
+                });
                 prefab::append_meshes(gltf, bound, &entry, scene)?;
+                map.meshes.resize(scene.instances.len(), slot);
             }
             levels.push(LodLevel {
                 min_coverage: threshold(level + 1),
@@ -65,6 +77,8 @@ pub(super) fn append(
         if levels.iter().any(|l| l.instances.is_empty()) {
             // Non-geometry alternatives cannot replace a rendered mesh group.
             scene.instances.truncate(start);
+            map.meshes.truncate(start);
+            map.nodes.truncate(node_start);
         } else {
             scene.lod_groups.push(LodGroup { levels });
         }

@@ -256,29 +256,10 @@ impl Gui {
                     ui.add_space(10.0);
                     light_controls(ui, lights, num_lights);
                     ui.add_space(10.0);
-                    let meshes = &renderer.scene(*cur_scene).unwrap().meshes;
-                    if has_model || !meshes.is_empty() {
-                        let mut edits = Vec::new();
-                        ui.collapsing(format!("{} Meshes", meshes.len()), |ui| {
-                            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                                for (index, mesh) in meshes.iter().enumerate() {
-                                    let mut visible = mesh.enabled;
-                                    if ui.checkbox(&mut visible, &mesh.name).changed() {
-                                        edits.push((index, visible));
-                                    }
-                                }
-                            });
-                        });
-                        if !edits.is_empty() {
-                            let mut meshes = renderer.scene_meshes_mut(*cur_scene).unwrap();
-                            let mut start = 0;
-                            for (index, visible) in edits {
-                                *meshes.nth(index - start).unwrap().visible = visible;
-                                start = index + 1;
-                            }
-                        }
+                    if has_model {
+                        node_controls(ui, renderer, *cur_scene, lights, num_lights);
+                        ui.add_space(10.0);
                     }
-                    ui.add_space(10.0);
                     background.show(ui, renderer, has_environment);
                     ui.horizontal(|ui| {
                         output.open_files |= ui.button("Open files…").clicked();
@@ -631,6 +612,51 @@ fn show_stats(ui: &mut egui::Ui, renderer: &SceneRenderer, scene: SceneId, timin
             }
         };
         ui.label(label);
+    }
+}
+
+fn node_controls(ui: &mut egui::Ui, renderer: &mut SceneRenderer, scene: SceneId, lights: &mut Vec<LightData>, num_lights: &mut usize) {
+    let mut edit = None;
+    ui.collapsing("Node visibility", |ui| {
+        for (index, instance) in renderer.instances(scene).unwrap().enumerate() {
+            let Some(prefab) = renderer.instance_prefab(instance).unwrap() else {
+                continue;
+            };
+            let nodes = renderer.instance_nodes(instance).unwrap();
+            ui.push_id(index, |ui| {
+                ui.label(format!("{} · {}", index + 1, prefab.name.unwrap_or("Prefab")));
+                egui::ScrollArea::vertical()
+                    .max_height(250.)
+                    .show_rows(ui, ui.spacing().interact_size.y, nodes.len(), |ui, rows| {
+                        for (target, depth, state) in nodes.skip(rows.start).take(rows.len()) {
+                            let node = &prefab.hierarchy().nodes()[target.node.0];
+                            let mut visible = state.visible;
+                            ui.horizontal(|ui| {
+                                ui.add_space(depth.min(20) as f32 * 10.);
+                                let name = node.data.name.as_deref().unwrap_or("Node");
+                                if ui.checkbox(&mut visible, format!("{name} [{}]", node.source.0)).changed() {
+                                    edit = Some((target, visible));
+                                }
+                                if visible && !state.effective_visible {
+                                    ui.weak("Hidden by parent");
+                                }
+                            });
+                        }
+                    });
+            });
+        }
+    });
+    if let Some((target, visible)) = edit {
+        let count = renderer.scene(scene).unwrap().lights.len();
+        if let Err(err) = renderer.set_node_visible(target, visible) {
+            tracing::warn!(%err, "Could not update node visibility");
+        } else {
+            let active = &renderer.scene(scene).unwrap().lights;
+            if count != active.len() {
+                lights.clone_from(active);
+                *num_lights = lights.len();
+            }
+        }
     }
 }
 

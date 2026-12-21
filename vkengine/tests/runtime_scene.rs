@@ -5,7 +5,7 @@ use std::sync::Arc;
 use vkengine::Camera;
 use vkengine::gltf::import::GltfData;
 use vkengine::model::{MeshId, ModelData};
-use vkengine::scene::{Frame, FrameOutcome, SceneRenderer};
+use vkengine::scene::{Frame, FrameOutcome, LocalTransform, NodeId, NodeRef, SceneRenderer};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::EventLoopBuilderExtWindows as _;
 #[cfg(target_os = "linux")]
@@ -69,12 +69,71 @@ fn independent_worlds_retain_prefabs_after_unload() -> Result<(), Box<dyn std::e
         })
     };
     assert_eq!(draw(&mut renderer, a)?, FrameOutcome::Presented);
+    let parent = NodeRef {
+        instance: first,
+        node: NodeId(0),
+    };
+    let child = NodeRef {
+        instance: first,
+        node: NodeId(1),
+    };
+    assert!(
+        renderer
+            .node_state(NodeRef {
+                instance: camera_only,
+                ..parent
+            })
+            .is_err()
+    );
+    renderer.set_node_visible(parent, false)?;
+    assert!(!renderer.scene(a)?.meshes[0].is_visible());
+    assert!(renderer.scene(a)?.meshes[1].is_visible());
+    assert_eq!(renderer.scene(a)?.lights.len(), 2);
+    assert_eq!(renderer.scene(a)?.cameras.len(), 3);
+    assert!(renderer.node_state(child)?.visible);
+    assert!(!renderer.node_state(child)?.effective_visible);
+    assert_eq!(draw(&mut renderer, a)?, FrameOutcome::Presented);
+    renderer.set_node_visible(child, false)?;
+    renderer.set_node_visible(parent, true)?;
+    assert!(!renderer.node_state(child)?.effective_visible);
+    renderer.set_node_enabled(parent, false)?;
+    renderer.set_node_visible(child, true)?;
+    assert_eq!(renderer.scene(a)?.lights.len(), 2);
+    assert_eq!(renderer.scene(a)?.cameras.len(), 2);
+    renderer.set_node_enabled(parent, true)?;
+    assert_eq!(renderer.scene(a)?.lights.len(), 3);
+    assert_eq!(renderer.scene(a)?.cameras.len(), 3);
+    let reflected = Affine3A::from_translation(Vec3::NEG_Z * 4.) * Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    renderer.set_node_transform(parent, LocalTransform::Matrix(reflected))?;
+    assert_eq!(renderer.scene(a)?.cameras[0].position.z, -3.);
+    assert_eq!(renderer.scene(a)?.lights[0].pos.z, -3.);
+    assert_eq!(renderer.scene(a)?.meshes[0].renderer.model, reflected);
+    assert_eq!(draw(&mut renderer, a)?, FrameOutcome::Presented);
+    assert!(
+        renderer
+            .set_node_transform(parent, LocalTransform::Matrix(Affine3A::from_scale(Vec3::ZERO)))
+            .is_err()
+    );
+    assert_eq!(renderer.node_state(parent)?.world, reflected);
+    *renderer.scene_meshes_mut(a)?.next().unwrap().visible = false;
+    renderer.set_node_visible(parent, false)?;
+    renderer.set_node_visible(parent, true)?;
+    assert!(!renderer.scene(a)?.meshes[0].is_visible());
+    renderer.set_node_enabled(parent, false)?;
     renderer.remove_instance(camera_only)?;
     renderer.remove_instance(first)?;
+    assert!(renderer.node_state(parent).is_err());
     assert!(renderer.remove_instance(first).is_err());
     renderer.unload_models(&[model])?;
     assert!(renderer.instantiate(a, template, Affine3A::IDENTITY).is_err());
     assert_eq!(renderer.instance_prefab(second)?.unwrap().name, Some("Triangle"));
+    let light = NodeRef {
+        instance: second,
+        node: NodeId(1),
+    };
+    renderer.set_node_visible(light, false)?;
+    assert!(renderer.scene(a)?.lights.is_empty());
+    renderer.set_node_visible(light, true)?;
     let rotated = Affine3A::from_rotation_y(std::f32::consts::FRAC_PI_2);
     renderer.set_instance_transform(second, rotated)?;
     assert!(renderer.set_instance_transform(second, Affine3A::from_scale(Vec3::ZERO)).is_err());
