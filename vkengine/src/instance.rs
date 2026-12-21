@@ -111,9 +111,14 @@ impl VulkanInstance {
         } else if DEBUG_UTILS_REQUESTED {
             tracing::warn!(extension = "VK_EXT_debug_utils", "Vulkan debug labels are disabled");
         }
-        for &name in &extension_names {
-            tracing::debug!(extension = ?unsafe { CStr::from_ptr(name) }, "Enabling Vulkan instance extension");
-        }
+        tracing::debug!(
+            extensions = %std::fmt::from_fn(|f| {
+                // SAFETY: The window backend and Ash provide static, nul-terminated extension names.
+                let names = extension_names.iter().map(|&name| unsafe { CStr::from_ptr(name) });
+                f.debug_list().entries(names).finish()
+            }),
+            "Enabling Vulkan instance extensions"
+        );
 
         let layer_names = [VALIDATION_LAYER.as_ptr()];
 
@@ -448,16 +453,14 @@ impl VulkanInstance {
             .dynamic_rendering(true)
             .synchronization2(true);
 
-        let extensions: Vec<_> = DEVICE_EXTENSIONS
+        let extension_names = DEVICE_EXTENSIONS
             .into_iter()
-            .filter_map(|(name, required)| {
-                required
-                    .then_some(name)
-                    .or_else(|| dev_info.extensions.contains(name).then_some(name))
-            })
-            .inspect(|&name| tracing::debug!(extension = ?name, "Enabling Vulkan device extension"))
-            .map(CStr::as_ptr)
-            .collect();
+            .filter_map(|(name, required)| (required || dev_info.extensions.contains(name)).then_some(name));
+        tracing::debug!(
+            extensions = %std::fmt::from_fn(|f| f.debug_list().entries(extension_names.clone()).finish()),
+            "Enabling Vulkan device extensions"
+        );
+        let extensions: Vec<_> = extension_names.map(CStr::as_ptr).collect();
 
         let mut portability_feats = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default().image_view_format_swizzle(true);
 
