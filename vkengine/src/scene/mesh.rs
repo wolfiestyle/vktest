@@ -815,8 +815,9 @@ struct BlendDraw<'a> {
 
 impl BlendDraw<'_> {
     fn shares_bindings(&self, other: &Self) -> bool {
+        // Packed meshes have distinct geometry objects even when all bound buffers match.
         self.frame.shares_bindings(other.frame)
-            && Arc::ptr_eq(&self.mesh.mesh.geometry, &other.mesh.mesh.geometry)
+            && self.mesh.mesh.geometry.bindings() == other.mesh.mesh.geometry.bindings()
             && Arc::ptr_eq(&self.mesh.mesh.materials, &other.mesh.mesh.materials)
     }
 }

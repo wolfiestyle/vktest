@@ -187,8 +187,9 @@ for cache invalidation and progress.
 
 [Blend preparation](../vkengine/src/scene/mesh.rs) sorts primitives across
 instances by view-space center depth, back to front, preserving ties.
-Compatible adjacent draws can batch in compositing order. Center depth
-can be ambiguous for large intersecting surfaces.
+Adjacent draws can batch across meshes when their GPU buffer bindings,
+material table, frame data and draw state match. This preserves compositing
+order. Center depth can be ambiguous for large intersecting surfaces.
 
 With HDR compositing, visible transmission can request a [scene color
 snapshot](../vkengine/src/engine/offscreen.rs). This can require an MSAA

@@ -28,7 +28,7 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
         transmission_factor,
         ..Default::default()
     };
-    let model = renderer.upload_model(&ModelData {
+    let mut data = ModelData {
         meshes: vec![MeshData {
             vertices: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]]
                 .map(|position| Vertex {
@@ -55,9 +55,9 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
             material(MeshAlphaMode::Opaque, 0.8),
         ],
         scenes: vec![SceneData {
-            instances: [-2.0, -3.0]
-                .map(|z| MeshInstance {
-                    mesh: MeshId(0),
+            instances: [(0, -2.0), (1, -3.0)]
+                .map(|(index, z)| MeshInstance {
+                    mesh: MeshId(index),
                     transform: Affine3A::from_translation(Vec3::new(0.0, 0.0, z)),
                     name: None,
                     enabled: true,
@@ -66,7 +66,10 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
             ..Default::default()
         }],
         ..Default::default()
-    })?;
+    };
+    // Separate meshes share packed buffers but have distinct geometry objects.
+    data.meshes.push(data.meshes[0].clone());
+    let model = renderer.upload_model(&data)?;
     let scene = renderer.scene_id(model, 0)?;
     let camera = Camera::default();
     let frame = || Frame {
@@ -96,8 +99,8 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
         );
         if msaa_samples == 1 {
             assert_eq!(counts.snapshot_blend_draws, 4);
-            assert!(counts.snapshot_blend_batches > 0);
-            assert!(counts.snapshot_blend_pipeline_binds > 0);
+            assert_eq!(counts.snapshot_blend_batches, 1);
+            assert_eq!(counts.snapshot_blend_pipeline_binds, 1);
             assert!(matches!(passes, TransmissionPasses::Snapshot { blend_redraw: true, .. }));
         }
     }
