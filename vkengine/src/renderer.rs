@@ -751,7 +751,7 @@ pub(crate) struct IndirectBatch {
     front_face: vk::FrontFace,
     pub(crate) pipeline: MeshPipelineVariant,
     cull_mode: vk::CullModeFlags,
-    samples_snapshot: bool,
+    pub(crate) samples_snapshot: bool,
     offset: vk::DeviceSize,
     count: u32,
 }
@@ -807,7 +807,8 @@ impl IndirectDraws {
             front_face,
         } in draws
         {
-            let pipeline = draw.pipeline_key();
+            let samples_snapshot = has_snapshot && draw.uses_scene_transmission();
+            let pipeline = draw.pipeline_key_for_pass(samples_snapshot);
             let cull_mode = draw.cull_mode;
             // The PBR shader corrects facing per instance for unculled triangles.
             let front_face = if draw.is_double_sided_triangle() {
@@ -815,7 +816,6 @@ impl IndirectDraws {
             } else {
                 front_face
             };
-            let samples_snapshot = has_snapshot && draw.uses_scene_transmission();
             match self.batches.last_mut() {
                 Some(batch)
                     if batch.group == group
@@ -1284,11 +1284,26 @@ impl MeshRenderData {
         self.alpha_mode == MeshAlphaMode::Blend || self.uses_scene_transmission()
     }
 
+    pub(crate) fn has_opaque_transmission(&self) -> bool {
+        self.alpha_mode == MeshAlphaMode::Opaque && self.uses_scene_transmission()
+    }
+
     pub(crate) fn pipeline_key(&self) -> MeshPipelineVariant {
+        self.pipeline_key_for_pass(false)
+    }
+
+    fn pipeline_key_for_pass(&self, samples_snapshot: bool) -> MeshPipelineVariant {
+        // Only the fallback blends opaque glass. Snapshot transmission writes depth
+        // for opaque coverage, and masked materials always need their discard test.
+        let alpha_mode = if !samples_snapshot && self.has_opaque_transmission() {
+            MeshAlphaMode::Blend
+        } else {
+            self.alpha_mode
+        };
         MeshPipelineVariant {
             topology: self.topology,
             shading: self.shading,
-            alpha_mode: self.alpha_mode,
+            alpha_mode,
             blend_enabled: self.uses_blending(),
             vertex_pbr: self.shading == MeshShading::Pbr && self.has_vertex_pbr,
         }
@@ -1493,7 +1508,8 @@ pub struct MaterialShadingFlags {
     pub disable_normal_map: bool,
     pub unlit_base_color_only: bool,
     pub double_sided: bool,
-    #[bits(29)]
+    pub(crate) opaque_transmission: bool,
+    #[bits(28)]
     __: u32,
 }
 
@@ -2032,7 +2048,7 @@ mod tests {
         };
         assert_eq!(blend.pipeline_key(), transmission.pipeline_key());
         let frame_indices = [6, 2, 9, 1];
-        let ordered = || {
+        let ordered = |transmission| {
             [blend, transmission, transmission, blend]
                 .into_iter()
                 .zip(frame_indices)
@@ -2049,7 +2065,7 @@ mod tests {
         };
         let mut indirect = IndirectDraws::default();
         let limit = std::num::NonZeroU32::new(4).unwrap();
-        indirect.build(ordered(), limit, true);
+        indirect.build(ordered(transmission), limit, true);
         let batches: Vec<_> = indirect
             .batches
             .iter()
@@ -2058,9 +2074,27 @@ mod tests {
         assert_eq!(batches, [(0, 1, false), (20, 2, true), (60, 1, false)]);
         assert!(indirect.commands.iter().map(|command| command.first_instance).eq(frame_indices));
 
-        indirect.build(ordered(), limit, false);
-        assert_eq!(indirect.counts(), (4, 1, 0));
-        assert!(!indirect.batches[0].samples_snapshot);
+        for alpha_mode in [MeshAlphaMode::Blend, MeshAlphaMode::Opaque, MeshAlphaMode::Mask] {
+            let glass = MeshRenderData {
+                alpha_mode,
+                ..transmission
+            };
+            indirect.build(ordered(glass), limit, true);
+            assert_eq!(indirect.batches.len(), 3);
+            assert_eq!(indirect.batches[1].pipeline.alpha_mode, alpha_mode);
+            assert!(indirect.batches[1].samples_snapshot);
+
+            indirect.build(ordered(glass), limit, false);
+            assert!(indirect.commands.iter().map(|command| command.first_instance).eq(frame_indices));
+            assert!(indirect.batches.iter().all(|batch| !batch.samples_snapshot));
+            if alpha_mode == MeshAlphaMode::Mask {
+                assert_eq!(indirect.batches.len(), 3);
+                assert_eq!(indirect.batches[1].pipeline.alpha_mode, MeshAlphaMode::Mask);
+            } else {
+                assert_eq!(indirect.counts(), (4, 1, 0));
+                assert_eq!(indirect.batches[0].pipeline, blend.pipeline_key());
+            }
+        }
     }
 
     #[test]

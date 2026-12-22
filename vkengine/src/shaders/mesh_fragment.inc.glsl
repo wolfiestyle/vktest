@@ -39,6 +39,9 @@ float meshTransmission(vec2 transmissionUV) {
 vec4 meshOutputColor(vec3 color, float baseAlpha, float metallic, vec2 transmissionUV) {
     float alpha = meshCoverage(baseAlpha);
     if (material.transmission_factor > 0.0) {
+        // Opaque glass shares the blend pipeline but ignores authored base alpha.
+        if ((draw_record.shading_flags & OPAQUE_TRANSMISSION) != 0u)
+            alpha = 1.0;
         // Retain some shaded surface color when alpha blending stands in for optical transmission.
         const float fullyTransmissiveOpacity = 0.15;
         float transmission = meshTransmission(transmissionUV) * (1.0 - clamp(metallic, 0.0, 1.0));

@@ -202,7 +202,10 @@ snapshot](../vkengine/src/engine/offscreen.rs). This can require an MSAA
 resolve, a redraw of non-transmissive blends and generation of mip levels.
 The shader samples the snapshot along the transmission direction with
 roughness-dependent filtering. Depth-writing transmissive draws precede
-alpha blends. Without a snapshot the renderer uses an alpha fallback.
+alpha blends. Without a snapshot, opaque transmissive draws share the PBR
+blend pipeline with ordinary alpha blends. A per-draw flag gives opaque
+glass full coverage before transmission reduces its opacity. Masked glass
+keeps its alpha cutoff and a separate pipeline.
 
 [SceneRenderer](../vkengine/src/scene.rs) reports `TransmissionPasses`
 for the last presented scene. The HDR path applies exposure and tone

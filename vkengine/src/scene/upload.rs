@@ -399,6 +399,7 @@ pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -
         record_index: 0,
     };
     record.shading_flags.set_double_sided(draw.is_double_sided_triangle());
+    record.shading_flags.set_opaque_transmission(draw.has_opaque_transmission());
     Ok((draw, record))
 }
 
@@ -1441,6 +1442,18 @@ mod tests {
         assert!(draw.uses_blending());
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
         assert!(record.shading_flags.double_sided());
+        assert!(!record.shading_flags.opaque_transmission());
+
+        for alpha_mode in [MeshAlphaMode::Opaque, MeshAlphaMode::Blend] {
+            let glass = MaterialDesc {
+                alpha_mode,
+                ..material.clone()
+            };
+            let (draw, record) = resolve_draw(&primitive, &glass).unwrap();
+            assert_eq!(draw.alpha_mode, alpha_mode);
+            assert_eq!(draw.pipeline_key().alpha_mode, MeshAlphaMode::Blend);
+            assert_eq!(record.shading_flags.opaque_transmission(), alpha_mode == MeshAlphaMode::Opaque);
+        }
 
         let volume = MaterialDesc {
             thickness_factor: 0.5,

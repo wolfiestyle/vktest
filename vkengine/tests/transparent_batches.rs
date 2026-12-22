@@ -110,6 +110,8 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
     assert_eq!(renderer.transmission_passes(scene), Some(TransmissionPasses::AlphaFallback));
     let counts = renderer.primitive_visibility(scene).unwrap();
     assert_eq!(counts.transparent_draws, 8);
+    assert_eq!(counts.transparent_batches, 1);
+    assert_eq!(counts.transparent_pipeline_binds, 1);
     assert_eq!(counts.snapshot_blend_batches, 0);
     assert_eq!(counts.snapshot_blend_pipeline_binds, 0);
     Ok(())

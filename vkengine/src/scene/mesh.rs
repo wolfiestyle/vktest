@@ -994,6 +994,10 @@ impl BlendPassRecorder {
                 let sh_coefficient_count = lighting.sh_coefficient_count();
                 for batch in &self.indirect.batches {
                     singletons += usize::from(batch.draw_range().len() == 1);
+                    // Snapshot pipelines are resolved separately by bind_draw_pipeline.
+                    if batch.samples_snapshot {
+                        continue;
+                    }
                     if let std::collections::hash_map::Entry::Vacant(entry) = pipelines.entry(batch.pipeline) {
                         let cache = cache.get_or_insert_with(|| engine.mesh_pipelines.lock().unwrap());
                         entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false, sh_coefficient_count)?);
