@@ -55,6 +55,11 @@ preserves scene order. A batch can issue many indexed commands with one
 indirect call. Smaller ranges allow finer rejection and ordering but require
 more candidates, bounds tests and command slots.
 
+Each mesh command buffer tracks the bound pipeline, front face and cull
+mode across binding groups. Changing model buffers still starts a new
+indirect batch, but only changed state is set again. The viewport and
+scissor are set once per mesh recording.
+
 Double-sided triangles use a common counterclockwise front face so mirrored
 and regular instances can share opaque and transparent batches. The PBR
 shader uses the transform determinant sign to correct facing after normal

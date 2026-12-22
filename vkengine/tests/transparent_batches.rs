@@ -114,5 +114,27 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
     assert_eq!(counts.transparent_pipeline_binds, 1);
     assert_eq!(counts.snapshot_blend_batches, 0);
     assert_eq!(counts.snapshot_blend_pipeline_binds, 0);
+
+    // Separate uploads force a binding change even when the draw state matches.
+    let world = renderer.create_scene();
+    let other = renderer.upload_prefabs(&data)?;
+    renderer.instantiate(world, renderer.default_prefab(model)?, Affine3A::IDENTITY)?;
+    renderer.instantiate(world, renderer.default_prefab(other)?, Affine3A::from_translation(-2.0 * Vec3::Z))?;
+    for hdr in [false, true, false] {
+        renderer.set_hdr_compositing(hdr)?;
+        assert_eq!(renderer.render(Frame { scene: world, ..frame() })?, FrameOutcome::Presented);
+        let counts = renderer.primitive_visibility(world).unwrap();
+        assert_eq!(counts.transparent_draws, 16);
+        if hdr {
+            assert_eq!(counts.snapshot_blend_batches, 2);
+            assert_eq!(counts.snapshot_blend_pipeline_binds, 1);
+            // Glass spans both groups, as does the ordinary blend at their boundary.
+            assert_eq!(counts.transparent_batches, 12);
+            assert_eq!(counts.transparent_pipeline_binds, 10);
+        } else {
+            assert_eq!(counts.transparent_batches, 2);
+            assert_eq!(counts.transparent_pipeline_binds, 1);
+        }
+    }
     Ok(())
 }

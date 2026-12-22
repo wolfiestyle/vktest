@@ -729,11 +729,15 @@ pub(crate) struct BindlessDraw<'a> {
     pub(crate) draw_records: Option<&'a VkBuffer>,
 }
 
+/// Tracks one uninterrupted mesh recording with a fixed target, vertex layout,
+/// lighting specialization and optional transmission snapshot.
 #[cfg(feature = "scene")]
 #[derive(Default)]
 pub(crate) struct MeshDrawState {
+    pipeline: Option<(MeshPipelineVariant, bool)>,
+    front_face: Option<vk::FrontFace>,
+    cull_mode: Option<vk::CullModeFlags>,
     bound_table: Option<vk::DescriptorSet>,
-    transmission_bias_set: bool,
 }
 
 #[cfg(feature = "scene")]
@@ -1056,8 +1060,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
     }
 
     fn bind_draw_resources(
-        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, lighting: MeshLighting<'_>,
-        first_pipeline: MeshPipelineVariant, first_snapshot: Option<&OpaqueSnapshot>, state: &mut MeshDrawState,
+        &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, lighting: MeshLighting<'_>, state: &mut MeshDrawState,
     ) -> VulkanResult<()> {
         let MeshLighting { irradiance, prefiltered, brdf, sh } = lighting;
         let sh = sh.map_or_else(|| engine.default_texture(), |sh| &sh.coefficients);
@@ -1074,7 +1077,6 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
             "draw records",
             "model has no draw-record buffer",
         ))?;
-        let cmd_buffer = recording.command_buffer();
         recording.bind_vertex_buffer(&self.geometry.vertex_buffer, 0, 0)?;
         if let Some(buffer) = &self.geometry.vertex_pbr_buffer {
             recording.bind_vertex_buffer(buffer, VERTEX_PBR_BINDING, 0)?;
@@ -1089,21 +1091,24 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         for texture in textures {
             recording.keep_alive(texture.storage.clone());
         }
-        // All mesh pipelines share the object/material sets and push constant ranges.
-        self.bind_draw_pipeline(engine, recording, first_pipeline, first_snapshot, lighting.sh_coefficient_count())?;
-        if let Some(snapshot) = self.snapshot.filter(|_| !state.transmission_bias_set) {
-            recording.push_constant_block(&snapshot.lod_bias())?;
-            state.transmission_bias_set = true;
-        }
-        unsafe {
+        // All mesh pipelines share the push constant ranges and dynamic viewport state.
+        if state.pipeline.is_none() {
+            if let Some(snapshot) = self.snapshot {
+                recording.push_constant_block(&snapshot.lod_bias())?;
+            }
             let rect = if self.target.color_format() == crate::engine::offscreen::PROBE_FORMAT {
                 let size = crate::engine::offscreen::PROBE_SIZE;
                 vk::Rect2D::default().extent(vk::Extent2D { width: size, height: size })
             } else {
                 engine.scene_rect()
             };
-            self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
-            self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
+            let cmd_buffer = recording.command_buffer();
+            unsafe {
+                self.device.cmd_set_viewport(cmd_buffer, 0, &[engine.scene_viewport(rect)]);
+                self.device.cmd_set_scissor(cmd_buffer, 0, &[rect]);
+            }
+        }
+        unsafe {
             let obj_buffer_info = self.frame.uniforms.descriptor();
             let frame_record_info = self.frame.records.descriptor_slice(0, self.frame.record_bytes);
             let light_buffer_info = engine.light_buffer.descriptor(engine);
@@ -1175,28 +1180,23 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
         &self, engine: &VulkanEngine, recording: &mut RecordingDrawCommands<'_>, batches: &[IndirectBatch], buffer: &VkBuffer,
         lighting: MeshLighting<'_>, state: &mut MeshDrawState,
     ) -> VulkanResult<()> {
-        let Some(first) = batches.first() else {
-            return Ok(());
-        };
-        let batch_pipeline = |batch: &IndirectBatch| (batch.pipeline, self.snapshot.filter(|_| batch.samples_snapshot));
-        let (pipeline, snapshot) = batch_pipeline(first);
-        self.bind_draw_resources(engine, recording, lighting, pipeline, snapshot, state)?;
         let indirect = buffer.handle();
         let cmd_buffer = recording.command_buffer();
-        let mut current_pipeline = (pipeline, snapshot.is_some());
-        let mut current_cull_mode = None;
-        let mut current_front_face = None;
-        for batch in batches {
-            let (pipeline, snapshot) = batch_pipeline(batch);
-            let key = (pipeline, snapshot.is_some());
-            if current_pipeline != key {
-                self.bind_draw_pipeline(engine, recording, pipeline, snapshot, lighting.sh_coefficient_count())?;
-                current_pipeline = key;
+        for (index, batch) in batches.iter().enumerate() {
+            let snapshot = self.snapshot.filter(|_| batch.samples_snapshot);
+            let key = (batch.pipeline, snapshot.is_some());
+            if state.pipeline != Some(key) {
+                self.bind_draw_pipeline(engine, recording, batch.pipeline, snapshot, lighting.sh_coefficient_count())?;
             }
+            if index == 0 {
+                // Geometry and model descriptors can change even when the pipeline does not.
+                self.bind_draw_resources(engine, recording, lighting, state)?;
+            }
+            state.pipeline = Some(key);
             unsafe {
-                if current_front_face != Some(batch.front_face) {
+                if state.front_face != Some(batch.front_face) {
                     self.device.cmd_set_front_face(cmd_buffer, batch.front_face);
-                    current_front_face = Some(batch.front_face);
+                    state.front_face = Some(batch.front_face);
                 }
                 // Thin architectural surfaces should block skylight from either side.
                 let cull = if self.target.color_format() == crate::engine::offscreen::PROBE_FORMAT {
@@ -1204,9 +1204,9 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                 } else {
                     batch.cull_mode
                 };
-                if current_cull_mode != Some(cull) {
+                if state.cull_mode != Some(cull) {
                     self.device.cmd_set_cull_mode(cmd_buffer, cull);
-                    current_cull_mode = Some(cull);
+                    state.cull_mode = Some(cull);
                 }
                 self.device
                     .cmd_draw_indexed_indirect(cmd_buffer, indirect, batch.offset, batch.count, INDEXED_INDIRECT_STRIDE);
