@@ -64,7 +64,11 @@ fn node_visibility_survives_lod_switches() -> Result<(), Box<dyn Error>> {
         );
         expected.push_back(count);
         if expected.len() > QUEUE_DEPTH {
-            assert_eq!(r.primitive_visibility(scene).unwrap().visible, expected.pop_front().unwrap());
+            let sample = r.primitive_visibility(scene).unwrap();
+            let visible = expected.pop_front().unwrap();
+            assert_eq!(sample.visible, visible);
+            // Both LODs have one blend whenever the node is visible.
+            assert_eq!(sample.transparent_batches, usize::from(visible > 0));
         }
         Ok(())
     };

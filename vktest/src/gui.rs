@@ -589,8 +589,14 @@ fn show_stats(ui: &mut egui::Ui, renderer: &SceneRenderer, scene: SceneId, timin
         ui.label("Collecting timing…");
     }
     if let Some(visibility) = renderer.primitive_visibility(scene) {
-        ui.label(format!("Visible draws {} / {}", visibility.visible, visibility.total));
-        ui.label(format!("Submitted triangles {}", visibility.triangles));
+        ui.label(format!("Visible {}/{} · Triangles {}", visibility.visible, visibility.total, visibility.triangles));
+        ui.label(format!(
+            "Batches: {} opaque · {} transparent",
+            visibility.opaque_batches, visibility.transparent_batches
+        ));
+        if visibility.snapshot_blend_batches > 0 {
+            ui.label(format!("Snapshot redraw batches {}", visibility.snapshot_blend_batches));
+        }
     }
     if let Some(transmission) = renderer.transmission_passes(scene) {
         let label = match transmission {

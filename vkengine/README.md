@@ -85,6 +85,10 @@ Forward resize events to `renderer.resize(width, height)`. Handle both
 `FrameOutcome::Presented` and `FrameOutcome::Skipped`. The [example event
 loop](examples/native_scene.rs) shows when to request a redraw. A call to
 `primitive_visibility(scene)` can return `None` while GPU work is pending.
+Each completed sample includes opaque and masked batches in `opaque_batches`
+and blended and transmissive batches in `transparent_batches`. Extra redraws
+for transmission appear separately in `snapshot_blend_batches`. Each pass
+also reports its recorded pipeline binds, even when tracing is disabled.
 
 ### Alternative loading paths
 

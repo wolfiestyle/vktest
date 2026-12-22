@@ -112,7 +112,7 @@ samples, so a trace line is unsuitable for pairing every pose in motion.
 | `visible_primitives`, `submitted_triangles` | Latest completed visibility counts. Hidden surfaces can still survive the frustum test |
 | `indirect_batches`, `singleton_batches`, `opaque_pipeline_binds` | Batching and recorded opaque or masked pipeline binds |
 | `transparent_prepare_time`, `transparent_record_time` | CPU work for transparent preparation and recording |
-| `transparent_*`, `snapshot_blend_*` counts | Draws, batches and singletons for scene blends and snapshot redraws |
+| `transparent_*`, `snapshot_blend_*` counts | Draws, batches, singletons and pipeline binds for scene blends and snapshot redraws |
 
 Include culling when evaluating a sorting change. Use measurements from
 the same frame when adding GPU intervals. CPU and GPU work can overlap.

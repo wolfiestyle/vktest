@@ -821,12 +821,20 @@ impl BlendDraw<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct BlendCounts {
+    pub(super) draws: usize,
+    pub(super) batches: usize,
+    pub(super) singletons: usize,
+    pub(super) pipeline_binds: usize,
+}
+
 #[derive(Default)]
 pub(super) struct BlendPasses {
     pub(super) scene: Option<DrawPayload>,
     pub(super) snapshot: Option<DrawPayload>,
-    pub(super) scene_counts: Option<(usize, usize, usize)>,
-    pub(super) snapshot_counts: Option<(usize, usize, usize)>,
+    pub(super) scene_counts: Option<BlendCounts>,
+    pub(super) snapshot_counts: Option<BlendCounts>,
 }
 
 impl BlendRenderer {
@@ -851,14 +859,13 @@ impl BlendRenderer {
             meshes,
             MeshLighting { irradiance: irrmap, prefiltered: prefmap, brdf: brdf_lut, sh: None },
             None,
-            false,
         )
         .map(|passes| passes.scene)
     }
 
     pub(super) fn render_for_target<'a>(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, meshes: impl IntoIterator<Item = &'a SceneMesh>,
-        lighting: MeshLighting<'_>, snapshot: Option<&Arc<OpaqueSnapshot>>, collect_counts: bool,
+        lighting: MeshLighting<'_>, snapshot: Option<&Arc<OpaqueSnapshot>>,
     ) -> VulkanResult<BlendPasses> {
         let view = engine.camera.get_view_transform();
         let mut draws = Vec::new();
@@ -923,20 +930,20 @@ impl BlendRenderer {
                     Some(pass) => pass,
                     None => self.snapshot_pass.insert(BlendPassRecorder::new(engine)?),
                 };
-                let payload = pass.record(engine, target, lighting, &background_draws, None, &mut self.pipelines)?;
-                snapshot_counts = collect_counts.then(|| pass.indirect.counts());
+                let (payload, counts) = pass.record(engine, target, lighting, &background_draws, None, &mut self.pipelines)?;
+                snapshot_counts = Some(counts);
                 Some(payload)
             }
         } else {
             None
         };
-        let scene = self
+        let (scene, counts) = self
             .scene_pass
             .record(engine, target, lighting, &draws, snapshot, &mut self.pipelines)?;
         Ok(BlendPasses {
             scene: Some(scene),
             snapshot: snapshot_draw,
-            scene_counts: collect_counts.then(|| self.scene_pass.indirect.counts()),
+            scene_counts: Some(counts),
             snapshot_counts,
         })
     }
@@ -953,7 +960,8 @@ impl BlendPassRecorder {
     fn record(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, lighting: MeshLighting<'_>, draws: &[BlendDraw<'_>],
         snapshot: Option<&Arc<OpaqueSnapshot>>, pipelines: &mut MeshPipelines,
-    ) -> VulkanResult<DrawPayload> {
+    ) -> VulkanResult<(DrawPayload, BlendCounts)> {
+        let mut singletons = 0;
         let mut recording = self.commands.begin_draw_for_target(engine, target)?;
         if let Some(snapshot) = snapshot {
             recording.keep_alive(snapshot.clone());
@@ -984,6 +992,7 @@ impl BlendPassRecorder {
                 let mut cache = None;
                 let sh_coefficient_count = lighting.sh_coefficient_count();
                 for batch in &self.indirect.batches {
+                    singletons += usize::from(batch.draw_range().len() == 1);
                     if let std::collections::hash_map::Entry::Vacant(entry) = pipelines.entry(batch.pipeline) {
                         let cache = cache.get_or_insert_with(|| engine.mesh_pipelines.lock().unwrap());
                         entry.insert(cache.get_pipeline::<Vertex>(engine, target, batch.pipeline, false, sh_coefficient_count)?);
@@ -1012,6 +1021,12 @@ impl BlendPassRecorder {
                 }?;
             }
         }
-        recording.finish()
+        let counts = BlendCounts {
+            draws: draws.len(),
+            batches: self.indirect.batches.len(),
+            singletons,
+            pipeline_binds: recording.pipeline_bind_count(),
+        };
+        Ok((recording.finish()?, counts))
     }
 }

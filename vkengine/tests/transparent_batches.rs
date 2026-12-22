@@ -84,12 +84,20 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
             ..renderer.settings()
         })?;
         assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
+        let counts = renderer.primitive_visibility(scene).unwrap();
+        assert_eq!(counts.opaque_batches, 0);
+        assert_eq!(counts.transparent_draws, 8);
+        assert!(counts.transparent_batches > 0);
+        assert!(counts.transparent_pipeline_binds > 0);
         let passes = renderer.transmission_passes(scene).unwrap();
         assert!(
             matches!(passes, TransmissionPasses::Snapshot { msaa_resolve, .. } if msaa_resolve == (msaa_samples > 1)),
             "expected a snapshot at {msaa_samples} samples, got {passes:?}"
         );
         if msaa_samples == 1 {
+            assert_eq!(counts.snapshot_blend_draws, 4);
+            assert!(counts.snapshot_blend_batches > 0);
+            assert!(counts.snapshot_blend_pipeline_binds > 0);
             assert!(matches!(passes, TransmissionPasses::Snapshot { blend_redraw: true, .. }));
         }
     }
@@ -97,5 +105,9 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
     renderer.set_hdr_compositing(false)?;
     assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
     assert_eq!(renderer.transmission_passes(scene), Some(TransmissionPasses::AlphaFallback));
+    let counts = renderer.primitive_visibility(scene).unwrap();
+    assert_eq!(counts.transparent_draws, 8);
+    assert_eq!(counts.snapshot_blend_batches, 0);
+    assert_eq!(counts.snapshot_blend_pipeline_binds, 0);
     Ok(())
 }

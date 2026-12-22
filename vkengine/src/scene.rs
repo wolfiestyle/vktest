@@ -204,6 +204,16 @@ pub struct PrimitiveVisibility {
     pub opaque_batches: usize,
     /// Graphics pipeline binds for these batches.
     pub opaque_pipeline_binds: usize,
+    /// Blended and transmissive draws in the main scene pass, excluding snapshot redraws.
+    pub transparent_draws: usize,
+    pub transparent_batches: usize,
+    pub transparent_singletons: usize,
+    pub transparent_pipeline_binds: usize,
+    /// Extra blended draws recorded for the transmission snapshot.
+    pub snapshot_blend_draws: usize,
+    pub snapshot_blend_batches: usize,
+    pub snapshot_blend_singletons: usize,
+    pub snapshot_blend_pipeline_binds: usize,
 }
 
 /// Transmission passes used by a presented scene frame.
@@ -1188,6 +1198,65 @@ impl SceneRenderer {
         visibility.opaque_batches = opaque_indirect_counts.1;
         visibility.opaque_pipeline_binds = opaque_pipeline_binds;
         let frame_number = engine.get_current_frame();
+        let has_visible_transmission = prepared.clone().any(SceneMesh::has_visible_transmission);
+        let snapshot = match &mut self.hdr_compositor {
+            Some(compositor) if has_visible_transmission => {
+                compositor.snapshot(engine, prepared.clone().any(SceneMesh::has_visible_non_transmissive_blends))?
+            }
+            _ => None,
+        };
+        let record_start = trace_performance.then(Instant::now);
+        let blended = self
+            .blend_renderer
+            .render_for_target(engine, scene_target, prepared, lighting, snapshot.as_ref());
+        let transparent_record_time = record_start.map(|start| start.elapsed());
+        let mut overlay_draw = overlay_draw;
+        let log_draw = |result| match result {
+            Ok(draw) => Some(draw),
+            Err(err) => {
+                tracing::warn!(error = %err, "Skipping draw commands");
+                None
+            }
+        };
+        let mut blended = blended.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Skipping blended draw commands");
+            mesh::BlendPasses::default()
+        });
+        let fallback = snapshot.is_none() && has_visible_transmission && blended.scene.is_some();
+        if let Some(frame) = &mut composite {
+            frame.draws.extend(overlay_draw.take().and_then(log_draw));
+            if let Some(snapshot) = snapshot {
+                frame.transmission = blended.scene.take().map(|late_draws| TransmissionFrame {
+                    snapshot,
+                    snapshot_blends: blended.snapshot.take(),
+                    late_draws,
+                });
+            }
+        }
+        let transmission = match composite.as_ref().and_then(|frame| frame.transmission.as_ref()) {
+            Some(pass) => TransmissionPasses::Snapshot {
+                msaa_resolve: scene_target.samples() != vk::SampleCountFlags::TYPE_1,
+                blend_redraw: pass.snapshot_blends.is_some(),
+                mip_levels: pass.snapshot.mip_levels(),
+            },
+            None if fallback => TransmissionPasses::AlphaFallback,
+            None => TransmissionPasses::Inactive,
+        };
+        let scene_blend_counts = blended.scene_counts;
+        let snapshot_blend_counts = blended.snapshot_counts;
+        if let Some(counts) = scene_blend_counts {
+            visibility.transparent_draws = counts.draws;
+            visibility.transparent_batches = counts.batches;
+            visibility.transparent_singletons = counts.singletons;
+            visibility.transparent_pipeline_binds = counts.pipeline_binds;
+        }
+        if let Some(counts) = snapshot_blend_counts {
+            visibility.snapshot_blend_draws = counts.draws;
+            visibility.snapshot_blend_batches = counts.batches;
+            visibility.snapshot_blend_singletons = counts.singletons;
+            visibility.snapshot_blend_pipeline_binds = counts.pipeline_binds;
+        }
+        // Capture the same frame's blend counts before scheduling opaque readback.
         let mut opaque_compute = None;
         let mut presented = None;
         let opaque_draw = gpu_opaque.map(|opaque| {
@@ -1227,52 +1296,6 @@ impl SceneRenderer {
             });
             draw
         });
-        let has_visible_transmission = prepared.clone().any(SceneMesh::has_visible_transmission);
-        let snapshot = match &mut self.hdr_compositor {
-            Some(compositor) if has_visible_transmission => {
-                compositor.snapshot(engine, prepared.clone().any(SceneMesh::has_visible_non_transmissive_blends))?
-            }
-            _ => None,
-        };
-        let record_start = trace_performance.then(Instant::now);
-        let blended = self
-            .blend_renderer
-            .render_for_target(engine, scene_target, prepared, lighting, snapshot.as_ref(), trace_performance);
-        let transparent_record_time = record_start.map(|start| start.elapsed());
-        let mut overlay_draw = overlay_draw;
-        let log_draw = |result| match result {
-            Ok(draw) => Some(draw),
-            Err(err) => {
-                tracing::warn!(error = %err, "Skipping draw commands");
-                None
-            }
-        };
-        let mut blended = blended.unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "Skipping blended draw commands");
-            mesh::BlendPasses::default()
-        });
-        let fallback = snapshot.is_none() && has_visible_transmission && blended.scene.is_some();
-        if let Some(frame) = &mut composite {
-            frame.draws.extend(overlay_draw.take().and_then(log_draw));
-            if let Some(snapshot) = snapshot {
-                frame.transmission = blended.scene.take().map(|late_draws| TransmissionFrame {
-                    snapshot,
-                    snapshot_blends: blended.snapshot.take(),
-                    late_draws,
-                });
-            }
-        }
-        let transmission = match composite.as_ref().and_then(|frame| frame.transmission.as_ref()) {
-            Some(pass) => TransmissionPasses::Snapshot {
-                msaa_resolve: scene_target.samples() != vk::SampleCountFlags::TYPE_1,
-                blend_redraw: pass.snapshot_blends.is_some(),
-                mip_levels: pass.snapshot.mip_levels(),
-            },
-            None if fallback => TransmissionPasses::AlphaFallback,
-            None => TransmissionPasses::Inactive,
-        };
-        let scene_blend_counts = blended.scene_counts;
-        let snapshot_blend_counts = blended.snapshot_counts;
         let draws = opaque_draw
             .into_iter()
             .chain(skybox_draw.and_then(log_draw))
@@ -1320,8 +1343,8 @@ impl SceneRenderer {
 
     fn log_frame_performance(
         &mut self, scene: SceneId, (indirect_draws, indirect_batches, singleton_batches): (usize, usize, usize),
-        opaque_command_buffers: usize, opaque_pipeline_binds: usize, scene_blend_counts: Option<(usize, usize, usize)>,
-        snapshot_blend_counts: Option<(usize, usize, usize)>, transparent_prepare_time: Option<Duration>,
+        opaque_command_buffers: usize, opaque_pipeline_binds: usize, scene_blend_counts: Option<mesh::BlendCounts>,
+        snapshot_blend_counts: Option<mesh::BlendCounts>, transparent_prepare_time: Option<Duration>,
         transparent_record_time: Option<Duration>,
     ) {
         if !tracing::enabled!(target: FRAME_PERFORMANCE_TARGET, tracing::Level::TRACE) {
@@ -1369,12 +1392,14 @@ impl SceneRenderer {
             opaque_pipeline_binds,
             transparent_prepare_time = transparent_prepare_time.map(tracing::field::debug),
             transparent_record_time = transparent_record_time.map(tracing::field::debug),
-            transparent_draws = scene_blend_counts.map(|counts| counts.0),
-            transparent_batches = scene_blend_counts.map(|counts| counts.1),
-            transparent_singletons = scene_blend_counts.map(|counts| counts.2),
-            snapshot_blend_draws = snapshot_blend_counts.map(|counts| counts.0),
-            snapshot_blend_batches = snapshot_blend_counts.map(|counts| counts.1),
-            snapshot_blend_singletons = snapshot_blend_counts.map(|counts| counts.2),
+            transparent_draws = scene_blend_counts.map(|counts| counts.draws),
+            transparent_batches = scene_blend_counts.map(|counts| counts.batches),
+            transparent_singletons = scene_blend_counts.map(|counts| counts.singletons),
+            transparent_pipeline_binds = scene_blend_counts.map(|counts| counts.pipeline_binds),
+            snapshot_blend_draws = snapshot_blend_counts.map(|counts| counts.draws),
+            snapshot_blend_batches = snapshot_blend_counts.map(|counts| counts.batches),
+            snapshot_blend_singletons = snapshot_blend_counts.map(|counts| counts.singletons),
+            snapshot_blend_pipeline_binds = snapshot_blend_counts.map(|counts| counts.pipeline_binds),
             "Frame performance"
         );
     }
