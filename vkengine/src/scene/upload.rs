@@ -398,6 +398,7 @@ pub(crate) fn resolve_draw(primitive: &MeshPrimitive, material: &MaterialDesc) -
         has_transmission: material.transmission_factor > 0.0,
         record_index: 0,
     };
+    record.shading_flags.set_double_sided(draw.is_double_sided_triangle());
     Ok((draw, record))
 }
 
@@ -1426,6 +1427,7 @@ mod tests {
         assert_eq!(record.extra_uv_count, 1);
         assert_eq!(record.extra_uv_base_vertex, 4);
         assert_eq!(draw.cull_mode, vk::CullModeFlags::NONE);
+        assert!(record.shading_flags.double_sided());
         assert!(record.shading_flags.disable_normal_map());
 
         primitive.has_tangents = true;
@@ -1438,6 +1440,21 @@ mod tests {
         assert!(draw.uses_scene_transmission());
         assert!(draw.uses_blending());
         assert_eq!(draw.alpha_mode, MeshAlphaMode::Mask);
+        assert!(record.shading_flags.double_sided());
+
+        let volume = MaterialDesc {
+            thickness_factor: 0.5,
+            ..material.clone()
+        };
+        let (draw, record) = resolve_draw(&primitive, &volume).unwrap();
+        assert_eq!(draw.cull_mode, vk::CullModeFlags::BACK);
+        assert!(!record.shading_flags.double_sided());
+
+        for topology in [PrimitiveTopology::Lines, PrimitiveTopology::Points] {
+            let non_triangle = MeshPrimitive { topology, ..primitive.clone() };
+            let (_, record) = resolve_draw(&non_triangle, &material).unwrap();
+            assert!(!record.shading_flags.double_sided());
+        }
 
         let unlit = MaterialDesc {
             shading: MeshShading::Unlit,

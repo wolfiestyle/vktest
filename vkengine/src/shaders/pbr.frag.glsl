@@ -54,6 +54,9 @@ layout(location = 0) in FragIn {
     flat uint transform_offset;
 #endif
     flat uint draw_index;
+#ifndef PROBE_CAPTURE
+    flat float windingSign;
+#endif
 } frag;
 
 #include "mesh_fragment.inc.glsl"
@@ -286,7 +289,7 @@ void main() {
         vec3 B = cross(normal, T) * frag.Tangent.w;
         normal = normalize(mat3(T, B, normal) * normal_map);
     }
-    normal *= gl_FrontFacing ? 1.0 : -1.0;
+    normal *= gl_FrontFacing ? frag.windingSign : -frag.windingSign;
 #ifdef SCENE_TRANSMISSION
     float transmission = meshTransmission(frag.uvTransmission);
     vec3 radiance = pbrLight(normal, albedo.rgb, clamp(metalrough.r, 0.0, 1.0), clamp(metalrough.g, 0.0, 1.0), occlusion, transmission) + emissive;

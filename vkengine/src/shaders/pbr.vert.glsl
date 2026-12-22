@@ -26,6 +26,9 @@ layout(location = 0) out FragOut {
     flat uint transform_offset;
 #endif
     flat uint draw_index;
+#ifndef PROBE_CAPTURE
+    flat float windingSign;
+#endif
 } frag;
 
 // Rotate +Z and +X by the unit quaternion (columns 2 and 0).
@@ -60,11 +63,16 @@ void main() {
     vec4 q = hasTangent ? normalize(inNormalTangent) : vec4(0.0);
     vec3 normal = hasTangent ? quaternionNormal(q) : inNormalTangent.xyz;
     frag.Normal = normalize(meshNormalMatrix(transform_offset) * normal);
+    float determinantSign = transformColumn(transform_offset + 7u).x;
+#ifndef PROBE_CAPTURE
+    // Culled draws already account for reflections through Vulkan front-face state.
+    frag.windingSign = (draw_record.shading_flags & DOUBLE_SIDED) != 0u ? determinantSign : 1.0;
+#endif
     frag.Tangent = vec4(0.0);
     if (normalMapEnabled() && hasTangent) {
         vec3 tangent = quaternionTangent(q);
         // Reflections also reverse the handedness of the tangent frame.
-        frag.Tangent = vec4(normalize((model * vec4(tangent, 0.0)).xyz), sign(inNormalTangent.w) * transformColumn(transform_offset + 7u).x);
+        frag.Tangent = vec4(normalize((model * vec4(tangent, 0.0)).xyz), sign(inNormalTangent.w) * determinantSign);
     }
     frag.uvColor = materialUV(0, uv_transforms.base_color);
 #ifdef VERTEX_PBR

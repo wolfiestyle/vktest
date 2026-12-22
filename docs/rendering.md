@@ -55,6 +55,12 @@ preserves scene order. A batch can issue many indexed commands with one
 indirect call. Smaller ranges allow finer rejection and ordering but require
 more candidates, bounds tests and command slots.
 
+Double-sided triangles use a common counterclockwise front face so mirrored
+and regular instances can share opaque and transparent batches. The PBR
+shader uses the transform determinant sign to correct facing after normal
+mapping. Backface-culled geometry, including materials with nonzero volume
+thickness, still selects winding per instance.
+
 ## Authored geometry LOD
 
 Node visibility and application enablement are inherited independently.

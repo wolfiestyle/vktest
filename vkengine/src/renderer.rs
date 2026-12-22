@@ -809,6 +809,12 @@ impl IndirectDraws {
         {
             let pipeline = draw.pipeline_key();
             let cull_mode = draw.cull_mode;
+            // The PBR shader corrects facing per instance for unculled triangles.
+            let front_face = if draw.is_double_sided_triangle() {
+                vk::FrontFace::COUNTER_CLOCKWISE
+            } else {
+                front_face
+            };
             let samples_snapshot = has_snapshot && draw.uses_scene_transmission();
             match self.batches.last_mut() {
                 Some(batch)
@@ -1254,6 +1260,14 @@ pub(crate) struct MeshRenderData {
 
 #[cfg(feature = "scene")]
 impl MeshRenderData {
+    pub(crate) fn is_double_sided_triangle(&self) -> bool {
+        self.cull_mode == vk::CullModeFlags::NONE
+            && matches!(
+                self.topology,
+                vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN
+            )
+    }
+
     pub(crate) fn triangle_count(&self) -> u32 {
         match self.topology {
             vk::PrimitiveTopology::TRIANGLE_LIST => self.index_count / 3,
@@ -1970,7 +1984,8 @@ mod tests {
                 draw,
                 frame_index: draw.record_index + 1,
                 group: usize::from(index >= 7),
-                front_face: if index == 8 {
+                // Mirrored masked triangles can share a batch, but culled triangles cannot.
+                front_face: if index == 5 || index == 8 {
                     vk::FrontFace::CLOCKWISE
                 } else {
                     vk::FrontFace::COUNTER_CLOCKWISE
@@ -1983,6 +1998,7 @@ mod tests {
         assert_eq!(ranges, [(0, 2), (40, 1), (60, 1), (80, 2), (120, 1), (140, 1), (160, 1)]);
         assert_eq!(indirect.batches[2].cull_mode, vk::CullModeFlags::NONE);
         assert_eq!(indirect.batches[3].pipeline, masked.pipeline_key());
+        assert_eq!(indirect.batches[3].front_face, vk::FrontFace::COUNTER_CLOCKWISE);
         assert_eq!(indirect.batches[4].pipeline, opaque.pipeline_key());
         assert_eq!(indirect.batches[5].group, 1);
         assert_eq!(indirect.batches[6].front_face, vk::FrontFace::CLOCKWISE);
@@ -2002,7 +2018,7 @@ mod tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             shading: MeshShading::Pbr,
             alpha_mode: MeshAlphaMode::Blend,
-            cull_mode: vk::CullModeFlags::BACK,
+            cull_mode: vk::CullModeFlags::NONE,
             index_count: 3,
             index_offset: 0,
             vertex_offset: 0,
@@ -2024,7 +2040,11 @@ mod tests {
                     draw,
                     frame_index,
                     group: 0,
-                    front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+                    front_face: if frame_index == 2 {
+                        vk::FrontFace::CLOCKWISE
+                    } else {
+                        vk::FrontFace::COUNTER_CLOCKWISE
+                    },
                 })
         };
         let mut indirect = IndirectDraws::default();
