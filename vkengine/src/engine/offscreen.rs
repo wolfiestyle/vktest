@@ -48,6 +48,9 @@ pub(crate) struct OpaqueSnapshot {
     filtered_mips: Option<FilteredMipChain>,
     image: VkImage,
     blend_msaa: Option<Attachment>,
+    // Each in-flight snapshot owns its visibility word and indirect dispatch records.
+    #[cfg(feature = "scene")]
+    _visibility_dispatch: crate::device::VkBuffer,
 }
 
 impl OpaqueSnapshot {
@@ -319,13 +322,17 @@ mod compositor {
         vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw());
     const HDR_COPY_USAGE: vk::ImageUsageFlags =
         vk::ImageUsageFlags::from_raw(HDR_OUTPUT_USAGE.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
-    const SNAPSHOT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-        vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
-    );
+    // The current copy into the blend attachment still requires the transfer flags.
     const SNAPSHOT_BLEND_MSAA_USAGE: vk::ImageUsageFlags =
-        vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw());
-    const SCENE_MSAA_COPY_USAGE: vk::ImageUsageFlags =
-        vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
+        vk::ImageUsageFlags::from_raw(HDR_OUTPUT_USAGE.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw());
+    const SNAPSHOT_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+        HDR_COPY_USAGE.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw() | vk::ImageUsageFlags::STORAGE.as_raw(),
+    );
+
+    fn visibility_dispatch_bytes(levels: u32) -> vk::DeviceSize {
+        // One uint followed by tightly packed dispatch commands, including the base resolve.
+        size_of::<u32>() as u64 + u64::from(levels) * size_of::<vk::DispatchIndirectCommand>() as u64
+    }
 
     fn snapshot_mip_levels(extent: vk::Extent2D) -> u32 {
         extent.width.max(extent.height).ilog2() + 1
@@ -339,6 +346,29 @@ mod compositor {
             Ok(limits) => Ok(limits.sample_counts),
             Err(VkError::InvalidArgument { .. }) => Ok(vk::SampleCountFlags::empty()),
             Err(error) => Err(error),
+        }
+    }
+
+    fn hdr_sample_counts(scene: vk::SampleCountFlags, blend: vk::SampleCountFlags) -> vk::SampleCountFlags {
+        // At 1x the redraw targets the snapshot itself. Only MSAA needs a scratch attachment.
+        scene & (blend | vk::SampleCountFlags::TYPE_1)
+    }
+
+    #[test]
+    fn hdr_samples_require_both_multisampled_attachments() {
+        use vk::SampleCountFlags as Samples;
+        let scene = Samples::TYPE_1 | Samples::TYPE_2 | Samples::TYPE_4;
+        let blend = Samples::TYPE_4 | Samples::TYPE_8;
+        assert_eq!(hdr_sample_counts(scene, blend), Samples::TYPE_1 | Samples::TYPE_4);
+        assert_eq!(hdr_sample_counts(scene, Samples::empty()), Samples::TYPE_1);
+        assert_eq!(hdr_sample_counts(Samples::TYPE_4, blend), Samples::TYPE_4);
+    }
+
+    #[test]
+    fn visibility_buffer_includes_the_base_resolve_and_every_mip() {
+        for (width, height, bytes) in [(1, 1, 16), (3840, 2160, 148), (1, 4096, 160)] {
+            let levels = snapshot_mip_levels(vk::Extent2D { width, height });
+            assert_eq!(visibility_dispatch_bytes(levels), bytes);
         }
     }
 
@@ -363,34 +393,18 @@ mod compositor {
     }
 
     impl HdrTarget {
-        fn new(
-            engine: &VulkanEngine, target: GraphicsPipelineTarget, extent: vk::Extent2D, copyable_color: bool, copyable_msaa: bool,
-        ) -> VulkanResult<Self> {
+        fn new(engine: &VulkanEngine, target: GraphicsPipelineTarget, extent: vk::Extent2D) -> VulkanResult<Self> {
+            let samples = target.samples();
+            let single = samples == vk::SampleCountFlags::TYPE_1;
             let color = Attachment::new(
                 engine,
                 extent,
                 target.color_format(),
                 vk::SampleCountFlags::TYPE_1,
-                if copyable_color && target.samples() == vk::SampleCountFlags::TYPE_1 {
-                    HDR_COPY_USAGE
-                } else {
-                    HDR_OUTPUT_USAGE
-                },
+                if single { HDR_COPY_USAGE } else { HDR_OUTPUT_USAGE },
             )?;
-            let msaa = (target.samples() != vk::SampleCountFlags::TYPE_1)
-                .then(|| {
-                    Attachment::new(
-                        engine,
-                        extent,
-                        target.color_format(),
-                        target.samples(),
-                        if copyable_msaa {
-                            SCENE_MSAA_COPY_USAGE
-                        } else {
-                            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        },
-                    )
-                })
+            let msaa = (!single)
+                .then(|| Attachment::new(engine, extent, target.color_format(), samples, HDR_COPY_USAGE))
                 .transpose()?;
             let depth = Attachment::new(
                 engine,
@@ -411,7 +425,7 @@ mod compositor {
 
     impl OpaqueSnapshot {
         fn new(
-            engine: &VulkanEngine, extent: vk::Extent2D, usage: vk::ImageUsageFlags, downsampler: Option<Arc<BlurMipDownsampler>>,
+            engine: &VulkanEngine, extent: vk::Extent2D, downsampler: Option<Arc<BlurMipDownsampler>>,
             blend_samples: Option<vk::SampleCountFlags>,
         ) -> VulkanResult<Self> {
             let width = extent.width;
@@ -430,8 +444,13 @@ mod compositor {
             };
             let mut image = engine
                 .device
-                .allocate_image(params, vk::ImageCreateFlags::empty(), usage, MemoryLocation::GpuOnly)?;
+                .allocate_image(params, vk::ImageCreateFlags::empty(), SNAPSHOT_USAGE, MemoryLocation::GpuOnly)?;
             image.set_debug_name("HDR transmission snapshot");
+            let mut visibility_dispatch = engine.device.allocate_gpu_buffer(
+                visibility_dispatch_bytes(mip_levels),
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER,
+            )?;
+            visibility_dispatch.set_debug_name("Transmission visibility and snapshot dispatches");
             let base_range = vk::ImageSubresourceRange {
                 level_count: 1,
                 ..params.subresource_range()
@@ -504,6 +523,7 @@ mod compositor {
                 filtered_mips,
                 image,
                 blend_msaa,
+                _visibility_dispatch: visibility_dispatch,
             })
         }
     }
@@ -512,9 +532,6 @@ mod compositor {
         targets: [Option<Arc<HdrTarget>>; QUEUE_DEPTH],
         snapshots: [Option<Arc<OpaqueSnapshot>>; QUEUE_DEPTH],
         downsampler: Option<Arc<BlurMipDownsampler>>,
-        snapshot_copy: bool,
-        snapshot_resolve: bool,
-        snapshot_blend_samples: vk::SampleCountFlags,
         pub(crate) supported_samples: vk::SampleCountFlags,
         layout: VkOwned<vk::DescriptorSetLayout>,
         shader: Shader,
@@ -529,28 +546,25 @@ mod compositor {
                 vk::ImageTiling::OPTIMAL,
                 vk::FormatFeatureFlags::COLOR_ATTACHMENT
                     | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
-                    | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::STORAGE_IMAGE,
             );
             if matches!(&format, Err(VkError::NoSupportedFormat { .. })) {
                 return Ok(None);
             }
             format?;
-            let supported_samples = sample_counts(engine, vk::ImageUsageFlags::COLOR_ATTACHMENT)?;
-            if !supported_samples.contains(samples) || !sample_counts(engine, HDR_OUTPUT_USAGE)?.contains(vk::SampleCountFlags::TYPE_1) {
+            // Query the actual optimal-tiled image usages. The framebuffer limits alone
+            // do not describe multisampled images that will also be sampled by compute.
+            let single = vk::SampleCountFlags::TYPE_1;
+            if !sample_counts(engine, HDR_OUTPUT_USAGE)?.contains(single) || !sample_counts(engine, SNAPSHOT_USAGE)?.contains(single) {
                 return Ok(None);
             }
-            let snapshot_copy = sample_counts(engine, HDR_COPY_USAGE)?.contains(vk::SampleCountFlags::TYPE_1)
-                && sample_counts(engine, SNAPSHOT_USAGE)?.contains(vk::SampleCountFlags::TYPE_1);
-            let snapshot_resolve =
-                sample_counts(engine, SNAPSHOT_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT)?.contains(vk::SampleCountFlags::TYPE_1);
-            let mut snapshot_blend_samples = vk::SampleCountFlags::empty();
-            if snapshot_resolve {
-                snapshot_blend_samples = sample_counts(engine, SCENE_MSAA_COPY_USAGE)?
-                    & sample_counts(engine, SNAPSHOT_BLEND_MSAA_USAGE)?
-                    & !vk::SampleCountFlags::TYPE_1;
-                if snapshot_copy {
-                    snapshot_blend_samples |= vk::SampleCountFlags::TYPE_1;
-                }
+            let supported_samples = hdr_sample_counts(
+                sample_counts(engine, HDR_COPY_USAGE)?,
+                sample_counts(engine, SNAPSHOT_BLEND_MSAA_USAGE)?,
+            );
+            if !supported_samples.contains(samples) {
+                return Ok(None);
             }
             let sampler = engine.get_sampler(SamplerOptions::from(vk::Filter::NEAREST))?;
             let bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -576,9 +590,6 @@ mod compositor {
                 targets: Default::default(),
                 snapshots: Default::default(),
                 downsampler: None,
-                snapshot_copy,
-                snapshot_resolve,
-                snapshot_blend_samples,
                 supported_samples,
                 layout,
                 shader,
@@ -587,57 +598,32 @@ mod compositor {
             }))
         }
 
-        pub(crate) fn snapshot(&mut self, engine: &VulkanEngine, include_blends: bool) -> VulkanResult<Option<Arc<OpaqueSnapshot>>> {
+        pub(crate) fn snapshot(&mut self, engine: &VulkanEngine, include_blends: bool) -> VulkanResult<Arc<OpaqueSnapshot>> {
             let samples = engine.swapchain.samples;
-            let resolve = samples != vk::SampleCountFlags::TYPE_1;
-            if (resolve && !self.snapshot_resolve) || (!resolve && !self.snapshot_copy) {
-                return Ok(None);
-            }
             let slot = &mut self.snapshots[(engine.get_current_frame() % QUEUE_DEPTH as u64) as usize];
             let extent = engine.swapchain.extent;
-            let blend_samples = (include_blends && self.snapshot_blend_samples.contains(samples)).then_some(samples);
-            let usage = if resolve || blend_samples.is_some() {
-                SNAPSHOT_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT
-            } else {
-                SNAPSHOT_USAGE
-            };
             if slot.as_ref().is_none_or(|snapshot| {
                 snapshot.image.props().width != extent.width
                     || snapshot.image.props().height != extent.height
-                    || !snapshot.image.usage().contains(usage)
-                    || blend_samples.is_some_and(|samples| !snapshot.can_capture_blends(samples))
+                    || (include_blends && !snapshot.can_capture_blends(samples))
             }) {
-                let storage_usage = usage | vk::ImageUsageFlags::STORAGE;
-                let levels = snapshot_mip_levels(extent);
-                let use_filter = if levels > 1 && engine.device.supports_linear_sampling(HDR_SCENE_FORMAT) {
-                    match engine
-                        .device
-                        .image_format_limits(HDR_SCENE_FORMAT, storage_usage, vk::ImageCreateFlags::empty())
-                    {
-                        Ok(limits) => {
-                            levels <= limits.max_mip_levels
-                                && extent.width <= limits.max_extent.width
-                                && extent.height <= limits.max_extent.height
-                                && limits.sample_counts.contains(vk::SampleCountFlags::TYPE_1)
-                        }
-                        Err(VkError::InvalidArgument { .. }) => false,
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    false
-                };
-                let snapshot = if use_filter {
+                let filter = if snapshot_mip_levels(extent) > 1 && engine.device.supports_linear_sampling(HDR_SCENE_FORMAT) {
                     let filter = match &self.downsampler {
                         Some(filter) => filter,
                         None => self.downsampler.insert(Arc::new(BlurMipDownsampler::new(engine)?)),
                     };
-                    OpaqueSnapshot::new(engine, extent, storage_usage, Some(Arc::clone(filter)), blend_samples)?
+                    Some(Arc::clone(filter))
                 } else {
-                    OpaqueSnapshot::new(engine, extent, usage, None, blend_samples)?
+                    None
                 };
-                *slot = Some(Arc::new(snapshot));
+                *slot = Some(Arc::new(OpaqueSnapshot::new(
+                    engine,
+                    extent,
+                    filter,
+                    include_blends.then_some(samples),
+                )?));
             }
-            Ok(slot.clone())
+            Ok(Arc::clone(slot.as_ref().unwrap()))
         }
 
         pub(crate) fn record(&mut self, engine: &VulkanEngine, hdr_headroom: f32) -> VulkanResult<CompositeFrame> {
@@ -653,13 +639,7 @@ mod compositor {
                 .as_ref()
                 .is_none_or(|frame| frame.extent != extent || frame.target != scene_target)
             {
-                *slot = Some(Arc::new(HdrTarget::new(
-                    engine,
-                    scene_target,
-                    extent,
-                    self.snapshot_copy,
-                    self.snapshot_blend_samples.contains(scene_target.samples()),
-                )?));
+                *slot = Some(Arc::new(HdrTarget::new(engine, scene_target, extent)?));
             }
             let scene = Arc::clone(slot.as_ref().unwrap());
             let target = presentation_target(engine);

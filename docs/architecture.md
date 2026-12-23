@@ -140,6 +140,11 @@ Buffers and images pair Vulkan handles with allocations from `gpu-allocator`.
 Rust destruction releases owned handles and allocations. A CPU handle's
 scope alone cannot establish that a submitted GPU command has finished.
 
+The HDR compositor allocates a transmission snapshot lazily for each frame
+in flight. Each snapshot owns a GPU buffer with space for a visibility flag
+and one indirect dispatch per mip level, including level zero. Replacing a
+snapshot retains the old resources until the submitted frame completes.
+
 The allocator uses 64 MiB blocks for both device and host-visible memory.
 Texture staging requests host-cached memory through the `GpuToCpu` placement
 hint to reduce mapping costs. The CPU still writes the texture data and the

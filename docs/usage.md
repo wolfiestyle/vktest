@@ -95,7 +95,7 @@ command-line settings for comparisons.
 | Option | Effect |
 | --- | --- |
 | `--window-size 1920x1080` | Request physical pixels. Check the startup log for actual framebuffer size |
-| `--msaa 1` | Disable multisampling. Default request is 4×. Accepts powers of two through 64, subject to device support |
+| `--msaa 1` | Disable multisampling. Default request is 4×. Accepts powers of two through 64, subject to device and render target support |
 | `--vsync off` | Request unsynchronized presentation. Default on. Check the actual present mode in the log |
 | `--hdr-composite` | Require HDR compositing. Normally enabled when supported |
 | `--no-hdr-composite` | Draw directly to the swapchain. This also affects transmission |
@@ -140,6 +140,12 @@ the following features.
   `runtimeDescriptorArray`, `descriptorBindingSampledImageUpdateAfterBind`,
   `descriptorBindingPartiallyBound` and `descriptorBindingUpdateUnusedWhilePending`.
 - Opaque and masked draws use `multiDrawIndirect` and `drawIndirectFirstInstance`.
+- The scene renderer requires `fragmentStoresAndAtomics` and basic subgroup
+  operations in the fragment stage.
+
+HDR compositing requires RGBA16F color attachment, blending, sampling and
+storage image support. Available MSAA counts depend on the image usages
+of the HDR scene and blend attachments. The storage image is single-sampled.
 
 Debug builds also require [Vulkan validation](profiling.md#validation).
 

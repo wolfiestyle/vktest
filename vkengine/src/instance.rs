@@ -223,6 +223,8 @@ impl VulkanInstance {
         }
         let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
         #[cfg(feature = "scene")]
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        #[cfg(feature = "scene")]
         let mut descriptor_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
         #[cfg(feature = "scene")]
         let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
@@ -230,7 +232,10 @@ impl VulkanInstance {
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
             #[cfg(feature = "scene")]
             {
-                props2 = props2.push_next(&mut descriptor_props).push_next(&mut maintenance3);
+                props2 = props2
+                    .push_next(&mut descriptor_props)
+                    .push_next(&mut maintenance3)
+                    .push_next(&mut subgroup);
             }
             self.instance.get_physical_device_properties2(phys_dev, &mut props2);
         }
@@ -273,6 +278,11 @@ impl VulkanInstance {
             features = features.push_next(&mut portability);
         }
         unsafe { self.instance.get_physical_device_features2(phys_dev, &mut features) };
+        #[cfg(feature = "scene")]
+        if let Err(required_feature) = check_transmission_features(&features.features, &subgroup) {
+            tracing::debug!(device = %name, required_feature, "Skipping device missing a required scene feature");
+            return Err(VkError::UnsuitableDevice);
+        }
         #[cfg(feature = "scene")]
         let dynamic_sampled_image_indexing = features.features.shader_sampled_image_array_dynamic_indexing != vk::FALSE;
         #[cfg(feature = "scene")]
@@ -436,6 +446,7 @@ impl VulkanInstance {
             dev_info.indirect_draw_limit()?;
             features
                 .shader_sampled_image_array_dynamic_indexing(true)
+                .fragment_stores_and_atomics(true)
                 .multi_draw_indirect(true)
                 .draw_indirect_first_instance(true)
         };
@@ -600,6 +611,22 @@ impl DeviceInfo {
 }
 
 #[cfg(feature = "scene")]
+fn check_transmission_features(
+    features: &vk::PhysicalDeviceFeatures, subgroup: &vk::PhysicalDeviceSubgroupProperties<'_>,
+) -> Result<(), &'static str> {
+    if features.fragment_stores_and_atomics == vk::FALSE {
+        return Err("fragmentStoresAndAtomics");
+    }
+    if !subgroup.supported_stages.contains(vk::ShaderStageFlags::FRAGMENT) {
+        return Err("fragment shader subgroups");
+    }
+    if !subgroup.supported_operations.contains(vk::SubgroupFeatureFlags::BASIC) {
+        return Err("basic subgroup operations");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "scene")]
 fn indirect_draw_limit(features: &vk::PhysicalDeviceFeatures, limit: u32) -> Result<NonZeroU32, &'static str> {
     if features.multi_draw_indirect == vk::FALSE {
         return Err("missing multiDrawIndirect");
@@ -754,6 +781,19 @@ impl std::fmt::Display for VkVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "scene")]
+    #[test]
+    fn transmission_requires_fragment_atomics_and_basic_fragment_subgroups() {
+        let features = vk::PhysicalDeviceFeatures::default().fragment_stores_and_atomics(true);
+        let subgroup = vk::PhysicalDeviceSubgroupProperties::default()
+            .supported_stages(vk::ShaderStageFlags::FRAGMENT)
+            .supported_operations(vk::SubgroupFeatureFlags::BASIC);
+        assert_eq!(check_transmission_features(&features, &subgroup), Ok(()));
+        assert!(check_transmission_features(&Default::default(), &subgroup).is_err());
+        assert!(check_transmission_features(&features, &subgroup.supported_stages(vk::ShaderStageFlags::COMPUTE)).is_err());
+        assert!(check_transmission_features(&features, &subgroup.supported_operations(vk::SubgroupFeatureFlags::empty())).is_err());
+    }
 
     #[test]
     fn prefers_the_srgb_surface_format_and_color_space_pair() {

@@ -1201,7 +1201,7 @@ impl SceneRenderer {
         let has_visible_transmission = prepared.clone().any(SceneMesh::has_visible_transmission);
         let snapshot = match &mut self.hdr_compositor {
             Some(compositor) if has_visible_transmission => {
-                compositor.snapshot(engine, prepared.clone().any(SceneMesh::has_visible_non_transmissive_blends))?
+                Some(compositor.snapshot(engine, prepared.clone().any(SceneMesh::has_visible_non_transmissive_blends))?)
             }
             _ => None,
         };
