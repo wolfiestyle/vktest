@@ -21,7 +21,8 @@ pub(crate) struct TransmissionCommands {
 impl TransmissionCommands {
     fn parameters(&self, extent: vk::Extent2D, levels: u32) -> [u32; 5] {
         // Ranges cover only this frame's uploaded data, excluding spare capacity.
-        let transmission_count = self.indices.range / size_of::<u32>() as u64;
+        // The first word is the visibility result for the frame completion callback.
+        let transmission_count = self.indices.range / size_of::<u32>() as u64 - 1;
         let redraw_count = self
             .redraw
             .map_or(0, |b| b.range / size_of::<vk::DrawIndexedIndirectCommand>() as u64);
@@ -84,8 +85,8 @@ impl PatchPipeline {
         let patched = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
+            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::HOST_READ);
         let buffers = [
             visibility.descriptor(),
             commands.indices,
@@ -119,7 +120,7 @@ pub(super) fn dispatch_offset(level: u32) -> vk::DeviceSize {
 #[test]
 fn patch_counts_exclude_ordinary_late_blends_and_inactive_redraws() {
     let mut commands = TransmissionCommands {
-        indices: vk::DescriptorBufferInfo::default().range(3 * 4),
+        indices: vk::DescriptorBufferInfo::default().range((1 + 3) * 4),
         late: vk::DescriptorBufferInfo::default().range(5 * 20),
         redraw: Some(vk::DescriptorBufferInfo::default().range(2 * 20)),
     };

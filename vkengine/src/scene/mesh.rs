@@ -840,7 +840,7 @@ pub(super) struct BlendCounts {
 
 #[derive(Default)]
 pub(super) struct BlendPasses {
-    pub(super) detection: Option<DrawPayload>,
+    pub(super) detection: Option<(DrawPayload, Arc<VkBuffer>)>,
     pub(super) scene: Option<DrawPayload>,
     pub(super) transmission: Option<TransmissionFrame>,
     pub(super) scene_counts: Option<BlendCounts>,
@@ -961,14 +961,14 @@ impl BlendRenderer {
                 Some(detector) => detector,
                 None => self.detector.insert(transmission_visibility::Detector::new(engine)?),
             };
-            let (detection, indices) = detector.record(engine, target, snapshot, &draws, &self.scene_pass.indirect)?;
+            let (detection, indices, readback) = detector.record(engine, target, snapshot, &draws, &self.scene_pass.indirect)?;
             let (snapshot_blends, redraw) = snapshot_draw.unzip();
             let commands = TransmissionCommands {
                 indices,
                 late: self.scene_pass.indirect.command_descriptor(engine.get_current_frame()),
                 redraw,
             };
-            passes.detection = Some(detection);
+            passes.detection = Some((detection, readback));
             passes.transmission = Some(TransmissionFrame {
                 snapshot: Arc::clone(snapshot),
                 snapshot_blends,

@@ -73,7 +73,7 @@ impl Detector {
     pub(super) fn record(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, snapshot: &OpaqueSnapshot, draws: &[BlendDraw<'_>],
         indirect: &IndirectDraws,
-    ) -> VulkanResult<(DrawPayload, vk::DescriptorBufferInfo)> {
+    ) -> VulkanResult<(DrawPayload, vk::DescriptorBufferInfo, Arc<crate::VkBuffer>)> {
         if self.target != Some(target) {
             self.pipelines.clear();
             self.target = Some(target);
@@ -133,10 +133,10 @@ impl Detector {
             }
         }
         drop(label);
-        // The indices are a subset of the late commands, so this descriptor
-        // also fits the storage range checked when uploading those commands.
-        let bytes = size_of_val(self.indices.as_slice()) as u64;
-        if bytes == 0 {
+        // Reserve word zero for the patch shader's visibility result. Even with
+        // this header each index fits within its late command's storage budget.
+        let bytes = size_of::<u32>() as u64 + size_of_val(self.indices.as_slice()) as u64;
+        if self.indices.is_empty() {
             return Err(crate::VkError::internal("transmission patch", "no snapshot draws"));
         }
         if self
@@ -152,9 +152,9 @@ impl Detector {
             )?);
         }
         let upload = self.index_upload.as_mut().unwrap();
-        upload.for_overwrite(frame)?.map()?.write_slice(&self.indices, 0);
+        upload.for_overwrite(frame)?.map()?.write_slice(&self.indices, 1);
         let indices = upload.shared_buffer(frame);
         recording.keep_alive(indices.clone());
-        Ok((recording.finish()?, indices.descriptor_slice(0, bytes)))
+        Ok((recording.finish()?, indices.descriptor_slice(0, bytes), indices.clone()))
     }
 }

@@ -1109,6 +1109,16 @@ impl<P> MemoryObject<vk::Buffer, P> {
 }
 
 impl MemoryObject<vk::Buffer, BufferParams> {
+    /// # Safety
+    /// The first word must be initialized and visible to the host, with no concurrent writes.
+    #[cfg(feature = "scene")]
+    pub(crate) unsafe fn read_first_word(&self) -> VulkanResult<u32> {
+        assert!(self.size() >= size_of::<u32>() as u64);
+        let ptr = self.memory.mapped_ptr().ok_or(VkError::MemoryNotMapped)?;
+        // SAFETY: The caller synchronized the mapped word. Other owners retain the buffer.
+        Ok(unsafe { ptr.cast::<u32>().as_ptr().read_unaligned() })
+    }
+
     pub(crate) fn index_offset_is_aligned(&self, offset: vk::DeviceSize, index_size: vk::DeviceSize) -> bool {
         (self.memory.offset() + offset).is_multiple_of(index_size)
     }

@@ -94,7 +94,15 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
             msaa_samples,
             ..renderer.settings()
         })?;
-        assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
+        // Even an all-transparent scene now retires a GPU visibility sample.
+        for _ in 0..8 {
+            assert_eq!(renderer.render(frame())?, FrameOutcome::Presented);
+            if matches!(renderer.transmission_passes(scene),
+                Some(TransmissionPasses::Snapshot { msaa_resolve, .. }) if msaa_resolve == (msaa_samples > 1))
+            {
+                break;
+            }
+        }
         let counts = renderer.primitive_visibility(scene).unwrap();
         assert_eq!(counts.opaque_batches, 0);
         assert_eq!(counts.transparent_draws, 8);
@@ -128,7 +136,12 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
     renderer.instantiate(world, renderer.default_prefab(other)?, Affine3A::from_translation(-2.0 * Vec3::Z))?;
     for hdr in [false, true, false] {
         renderer.set_hdr_compositing(hdr)?;
-        assert_eq!(renderer.render(Frame { scene: world, ..frame() })?, FrameOutcome::Presented);
+        for _ in 0..8 {
+            assert_eq!(renderer.render(Frame { scene: world, ..frame() })?, FrameOutcome::Presented);
+            if !hdr || matches!(renderer.transmission_passes(world), Some(TransmissionPasses::Snapshot { .. })) {
+                break;
+            }
+        }
         let counts = renderer.primitive_visibility(world).unwrap();
         assert_eq!(counts.transparent_draws, 16);
         if hdr {

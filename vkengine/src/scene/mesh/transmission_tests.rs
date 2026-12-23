@@ -114,8 +114,14 @@ fn check_frames(window: Window) -> Result<(), Box<dyn std::error::Error>> {
             let expected = if blends { vec![1, visible, 1] } else { vec![visible] };
             assert_eq!(late.counts().0, expected.len());
             checks.push((samples, index, late.uploaded_commands(frame).clone(), expected));
-            assert!(matches!(renderer.transmission_passes(scene),
-                Some(crate::scene::TransmissionPasses::Snapshot { blend_redraw, .. }) if blend_redraw == blends));
+            use crate::scene::TransmissionPasses;
+            let sample = renderer.primitive_visibility(scene).unwrap();
+            assert_eq!(sample.snapshot_blend_draws, if blends { 2 } else { 0 });
+            if visible == 0 {
+                assert_eq!(sample.transmission, TransmissionPasses::Culled);
+            } else {
+                assert!(matches!(sample.transmission, TransmissionPasses::Snapshot { blend_redraw, .. } if blend_redraw == blends));
+            }
             if blends {
                 let redraw = &blends_renderer.snapshot_pass.as_ref().unwrap().indirect;
                 assert_eq!(redraw.counts().0, 2);

@@ -192,6 +192,8 @@ pub struct FrameStats {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrimitiveVisibility {
+    /// Transmission outcome for the same completed frame as the recorded counts.
+    pub transmission: TransmissionPasses,
     /// Draws after optional clustering that passed frustum culling.
     pub visible: usize,
     /// All draws after optional clustering, including disabled instances.
@@ -218,12 +220,15 @@ pub struct PrimitiveVisibility {
     pub snapshot_blend_pipeline_binds: usize,
 }
 
-/// Transmission passes recorded for a presented scene frame.
-/// A snapshot can have zero workgroups and zero transmissive instances after the GPU depth test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Transmission outcome for a completed scene frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TransmissionPasses {
+    #[default]
     Inactive,
     AlphaFallback,
+    /// No transmissive geometry passed the GPU depth test. Attachment operations may still run.
+    Culled,
+    /// At least one fragment passed the depth test, enabling the snapshot and transmission draws.
     Snapshot {
         msaa_resolve: bool,
         blend_redraw: bool,
@@ -296,11 +301,6 @@ struct FramePerformanceWindow {
     presented_frames: u64,
 }
 
-struct PresentedSceneFrame {
-    scene: SceneId,
-    transmission: TransmissionPasses,
-}
-
 struct CompletedVisibility {
     scene: SceneId,
     frame: u64,
@@ -335,7 +335,7 @@ pub struct SceneRenderer {
     probes_enabled: bool,
     probes: Option<probes::ProbeBake>,
     mesh_visibility: Vec<bool>,
-    last_scene_frame: Option<PresentedSceneFrame>,
+    last_presented_scene: Option<SceneId>,
     completed_visibility: Arc<Mutex<Option<CompletedVisibility>>>,
     frame_performance_window: Option<FramePerformanceWindow>,
     meshlet_settings: Option<meshoptimizer_rs::MeshletSettings>,
@@ -410,7 +410,7 @@ impl SceneRenderer {
             probes_enabled: false,
             probes: None,
             mesh_visibility: Vec::new(),
-            last_scene_frame: None,
+            last_presented_scene: None,
             completed_visibility: Arc::new(Mutex::new(None)),
             frame_performance_window: None,
             meshlet_settings: Some(meshoptimizer_rs::MeshletSettings {
@@ -539,8 +539,8 @@ impl SceneRenderer {
     }
 
     fn forget_scenes(&mut self, removed: impl Fn(SceneId) -> bool) {
-        if self.last_scene_frame.as_ref().is_some_and(|frame| removed(frame.scene)) {
-            self.last_scene_frame = None;
+        if self.last_presented_scene.is_some_and(&removed) {
+            self.last_presented_scene = None;
             self.probes = None;
         }
         let mut completed = self.completed_visibility.lock().unwrap();
@@ -973,7 +973,7 @@ impl SceneRenderer {
     ///
     /// GPU visibility can take several submitted frames to become available.
     pub fn primitive_visibility(&self, scene: SceneId) -> Option<PrimitiveVisibility> {
-        if self.last_scene_frame.as_ref()?.scene != scene {
+        if self.last_presented_scene? != scene {
             return None;
         }
         self.completed_visibility
@@ -984,12 +984,9 @@ impl SceneRenderer {
             .map(|completed| completed.counts)
     }
 
-    /// Return the transmission passes if the last presented frame used this scene.
+    /// Return the latest completed transmission outcome, which can lag presentation by several frames.
     pub fn transmission_passes(&self, scene: SceneId) -> Option<TransmissionPasses> {
-        self.last_scene_frame
-            .as_ref()
-            .filter(|frame| frame.scene == scene)
-            .map(|frame| frame.transmission)
+        self.primitive_visibility(scene).map(|sample| sample.transmission)
     }
 
     pub fn memory_info(&self) -> String {
@@ -1230,7 +1227,7 @@ impl SceneRenderer {
             frame.draws.extend(overlay_draw.take().and_then(log_draw));
             frame.transmission = blended.transmission.take();
         }
-        let transmission = match composite.as_ref().and_then(|frame| frame.transmission.as_ref()) {
+        visibility.transmission = match composite.as_ref().and_then(|frame| frame.transmission.as_ref()) {
             Some(pass) => TransmissionPasses::Snapshot {
                 msaa_resolve: scene_target.samples() != vk::SampleCountFlags::TYPE_1,
                 blend_redraw: pass.snapshot_blends.is_some(),
@@ -1253,51 +1250,62 @@ impl SceneRenderer {
             visibility.snapshot_blend_singletons = counts.singletons;
             visibility.snapshot_blend_pipeline_binds = counts.pipeline_binds;
         }
-        // Capture the same frame's blend counts before scheduling opaque readback.
-        let mut opaque_compute = None;
-        let mut presented = None;
-        let opaque_draw = gpu_opaque.map(|opaque| {
-            let mesh::OpaqueFrame {
-                mut draw,
-                compute,
-                visibility: readback,
-                ..
-            } = opaque;
-            opaque_compute = Some(compute);
+        // Publish both results together, including frames with glass but no opaque geometry.
+        let (mut opaque_draw, opaque_compute, opaque_readback) = match gpu_opaque {
+            Some(opaque) => (Some(opaque.draw), Some(opaque.compute), Some(opaque.visibility)),
+            None => (None, None, None),
+        };
+        let (mut detection, transmission_readback) = blended.detection.unzip();
+        let presented = opaque_draw.as_mut().or(detection.as_mut()).map(|draw| {
             let completed = self.completed_visibility.clone();
             let scene = frame.scene;
-            let was_presented = Arc::new(AtomicBool::new(false));
-            presented = Some(was_presented.clone());
+            let presented = Arc::new(AtomicBool::new(false));
+            let was_presented = presented.clone();
             draw.on_complete(move |_| {
                 if !was_presented.load(Ordering::Relaxed) {
                     return;
                 }
-                match readback.read() {
-                    Ok((visible, triangles, cull_time)) => {
-                        let mut completed = completed.lock().unwrap();
-                        if completed.as_ref().is_none_or(|previous| previous.frame < frame_number) {
-                            *completed = Some(CompletedVisibility {
-                                scene,
-                                frame: frame_number,
-                                counts: PrimitiveVisibility {
-                                    visible: visibility.visible + visible,
-                                    triangles: visibility.triangles + triangles,
-                                    cull_time,
-                                    ..visibility
-                                },
-                            });
+                if let Some(readback) = opaque_readback {
+                    match readback.read() {
+                        Ok((visible, triangles, cull_time)) => {
+                            visibility.visible += visible;
+                            visibility.triangles += triangles;
+                            visibility.cull_time = cull_time;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "Reading opaque visibility failed");
+                            return;
                         }
                     }
-                    Err(error) => tracing::warn!(%error, "Reading opaque visibility failed"),
+                }
+                if let Some(buffer) = transmission_readback {
+                    // SAFETY: The patch shader wrote word zero of this coherent upload.
+                    // Its host barrier and the frame timeline wait precede this callback.
+                    match unsafe { buffer.read_first_word() } {
+                        Ok(0) => visibility.transmission = TransmissionPasses::Culled,
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "Reading transmission visibility failed");
+                            return;
+                        }
+                    }
+                }
+                let mut completed = completed.lock().unwrap();
+                if completed.as_ref().is_none_or(|previous| previous.frame < frame_number) {
+                    *completed = Some(CompletedVisibility {
+                        scene,
+                        frame: frame_number,
+                        counts: visibility,
+                    });
                 }
             });
-            draw
+            presented
         });
         let draws = opaque_draw
             .into_iter()
             .chain(skybox_draw.and_then(log_draw))
             // Test transmission against completed opaque depth in the same rendering scope.
-            .chain(blended.detection)
+            .chain(detection)
             .chain(blended.scene)
             .chain(overlay_draw.and_then(log_draw));
         let baking = capture.is_some() || projection.is_some();
@@ -1320,10 +1328,7 @@ impl SceneRenderer {
                         counts: visibility,
                     });
                 }
-                self.last_scene_frame = Some(PresentedSceneFrame {
-                    scene: frame.scene,
-                    transmission,
-                });
+                self.last_presented_scene = Some(frame.scene);
                 self.log_frame_performance(
                     frame.scene,
                     opaque_indirect_counts,

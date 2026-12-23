@@ -14,7 +14,8 @@ layout(binding = 0, std430) buffer Visibility {
     uint visible;
     uint dispatchWords[];
 };
-layout(binding = 1, std430) readonly buffer TransmissionIndices {
+layout(binding = 1, std430) buffer TransmissionIndices {
+    uint visibleForHost;
     uint indices[];
 };
 struct IndexedCommand {
@@ -35,6 +36,7 @@ void main() {
         dispatchWords[3u * lane + 1u] = (max(height >> lane, 1u) + 7u) / 8u;
         dispatchWords[3u * lane + 2u] = visible;
     }
+    if (lane == 0u) visibleForHost = visible;
     if (visible != 0u) return;
 
     // The late pass also contains ordinary blends. Preserve their commands.

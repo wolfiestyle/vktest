@@ -589,36 +589,39 @@ fn show_stats(ui: &mut egui::Ui, renderer: &SceneRenderer, scene: SceneId, timin
         ui.label("Collecting timing…");
     }
     if let Some(visibility) = renderer.primitive_visibility(scene) {
-        ui.label(format!("Visible {}/{} · Triangles {}", visibility.visible, visibility.total, visibility.triangles));
         ui.label(format!(
-            "Batches: {} opaque · {} transparent",
+            "Visible {}/{} · Triangles {}",
+            visibility.visible, visibility.total, visibility.triangles
+        ));
+        ui.label(format!(
+            "Batches: opaque {} · transparent {}",
             visibility.opaque_batches, visibility.transparent_batches
         ));
-        if visibility.snapshot_blend_batches > 0 {
+        ui.label(transmission_label(visibility.transmission))
+            .on_hover_text("GPU depth test from the latest completed frame. Recorded batches include culled draws.");
+        if matches!(visibility.transmission, TransmissionPasses::Snapshot { blend_redraw: true, .. }) {
             ui.label(format!("Snapshot redraw batches {}", visibility.snapshot_blend_batches));
         }
     }
-    if let Some(transmission) = renderer.transmission_passes(scene) {
-        let label = match transmission {
-            TransmissionPasses::Inactive => "Transmission: inactive".into(),
-            TransmissionPasses::AlphaFallback => "Transmission: fallback".into(),
-            TransmissionPasses::Snapshot {
-                msaa_resolve,
-                blend_redraw,
-                mip_levels,
-            } => {
-                let capture = match (msaa_resolve, blend_redraw) {
-                    (false, false) => "copy",
-                    (true, false) => "resolve",
-                    (false, true) => "copy blend",
-                    (true, true) => "copy blend resolve",
-                };
-                let mips = if mip_levels > 1 { " mips" } else { "" };
-                format!("Transmission: {capture}{mips}")
-            }
-        };
-        ui.label(label);
-    }
+}
+
+fn transmission_label(transmission: TransmissionPasses) -> String {
+    let status = match transmission {
+        TransmissionPasses::Inactive => "inactive".into(),
+        TransmissionPasses::AlphaFallback => "alpha fallback".into(),
+        TransmissionPasses::Culled => "culled".into(),
+        TransmissionPasses::Snapshot {
+            msaa_resolve,
+            blend_redraw,
+            mip_levels,
+        } => {
+            let blend = if blend_redraw { " + blends" } else { "" };
+            let resolve = if msaa_resolve { " + resolve" } else { "" };
+            let mips = if mip_levels > 1 { " + mips" } else { "" };
+            format!("snapshot{blend}{resolve}{mips}")
+        }
+    };
+    format!("Transmission: {status}")
 }
 
 fn node_controls(ui: &mut egui::Ui, renderer: &mut SceneRenderer, scene: SceneId, lights: &mut Vec<LightData>, num_lights: &mut usize) {
@@ -900,6 +903,24 @@ impl ClipPlaneInputs {
 #[cfg(test)]
 mod tests {
     use super::{Camera, CameraProjection, ClipPlaneInputs};
+
+    #[test]
+    fn transmission_label_reports_completed_work() {
+        use super::{TransmissionPasses, transmission_label};
+        assert_eq!(transmission_label(TransmissionPasses::Culled), "Transmission: culled");
+        let snapshot = TransmissionPasses::Snapshot {
+            msaa_resolve: true,
+            blend_redraw: true,
+            mip_levels: 10,
+        };
+        assert_eq!(transmission_label(snapshot), "Transmission: snapshot + blends + resolve + mips");
+        let base = TransmissionPasses::Snapshot {
+            msaa_resolve: false,
+            blend_redraw: false,
+            mip_levels: 1,
+        };
+        assert_eq!(transmission_label(base), "Transmission: snapshot");
+    }
 
     #[test]
     fn clip_plane_inputs_update_only_valid_projections() {

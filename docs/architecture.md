@@ -146,7 +146,11 @@ and one indirect dispatch per mip level, including level zero. The graphics
 queue clears the flag, tests transmission during opaque rendering and runs
 one compute workgroup to update the draw and dispatch commands. A barrier
 orders the detector's indirect reads before the compute writes. A second
-barrier publishes those writes to indirect draws and dispatches. Frame
+barrier publishes those writes to indirect draws and dispatches. The same
+workgroup writes the visibility flag to the first word of the host-visible
+transmission index buffer. The barrier also makes that word available to
+the CPU. The frame completion callback reads it alongside the opaque counts
+after the normal timeline wait, including frames with only glass. Frame
 payloads retain the snapshot, command buffers and transmission indices
 until submission completes. Each new upload restores the instance counts.
 

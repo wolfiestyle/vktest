@@ -236,7 +236,14 @@ blend pipeline with ordinary alpha blends. A per-draw flag gives opaque
 glass full coverage before transmission reduces its opacity. Masked glass
 keeps its alpha cutoff and a separate pipeline.
 
-[SceneRenderer](../vkengine/src/scene.rs) reports `TransmissionPasses`
-for the last presented scene. The HDR path applies exposure and tone
+[SceneRenderer](../vkengine/src/scene.rs) reports the latest completed
+transmission result through `PrimitiveVisibility::transmission` and
+`transmission_passes()`. The viewer shows `inactive` when there are no
+candidates, `culled` when all candidates fail the GPU depth test, and
+`snapshot` with the enabled operations when any pass. The result can lag
+the camera by several frames. Recorded batch counts include culled draws.
+The viewer shows `alpha fallback` when rendering glass without a snapshot.
+
+The HDR path applies exposure and tone
 mapping in the [composite shader](../vkengine/src/shaders/composite.frag.glsl)
 before presentation. The direct path skips that intermediate HDR target.
