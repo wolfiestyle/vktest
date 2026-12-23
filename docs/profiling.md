@@ -58,6 +58,19 @@ instance edits with frames in flight.
 cargo test -p vkengine --lib --features winit lod_switches_and_instance_edits -- --ignored --nocapture
 ```
 
+To check transmission on Windows or Linux, run the following tests
+separately. Each creates a window and requires HDR compositing support.
+
+```sh
+cargo test --locked -p vkengine --features winit --lib transmission_visibility_reuses_slots -- --ignored --nocapture
+cargo test --locked -p vkengine --features winit --test transparent_batches -- --ignored --nocapture
+```
+
+The first test submits visible and blocked glass with and without ordinary
+blends at every supported HDR sample count. It checks the GPU-written
+instance counts after submission, including frames that reuse the same
+slots. The second checks batching and the fallback when HDR is disabled.
+
 ## Choose a build
 
 | Cargo option | Use |
@@ -113,6 +126,12 @@ samples, so a trace line is unsuitable for pairing every pose in motion.
 | `indirect_batches`, `singleton_batches`, `opaque_pipeline_binds` | Batching and recorded opaque or masked pipeline binds |
 | `transparent_prepare_time`, `transparent_record_time` | CPU work for transparent preparation and recording |
 | `transparent_*`, `snapshot_blend_*` counts | Draws, batches, singletons and pipeline binds for scene blends and snapshot redraws |
+
+The transparent counters describe CPU recording. A fully occluded glass
+surface can still contribute a draw and a pipeline bind. In a GPU capture,
+inspect the instance counts after `Patch transmission commands` and the
+Z workgroup count of the snapshot dispatches. Both should be zero when all
+glass is hidden. Ordinary blends in the final pass keep their instances.
 
 Include culling when evaluating a sorting change. Use measurements from
 the same frame when adding GPU intervals. CPU and GPU work can overlap.

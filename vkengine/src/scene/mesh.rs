@@ -1078,3 +1078,6 @@ impl BlendPassRecorder {
         Ok((recording.finish()?, counts))
     }
 }
+
+#[cfg(all(test, feature = "winit", any(target_os = "windows", target_os = "linux")))]
+mod transmission_tests;

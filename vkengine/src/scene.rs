@@ -196,7 +196,8 @@ pub struct PrimitiveVisibility {
     pub visible: usize,
     /// All draws after optional clustering, including disabled instances.
     pub total: usize,
-    /// Triangle instances submitted after culling, counting blended geometry once.
+    /// Triangle instances after opaque culling and transparent preparation.
+    /// Blends count once, before the GPU transmission visibility test.
     pub triangles: u64,
     /// GPU time for opaque culling and optional sorting, when timestamps are available.
     pub cull_time: Option<Duration>,
@@ -204,7 +205,8 @@ pub struct PrimitiveVisibility {
     pub opaque_batches: usize,
     /// Graphics pipeline binds for these batches.
     pub opaque_pipeline_binds: usize,
-    /// Blended and transmissive draws in the main scene pass, excluding snapshot redraws.
+    /// Recorded blended and transmissive draws in the main scene pass, excluding snapshot redraws.
+    /// GPU suppression of hidden transmission leaves the recorded counts unchanged.
     pub transparent_draws: usize,
     pub transparent_batches: usize,
     pub transparent_singletons: usize,
@@ -216,7 +218,8 @@ pub struct PrimitiveVisibility {
     pub snapshot_blend_pipeline_binds: usize,
 }
 
-/// Transmission passes used by a presented scene frame.
+/// Transmission passes recorded for a presented scene frame.
+/// A snapshot can have zero workgroups and zero transmissive instances after the GPU depth test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransmissionPasses {
     Inactive,

@@ -21,8 +21,16 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
         .try_init();
     let events = EventLoop::builder().with_any_thread(true).build()?;
     let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
-    let mut renderer = SceneRenderer::new(window, "Transparent indirect draws", Default::default())?;
-    renderer.set_hdr_compositing(true)?;
+    let mut renderer = SceneRenderer::new_with_settings(
+        window,
+        "Transparent indirect draws",
+        Default::default(),
+        vkengine::scene::RenderSettings {
+            msaa_samples: 1,
+            hdr_compositing: Some(true),
+            ..Default::default()
+        },
+    )?;
     let material = |alpha_mode, transmission_factor| MaterialDesc {
         alpha_mode,
         transmission_factor,
@@ -81,7 +89,7 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
         overlay: None,
     };
 
-    for msaa_samples in [4, 1] {
+    for msaa_samples in renderer.supported_msaa_samples() {
         renderer.set_settings(vkengine::scene::RenderSettings {
             msaa_samples,
             ..renderer.settings()
@@ -97,12 +105,10 @@ fn batched_transparency_submits_transmission_passes() -> Result<(), Box<dyn std:
             matches!(passes, TransmissionPasses::Snapshot { msaa_resolve, .. } if msaa_resolve == (msaa_samples > 1)),
             "expected a snapshot at {msaa_samples} samples, got {passes:?}"
         );
-        if msaa_samples == 1 {
-            assert_eq!(counts.snapshot_blend_draws, 4);
-            assert_eq!(counts.snapshot_blend_batches, 1);
-            assert_eq!(counts.snapshot_blend_pipeline_binds, 1);
-            assert!(matches!(passes, TransmissionPasses::Snapshot { blend_redraw: true, .. }));
-        }
+        assert_eq!(counts.snapshot_blend_draws, 4);
+        assert_eq!(counts.snapshot_blend_batches, 1);
+        assert_eq!(counts.snapshot_blend_pipeline_binds, 1);
+        assert!(matches!(passes, TransmissionPasses::Snapshot { blend_redraw: true, .. }));
     }
 
     renderer.set_hdr_compositing(false)?;

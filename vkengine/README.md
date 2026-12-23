@@ -89,6 +89,8 @@ Each completed sample includes opaque and masked batches in `opaque_batches`
 and blended and transmissive batches in `transparent_batches`. Extra redraws
 for transmission appear separately in `snapshot_blend_batches`. Each pass
 also reports its recorded pipeline binds, even when tracing is disabled.
+The [GPU transmission test](../docs/rendering.md#transparency-and-transmission)
+can zero instance counts without changing these recording statistics.
 
 ### Alternative loading paths
 
