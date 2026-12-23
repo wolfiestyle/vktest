@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod lod;
+mod transmission_visibility;
 
 /// An uploaded model's scenes and optional default scene index.
 pub struct SceneModel {
@@ -795,6 +796,7 @@ impl ProbeRenderer {
 /// Records blended draws across mesh instances in back-to-front order.
 pub struct BlendRenderer {
     scene_pass: BlendPassRecorder,
+    detector: Option<transmission_visibility::Detector>,
     snapshot_pass: Option<BlendPassRecorder>,
     pipelines: MeshPipelines,
     pipeline_key: Option<(GraphicsPipelineTarget, u32)>,
@@ -838,6 +840,7 @@ pub(super) struct BlendCounts {
 
 #[derive(Default)]
 pub(super) struct BlendPasses {
+    pub(super) detection: Option<DrawPayload>,
     pub(super) scene: Option<DrawPayload>,
     pub(super) snapshot: Option<DrawPayload>,
     pub(super) scene_counts: Option<BlendCounts>,
@@ -848,6 +851,7 @@ impl BlendRenderer {
     pub fn new(engine: &VulkanEngine) -> VulkanResult<Self> {
         Ok(Self {
             scene_pass: BlendPassRecorder::new(engine)?,
+            detector: None,
             snapshot_pass: None,
             pipelines: MeshPipelines::new(),
             pipeline_key: None,
@@ -947,7 +951,17 @@ impl BlendRenderer {
         let (scene, counts) = self
             .scene_pass
             .record(engine, target, lighting, &draws, BlendPass::Scene(snapshot), &mut self.pipelines)?;
+        let detection = if let Some(snapshot) = snapshot {
+            let detector = match &mut self.detector {
+                Some(detector) => detector,
+                None => self.detector.insert(transmission_visibility::Detector::new(engine)?),
+            };
+            Some(detector.record(engine, target, snapshot, &draws, &self.scene_pass.indirect)?)
+        } else {
+            None
+        };
         Ok(BlendPasses {
+            detection,
             scene: Some(scene),
             snapshot: snapshot_draw,
             scene_counts: Some(counts),

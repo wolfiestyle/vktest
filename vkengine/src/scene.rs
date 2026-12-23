@@ -1299,6 +1299,8 @@ impl SceneRenderer {
         let draws = opaque_draw
             .into_iter()
             .chain(skybox_draw.and_then(log_draw))
+            // Test transmission against completed opaque depth in the same rendering scope.
+            .chain(blended.detection)
             .chain(blended.scene)
             .chain(overlay_draw.and_then(log_draw));
         let baking = capture.is_some() || projection.is_some();

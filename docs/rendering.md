@@ -202,8 +202,16 @@ Adjacent draws can batch across meshes when their GPU buffer bindings,
 material table, frame data and draw state match. This preserves compositing
 order. Center depth can be ambiguous for large intersecting surfaces.
 
-With HDR compositing, visible transmission can request a [scene color
-snapshot](../vkengine/src/engine/offscreen.rs). When ordinary blends contribute to
+With HDR compositing, transmission in the camera frustum can request a
+[scene color snapshot](../vkengine/src/engine/offscreen.rs). At the end of
+opaque rendering, a [visibility test](../vkengine/src/scene/mesh/transmission_visibility.rs)
+replays only the indirect batches that sample the snapshot. It tests their
+geometry against opaque depth without writing color or depth. One surviving
+fragment per subgroup sets a shared flag for the frame. The test skips
+material evaluation, so a fully masked surface can still count as visible.
+The flag stays on the GPU and does not yet suppress rendering.
+
+When ordinary blends contribute to
 the snapshot, the renderer redraws them into a transparent black layer
 using the opaque depth buffer. The layer stores premultiplied color and
 accumulated opacity. A compute shader composites it over the opaque scene

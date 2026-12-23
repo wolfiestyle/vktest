@@ -327,7 +327,7 @@ impl MeshPipelineCache {
                 let pipeline = unsafe {
                     if blend == MeshBlend::Coverage {
                         // Accumulate a + dst.a * (1 - a) while preserving premultiplied RGB.
-                        builder.build_with_dst_alpha(engine, target, vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                        builder.build_with_color_output(engine, target, crate::pipeline::ColorOutput::Coverage)
                     } else {
                         builder.build_for_target(engine, target)
                     }
@@ -571,6 +571,10 @@ pub(crate) struct MeshFrame {
 
 #[cfg(feature = "scene")]
 impl MeshFrame {
+    pub(crate) fn transform_descriptors(&self) -> [vk::DescriptorBufferInfo; 2] {
+        [self.uniforms.descriptor(), self.records.descriptor_slice(0, self.record_bytes)]
+    }
+
     pub(crate) fn shares_bindings(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.uniforms, &other.uniforms)
             && Arc::ptr_eq(&self.records, &other.records)
@@ -779,6 +783,30 @@ pub(crate) struct IndirectBatch {
 
 #[cfg(feature = "scene")]
 impl IndirectBatch {
+    /// The matching pipeline, descriptors and geometry must be bound and the
+    /// indirect commands must remain valid through submission.
+    pub(crate) unsafe fn record(
+        &self, device: &VulkanDevice, cmd: vk::CommandBuffer, indirect: vk::Buffer, state: &mut MeshDrawState, target: GraphicsPipelineTarget,
+    ) {
+        unsafe {
+            if state.front_face != Some(self.front_face) {
+                device.cmd_set_front_face(cmd, self.front_face);
+                state.front_face = Some(self.front_face);
+            }
+            // Thin architectural surfaces should block skylight from either side.
+            let cull = if target.color_format() == crate::engine::offscreen::PROBE_FORMAT {
+                vk::CullModeFlags::NONE
+            } else {
+                self.cull_mode
+            };
+            if state.cull_mode != Some(cull) {
+                device.cmd_set_cull_mode(cmd, cull);
+                state.cull_mode = Some(cull);
+            }
+            device.cmd_draw_indexed_indirect(cmd, indirect, self.offset, self.count, INDEXED_INDIRECT_STRIDE);
+        }
+    }
+
     pub(crate) fn draw_range(&self) -> std::ops::Range<u32> {
         let first = (self.offset / u64::from(INDEXED_INDIRECT_STRIDE)) as u32;
         first..first + self.count
@@ -879,6 +907,14 @@ impl IndirectDraws {
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let singletons = self.batches.iter().filter(|batch| batch.count == 1).count();
         (self.commands.len(), self.batches.len(), singletons)
+    }
+
+    pub(crate) fn transmission_batches(&self) -> impl Iterator<Item = &IndirectBatch> {
+        self.batches.iter().filter(|batch| batch.samples_snapshot)
+    }
+
+    pub(crate) fn uploaded_commands(&self, frame: u64) -> &Arc<VkBuffer> {
+        self.upload.as_ref().expect("indirect draws must be uploaded first").shared_buffer(frame)
     }
 
     pub(crate) fn upload(&mut self, engine: &VulkanEngine) -> VulkanResult<Arc<VkBuffer>> {
@@ -1126,8 +1162,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
             }
         }
         unsafe {
-            let obj_buffer_info = self.frame.uniforms.descriptor();
-            let frame_record_info = self.frame.records.descriptor_slice(0, self.frame.record_bytes);
+            let [obj_buffer_info, frame_record_info] = self.frame.transform_descriptors();
             let light_buffer_info = engine.light_buffer.descriptor(engine);
             // The shader statically uses this binding. Reuse a valid storage descriptor
             // when the mesh has no extra UVs and its draws never read the binding.
@@ -1210,24 +1245,7 @@ impl<V: VertexInput + 'static> MeshDrawResources<'_, V> {
                 self.bind_draw_resources(engine, recording, lighting, state)?;
             }
             state.pipeline = Some(key);
-            unsafe {
-                if state.front_face != Some(batch.front_face) {
-                    self.device.cmd_set_front_face(cmd_buffer, batch.front_face);
-                    state.front_face = Some(batch.front_face);
-                }
-                // Thin architectural surfaces should block skylight from either side.
-                let cull = if self.target.color_format() == crate::engine::offscreen::PROBE_FORMAT {
-                    vk::CullModeFlags::NONE
-                } else {
-                    batch.cull_mode
-                };
-                if state.cull_mode != Some(cull) {
-                    self.device.cmd_set_cull_mode(cmd_buffer, cull);
-                    state.cull_mode = Some(cull);
-                }
-                self.device
-                    .cmd_draw_indexed_indirect(cmd_buffer, indirect, batch.offset, batch.count, INDEXED_INDIRECT_STRIDE);
-            }
+            unsafe { batch.record(self.device, cmd_buffer, indirect, state, self.target) };
         }
         Ok(())
     }
@@ -2103,11 +2121,11 @@ mod tests {
             indirect.build(ordered(glass), limit, true);
             assert_eq!(indirect.batches.len(), 3);
             assert_eq!(indirect.batches[1].pipeline.alpha_mode, alpha_mode);
-            assert!(indirect.batches[1].samples_snapshot);
+            assert!(indirect.transmission_batches().map(IndirectBatch::draw_range).eq([1..3]));
 
             indirect.build(ordered(glass), limit, false);
             assert!(indirect.commands.iter().map(|command| command.first_instance).eq(frame_indices));
-            assert!(indirect.batches.iter().all(|batch| !batch.samples_snapshot));
+            assert_eq!(indirect.transmission_batches().count(), 0);
             if alpha_mode == MeshAlphaMode::Mask {
                 assert_eq!(indirect.batches.len(), 3);
                 assert_eq!(indirect.batches[1].pipeline.alpha_mode, MeshAlphaMode::Mask);

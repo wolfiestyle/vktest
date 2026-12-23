@@ -527,6 +527,7 @@ impl VulkanEngine {
                 });
                 if let Some(transmission) = &composite.transmission {
                     let snapshot = &transmission.snapshot;
+                    snapshot.clear_visibility(&self.device, cmd_buffer);
                     // On Apple GPUs, resolving visible MSAA snapshots in the opaque pass was faster
                     // than rereading the samples in compute. A blend redraw still needs per-sample compositing.
                     const PREFER_ATTACHMENT_RESOLVE: bool = cfg!(target_vendor = "apple");

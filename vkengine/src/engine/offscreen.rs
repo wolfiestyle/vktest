@@ -92,11 +92,31 @@ pub(crate) struct OpaqueSnapshot {
     image: VkImage,
     blend_layer: Option<Attachment>,
     // Each in-flight snapshot owns its visibility word and indirect dispatch records.
-    #[cfg(feature = "scene")]
-    _visibility_dispatch: crate::device::VkBuffer,
+    visibility_dispatch: crate::device::VkBuffer,
 }
 
 impl OpaqueSnapshot {
+    #[cfg(feature = "scene")]
+    pub(crate) fn visibility_descriptor(&self) -> vk::DescriptorBufferInfo {
+        self.visibility_dispatch.descriptor_slice(0, size_of::<u32>() as u64)
+    }
+
+    /// The frame slot has completed. Clear only the visibility word, leaving
+    /// the following dispatch records for the compute pass.
+    pub(super) unsafe fn clear_visibility(&self, device: &VulkanDevice, cmd: vk::CommandBuffer) {
+        let barrier = vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .buffer(self.visibility_dispatch.handle())
+            .size(size_of::<u32>() as u64);
+        unsafe {
+            device.cmd_fill_buffer(cmd, barrier.buffer, 0, barrier.size, 0);
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().buffer_memory_barriers(&[barrier]));
+        }
+    }
+
     #[cfg(feature = "scene")]
     pub(crate) fn mip_levels(&self) -> u32 {
         self.image.props().mip_levels
@@ -468,7 +488,7 @@ mod compositor {
                 filtered_mips,
                 image,
                 blend_layer,
-                _visibility_dispatch: visibility_dispatch,
+                visibility_dispatch,
             })
         }
     }

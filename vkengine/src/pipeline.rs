@@ -256,7 +256,7 @@ impl Pipeline {
 
     fn create_graphics_pipeline(
         engine: &VulkanEngine, layout: vk::PipelineLayout, params: GraphicsPipelineBuilder, target: GraphicsPipelineTarget,
-        dst_alpha: vk::BlendFactor,
+        output: ColorOutput,
     ) -> VulkanResult<VkOwned<vk::Pipeline>> {
         let spec_info = vk::SpecializationInfo::default()
             .map_entries(params.spec_entries)
@@ -307,9 +307,17 @@ impl Pipeline {
             .rasterization_samples(target.samples)
             .min_sample_shading(1.0);
 
+        let rgba = vk::ColorComponentFlags::RGBA;
+        let (mask, blend, dst_alpha) = match output {
+            ColorOutput::Scene => (rgba, params.mode.blend_enable(), vk::BlendFactor::ZERO),
+            #[cfg(feature = "scene")]
+            ColorOutput::Coverage => (rgba, true, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+            #[cfg(feature = "scene")]
+            ColorOutput::Disabled => (vk::ColorComponentFlags::empty(), false, vk::BlendFactor::ZERO),
+        };
         let color_attach = vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(params.mode.blend_enable())
+            .color_write_mask(mask)
+            .blend_enable(blend)
             .src_color_blend_factor(vk::BlendFactor::ONE) // premultiplied alpha
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -492,12 +500,12 @@ impl<'a> GraphicsPipelineBuilder<'a> {
     /// The requirements of [Self::build] apply, including compatibility with this target.
     pub unsafe fn build_for_target(self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<Pipeline> {
         // SAFETY: Same layout and shader requirements as the caller.
-        unsafe { self.build_with_dst_alpha(engine, target, vk::BlendFactor::ZERO) }
+        unsafe { self.build_with_color_output(engine, target, ColorOutput::Scene) }
     }
 
-    /// The caller must satisfy the requirements of `build_for_target` with this alpha blend factor.
-    pub(crate) unsafe fn build_with_dst_alpha(
-        self, engine: &VulkanEngine, target: GraphicsPipelineTarget, dst_alpha: vk::BlendFactor,
+    /// The caller must satisfy the requirements of `build_for_target` with this color output.
+    pub(crate) unsafe fn build_with_color_output(
+        self, engine: &VulkanEngine, target: GraphicsPipelineTarget, output: ColorOutput,
     ) -> VulkanResult<Pipeline> {
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(self.desc_layouts)
@@ -505,7 +513,7 @@ impl<'a> GraphicsPipelineBuilder<'a> {
         // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
         let layout = unsafe { info.create_owned(&engine.device) }?;
         let layout_info = PipelineLayoutInfo::new(*layout, self.push_constants);
-        let handle = Pipeline::create_graphics_pipeline(engine, *layout, self, target, dst_alpha)?;
+        let handle = Pipeline::create_graphics_pipeline(engine, *layout, self, target, output)?;
         Ok(Pipeline {
             handle,
             layout,
@@ -575,6 +583,15 @@ impl<'a> ComputePipelineBuilder<'a> {
             layout_info,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ColorOutput {
+    Scene,
+    #[cfg(feature = "scene")]
+    Coverage,
+    #[cfg(feature = "scene")]
+    Disabled,
 }
 
 #[derive(Debug, Clone, Copy)]
