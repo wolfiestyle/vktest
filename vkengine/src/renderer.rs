@@ -917,15 +917,26 @@ impl IndirectDraws {
         self.upload.as_ref().expect("indirect draws must be uploaded first").shared_buffer(frame)
     }
 
-    pub(crate) fn upload(&mut self, engine: &VulkanEngine) -> VulkanResult<Arc<VkBuffer>> {
+    pub(crate) fn command_descriptor(&self, frame: u64) -> vk::DescriptorBufferInfo {
+        self.uploaded_commands(frame).descriptor_slice(0, size_of_val(self.commands.as_slice()) as u64)
+    }
+
+    pub(crate) fn upload(&mut self, engine: &VulkanEngine, usage: vk::BufferUsageFlags) -> VulkanResult<Arc<VkBuffer>> {
         let frame = engine.get_current_frame();
         let size = size_of_val(self.commands.as_slice()) as vk::DeviceSize;
-        if self.upload.as_ref().is_none_or(|upload| upload.shared_buffer(frame).size() < size) {
+        let usage = usage | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        if usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) && size > u64::from(engine.device().dev_info().max_storage_buffer_range) {
+            return Err(VkError::invalid_argument("transmission patch", "commands", "exceeds storage buffer range"));
+        }
+        if self.upload.as_ref().is_none_or(|upload| {
+            let slot = upload.shared_buffer(frame);
+            slot.size() < size || !slot.props().usage.contains(usage)
+        }) {
             let capacity = self.commands.capacity() as vk::DeviceSize * vk::DeviceSize::from(INDEXED_INDIRECT_STRIDE);
             self.upload = Some(UploadBuffer::new(
                 engine.device(),
                 capacity,
-                vk::BufferUsageFlags::INDIRECT_BUFFER,
+                usage,
                 "Mesh indexed indirect commands",
             )?);
         }
@@ -1039,7 +1050,7 @@ impl<V: VertexInput> MeshRenderer<V> {
             self.device.dev_info().indirect_draw_limit()?,
             false,
         );
-        let indirect_buffer = self.indirect_draws.upload(engine)?;
+        let indirect_buffer = self.indirect_draws.upload(engine, vk::BufferUsageFlags::empty())?;
 
         self.command_ring()?;
         let mut recording = self.cmd_buffers.as_mut().unwrap().begin_draw_for_target(engine, target)?;

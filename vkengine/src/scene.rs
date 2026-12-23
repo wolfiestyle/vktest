@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use glam::Affine3A;
 
-use crate::engine::offscreen::{HdrCompositor, TransmissionFrame, presentation_target};
+use crate::engine::offscreen::{HdrCompositor, presentation_target};
 use crate::engine::{DEFAULT_MSAA_SAMPLES, DEFAULT_VSYNC};
 use crate::model::{MeshId, ModelData};
 use crate::renderer::{MeshLighting, ShIrradiance};
@@ -1225,13 +1225,7 @@ impl SceneRenderer {
         let fallback = snapshot.is_none() && has_visible_transmission && blended.scene.is_some();
         if let Some(frame) = &mut composite {
             frame.draws.extend(overlay_draw.take().and_then(log_draw));
-            if let Some(snapshot) = snapshot {
-                frame.transmission = blended.scene.take().map(|late_draws| TransmissionFrame {
-                    snapshot,
-                    snapshot_blends: blended.snapshot.take(),
-                    late_draws,
-                });
-            }
+            frame.transmission = blended.transmission.take();
         }
         let transmission = match composite.as_ref().and_then(|frame| frame.transmission.as_ref()) {
             Some(pass) => TransmissionPasses::Snapshot {

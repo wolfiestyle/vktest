@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 mod compute;
 pub use compute::{ComputeCommands, ComputeContext, ComputePayload};
 mod downsample;
+mod transmission;
 pub(crate) mod offscreen;
 use offscreen::{CompositeFrame, OpaqueSnapshot, presentation_target};
 
@@ -549,6 +550,7 @@ impl VulkanEngine {
                             Some(&composite.scene.depth_attachment().store_op(vk::AttachmentStoreOp::STORE)),
                         );
                     }
+                    transmission.patch_commands(&self.device, cmd_buffer)?;
                     if let Some(snapshot_blends) = &transmission.snapshot_blends {
                         let _rendering = self
                             .device

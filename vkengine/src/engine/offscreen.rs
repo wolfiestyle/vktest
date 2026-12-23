@@ -1,4 +1,5 @@
 use super::downsample::FilteredMipChain;
+pub(crate) use super::transmission::TransmissionCommands;
 use super::{DrawPayload, VulkanEngine};
 use crate::ImageState;
 use crate::VulkanResult;
@@ -33,6 +34,29 @@ pub(crate) struct TransmissionFrame {
     pub(crate) snapshot: Arc<OpaqueSnapshot>,
     pub(crate) snapshot_blends: Option<DrawPayload>,
     pub(crate) late_draws: DrawPayload,
+    pub(crate) commands: TransmissionCommands,
+}
+
+impl TransmissionFrame {
+    /// Record after opaque rendering, before any snapshot or late draw commands.
+    pub(super) unsafe fn patch_commands(&self, device: &VulkanDevice, cmd: vk::CommandBuffer) -> VulkanResult<()> {
+        let props = self.snapshot.image.props();
+        let extent = vk::Extent2D {
+            width: props.width,
+            height: props.height,
+        };
+        // SAFETY: The detector and late draw payloads retain all buffers for this frame.
+        unsafe {
+            self.snapshot.filtered_mips.filter.patch.record(
+                device,
+                cmd,
+                &self.snapshot.visibility_dispatch,
+                &self.commands,
+                extent,
+                props.mip_levels,
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,7 +171,10 @@ impl OpaqueSnapshot {
     /// The base level contains the transmission background. The remaining mip levels may be discarded.
     pub(super) unsafe fn prepare_mips(&self, device: &VulkanDevice, commands: vk::CommandBuffer, base: ImageState) -> VulkanResult<()> {
         let _label = device.command_label(commands, c"Prepare transmission snapshot mips", [0.20, 0.55, 0.55, 1.0]);
-        unsafe { self.filtered_mips.record(device, commands, &self.image, *self.base_view, base) }
+        unsafe {
+            self.filtered_mips
+                .record(device, commands, &self.image, *self.base_view, base, &self.visibility_dispatch)
+        }
     }
 
     pub(super) fn create_layout(device: &Arc<VulkanDevice>) -> VulkanResult<VkOwned<vk::DescriptorSetLayout>> {
@@ -259,7 +286,7 @@ impl HdrTarget {
                 *scene.view,
                 layer.map(|l| *l.view),
                 *snapshot.base_view,
-                self.extent,
+                &snapshot.visibility_dispatch,
             )?;
             scene.image.cmd_transition_layout(commands, sampled, color);
             snapshot.prepare_mips(device, commands, storage)
@@ -325,7 +352,7 @@ mod compositor {
 
     fn visibility_dispatch_bytes(levels: u32) -> vk::DeviceSize {
         // One uint followed by tightly packed dispatch commands, including the base resolve.
-        size_of::<u32>() as u64 + u64::from(levels) * size_of::<vk::DispatchIndirectCommand>() as u64
+        crate::engine::transmission::dispatch_offset(levels)
     }
 
     fn snapshot_mip_levels(extent: vk::Extent2D) -> u32 {
@@ -407,6 +434,16 @@ mod compositor {
             let height = extent.height;
             let samples = filter.samples;
             let mip_levels = snapshot_mip_levels(extent);
+            // All lower mip grids are bounded by level zero. The patch shader
+            // assigns one lane to each mip of a nonempty 32-bit extent.
+            let limits = engine.device.dev_info().max_compute_work_group_count;
+            if width.div_ceil(8) > limits[0] || height.div_ceil(8) > limits[1] {
+                return Err(VkError::invalid_argument(
+                    "transmission snapshot",
+                    "extent",
+                    "dispatch exceeds device limits",
+                ));
+            }
             let params = ImageParams {
                 width,
                 height,

@@ -1,10 +1,11 @@
+use super::transmission::{PatchPipeline, dispatch_offset};
 #[cfg(feature = "scene")]
 use super::{SamplerOptions, VulkanEngine};
 use crate::ImageState;
 #[cfg(feature = "scene")]
 use crate::create::CreateFromInfo;
 use crate::create::VkOwned;
-use crate::device::{ComputeRecording, VkImage, VulkanDevice};
+use crate::device::{ComputeRecording, VkBuffer, VkImage, VulkanDevice};
 use crate::{Pipeline, VulkanResult};
 use ash::vk;
 #[cfg(feature = "scene")]
@@ -14,6 +15,7 @@ use std::{slice, sync::Arc};
 /// Compute pipelines shared by all frame slots with the same scene sample count.
 pub(super) struct SnapshotPipelines {
     pub(super) samples: vk::SampleCountFlags,
+    pub(super) patch: PatchPipeline,
     resolve: Pipeline,
     composite: Pipeline,
     downsample: Pipeline,
@@ -79,6 +81,7 @@ impl SnapshotPipelines {
         };
         Ok(Self {
             samples,
+            patch: PatchPipeline::new(engine)?,
             resolve: build(false)?,
             composite: build(true)?,
             downsample: pipeline,
@@ -107,10 +110,11 @@ impl FilteredMipChain {
     }
 
     /// Both inputs must be shader-readable and the single-sample destination
-    /// must be in GENERAL. The frame retains all three views until completion.
+    /// must be in GENERAL. The patch pass has published the indirect dispatch
+    /// for level zero. The frame retains all inputs until completion.
     pub(super) unsafe fn write_base(
         &self, device: &VulkanDevice, cmd: vk::CommandBuffer, opaque: vk::ImageView, layer: Option<vk::ImageView>, dst: vk::ImageView,
-        extent: vk::Extent2D,
+        dispatch: &VkBuffer,
     ) -> VulkanResult<()> {
         let _label = device.command_label(cmd, c"Resolve transmission snapshot", [0.20, 0.55, 0.55, 1.0]);
         let input = |view| {
@@ -147,15 +151,18 @@ impl FilteredMipChain {
             let mut compute = ComputeRecording::new(device, cmd);
             compute.bind_pipeline(pipeline)?;
             compute.push_descriptor_set(0, &writes)?;
-            compute.dispatch([extent.width.div_ceil(8), extent.height.div_ceil(8), 1])
+            device.cmd_dispatch_indirect(cmd, dispatch.handle(), dispatch_offset(0));
+            Ok(())
         }
     }
 
     /// The primary buffer is recording outside rendering. The single-layer RGBA16F
     /// image has been retained with this chain, and only its base level has live
-    /// contents. Base writes must come from compute or a color attachment resolve.
+    /// contents when visible. The patch pass has published an indirect dispatch
+    /// for every mip. A hidden snapshot has no consumers in the late pass.
     pub(super) unsafe fn record(
         &self, device: &VulkanDevice, commands: vk::CommandBuffer, image: &VkImage, base_view: vk::ImageView, base: ImageState,
+        dispatch: &VkBuffer,
     ) -> VulkanResult<()> {
         let _label = device.command_label(commands, c"Filter HDR mip chain", [0.24, 0.58, 0.48, 1.0]);
         let readable = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
@@ -181,7 +188,6 @@ impl FilteredMipChain {
         // All other levels can be discarded because this frame will rewrite them.
         unsafe { device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(&initial)) };
         let mut source_view = base_view;
-        let mut size = image.props().size();
         let mut compute = unsafe { ComputeRecording::new(device, commands) };
         unsafe { compute.bind_pipeline(&self.filter.downsample) }?;
         for (index, target_view) in self.views.iter().enumerate() {
@@ -197,13 +203,12 @@ impl FilteredMipChain {
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .image_info(slice::from_ref(&target)),
             ];
-            size = (size / 2).max(glam::UVec2::ONE);
             let written = ImageState::COMPUTE_STORAGE_WRITE.barrier_to(sampled, image.handle(), mip_range(index as u32 + 1, 1));
             // SAFETY: The views select disjoint levels. Publish this level before the next
             // dispatch reads it, and before the transmission fragment shader samples it.
             unsafe {
                 compute.push_descriptor_set(0, &writes)?;
-                compute.dispatch([size.x.div_ceil(8), size.y.div_ceil(8), 1])?;
+                device.cmd_dispatch_indirect(commands, dispatch.handle(), dispatch_offset(index as u32 + 1));
                 device.cmd_pipeline_barrier2(
                     commands,
                     &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&written)),

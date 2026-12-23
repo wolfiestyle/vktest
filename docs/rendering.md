@@ -209,13 +209,20 @@ replays only the indirect batches that sample the snapshot. It tests their
 geometry against opaque depth without writing color or depth. One surviving
 fragment per subgroup sets a shared flag for the frame. The test skips
 material evaluation, so a fully masked surface can still count as visible.
-The flag stays on the GPU and does not yet suppress rendering.
 
-When ordinary blends contribute to
-the snapshot, the renderer redraws them into a transparent black layer
-using the opaque depth buffer. The layer stores premultiplied color and
-accumulated opacity. A compute shader composites it over the opaque scene
-per sample, then averages the samples and writes the first mip level.
+A [compute shader](../vkengine/src/shaders/transmission_patch.comp.glsl)
+reads the flag and writes an indirect dispatch for each snapshot level.
+If no transmission passes the depth test, it sets the Z workgroup count
+to zero and clears the instance counts for transmissive draws and snapshot
+redraws. Ordinary blends in the final pass keep their original commands.
+The CPU still records the passes and reports the submitted batch counts.
+Layer clears and any attachment resolve still execute.
+
+When ordinary blends contribute to the snapshot, the renderer redraws them
+into a transparent black layer using the opaque depth buffer. The layer
+stores premultiplied color and accumulated opacity. A compute shader
+composites it over the opaque scene per sample, then averages the samples
+and writes the first mip level.
 This keeps the original scene intact for the final transparent pass.
 
 Without a redraw, the shader reads only opaque color. On Apple platforms

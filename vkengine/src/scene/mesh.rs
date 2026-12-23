@@ -6,7 +6,7 @@ use super::sorting::{
     samples::{self, MeshSamples},
 };
 use crate::device::VkBuffer;
-use crate::engine::offscreen::OpaqueSnapshot;
+use crate::engine::offscreen::{OpaqueSnapshot, TransmissionCommands, TransmissionFrame};
 use crate::model::{Aabb, Vertex};
 use crate::renderer::{
     IndirectDraw, IndirectDraws, MeshBlend, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshLighting, MeshPipelineVariant,
@@ -842,7 +842,7 @@ pub(super) struct BlendCounts {
 pub(super) struct BlendPasses {
     pub(super) detection: Option<DrawPayload>,
     pub(super) scene: Option<DrawPayload>,
-    pub(super) snapshot: Option<DrawPayload>,
+    pub(super) transmission: Option<TransmissionFrame>,
     pub(super) scene_counts: Option<BlendCounts>,
     pub(super) snapshot_counts: Option<BlendCounts>,
 }
@@ -943,7 +943,7 @@ impl BlendRenderer {
                 };
                 let (payload, counts) = pass.record(engine, target, lighting, &background_draws, BlendPass::Layer, &mut self.pipelines)?;
                 snapshot_counts = Some(counts);
-                Some(payload)
+                Some((payload, pass.indirect.command_descriptor(engine.get_current_frame())))
             }
         } else {
             None
@@ -951,22 +951,34 @@ impl BlendRenderer {
         let (scene, counts) = self
             .scene_pass
             .record(engine, target, lighting, &draws, BlendPass::Scene(snapshot), &mut self.pipelines)?;
-        let detection = if let Some(snapshot) = snapshot {
+        let mut passes = BlendPasses {
+            scene_counts: Some(counts),
+            snapshot_counts,
+            ..Default::default()
+        };
+        if let Some(snapshot) = snapshot {
             let detector = match &mut self.detector {
                 Some(detector) => detector,
                 None => self.detector.insert(transmission_visibility::Detector::new(engine)?),
             };
-            Some(detector.record(engine, target, snapshot, &draws, &self.scene_pass.indirect)?)
+            let (detection, indices) = detector.record(engine, target, snapshot, &draws, &self.scene_pass.indirect)?;
+            let (snapshot_blends, redraw) = snapshot_draw.unzip();
+            let commands = TransmissionCommands {
+                indices,
+                late: self.scene_pass.indirect.command_descriptor(engine.get_current_frame()),
+                redraw,
+            };
+            passes.detection = Some(detection);
+            passes.transmission = Some(TransmissionFrame {
+                snapshot: Arc::clone(snapshot),
+                snapshot_blends,
+                late_draws: scene,
+                commands,
+            });
         } else {
-            None
-        };
-        Ok(BlendPasses {
-            detection,
-            scene: Some(scene),
-            snapshot: snapshot_draw,
-            scene_counts: Some(counts),
-            snapshot_counts,
-        })
+            passes.scene = Some(scene);
+        }
+        Ok(passes)
     }
 }
 
@@ -1011,7 +1023,11 @@ impl BlendPassRecorder {
                 engine.device().dev_info().indirect_draw_limit()?,
                 snapshot.is_some(),
             );
-            let buffer = self.indirect.upload(engine)?;
+            let usage = match pass {
+                BlendPass::Scene(None) => vk::BufferUsageFlags::empty(),
+                BlendPass::Scene(Some(_)) | BlendPass::Layer => vk::BufferUsageFlags::STORAGE_BUFFER,
+            };
+            let buffer = self.indirect.upload(engine, usage)?;
             recording.keep_alive(buffer.clone());
             {
                 let mut cache = None;

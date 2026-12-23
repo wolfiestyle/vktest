@@ -142,8 +142,13 @@ scope alone cannot establish that a submitted GPU command has finished.
 
 The HDR compositor allocates a transmission snapshot lazily for each frame
 in flight. Each snapshot owns a GPU buffer with space for a visibility flag
-and one indirect dispatch per mip level, including level zero. Replacing a
-snapshot retains the old resources until the submitted frame completes.
+and one indirect dispatch per mip level, including level zero. The graphics
+queue clears the flag, tests transmission during opaque rendering and runs
+one compute workgroup to update the draw and dispatch commands. A barrier
+orders the detector's indirect reads before the compute writes. A second
+barrier publishes those writes to indirect draws and dispatches. Frame
+payloads retain the snapshot, command buffers and transmission indices
+until submission completes. Each new upload restores the instance counts.
 
 The allocator uses 64 MiB blocks for both device and host-visible memory.
 Texture staging requests host-cached memory through the `GpuToCpu` placement

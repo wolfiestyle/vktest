@@ -1,6 +1,7 @@
 //! Test the late transmission batches against opaque depth without shading their materials.
 use super::{BlendDraw, IndirectDraws, MeshDrawState, OpaqueSnapshot, Vertex};
 use crate::create::{CreateFromInfo, VkOwned};
+use crate::engine::UploadBuffer;
 use crate::pipeline::ColorOutput;
 use crate::{CmdBufferRing, DrawPayload, GraphicsPipelineTarget, Pipeline, PipelineMode, Shader, VulkanEngine, VulkanResult};
 use ash::vk;
@@ -13,6 +14,8 @@ pub(super) struct Detector {
     pipelines: HashMap<vk::PrimitiveTopology, Arc<Pipeline>>,
     layout: VkOwned<vk::DescriptorSetLayout>,
     shader: Shader,
+    indices: Vec<u32>,
+    index_upload: Option<UploadBuffer>,
 }
 
 impl Detector {
@@ -37,6 +40,8 @@ impl Detector {
             Ok(Self {
                 commands: CmdBufferRing::new(engine.device())?,
                 target: None,
+                indices: Vec::new(),
+                index_upload: None,
                 pipelines: HashMap::new(),
                 layout: info.create_owned(engine.device())?,
                 shader: Shader::new(
@@ -68,7 +73,7 @@ impl Detector {
     pub(super) fn record(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, snapshot: &OpaqueSnapshot, draws: &[BlendDraw<'_>],
         indirect: &IndirectDraws,
-    ) -> VulkanResult<DrawPayload> {
+    ) -> VulkanResult<(DrawPayload, vk::DescriptorBufferInfo)> {
         if self.target != Some(target) {
             self.pipelines.clear();
             self.target = Some(target);
@@ -78,7 +83,9 @@ impl Detector {
         let cmd = recording.command_buffer();
         let label = device.command_label(cmd, c"Transmission visibility", [0.35, 0.65, 0.70, 1.0]);
         let rect = engine.scene_rect();
-        let buffer = indirect.uploaded_commands(engine.get_current_frame());
+        let frame = engine.get_current_frame();
+        let buffer = indirect.uploaded_commands(frame);
+        self.indices.clear();
         let flag = snapshot.visibility_descriptor();
         let mut state = MeshDrawState::default();
         let mut topology = None;
@@ -89,6 +96,7 @@ impl Detector {
             device.cmd_set_viewport(cmd, 0, &[engine.scene_viewport(rect)]);
             device.cmd_set_scissor(cmd, 0, &[rect]);
             for batch in indirect.transmission_batches() {
+                self.indices.extend(batch.draw_range());
                 let primitive = batch.pipeline.topology;
                 if topology != Some(primitive) {
                     let pipeline = match self.pipelines.entry(primitive) {
@@ -125,6 +133,28 @@ impl Detector {
             }
         }
         drop(label);
-        recording.finish()
+        // The indices are a subset of the late commands, so this descriptor
+        // also fits the storage range checked when uploading those commands.
+        let bytes = size_of_val(self.indices.as_slice()) as u64;
+        if bytes == 0 {
+            return Err(crate::VkError::internal("transmission patch", "no snapshot draws"));
+        }
+        if self
+            .index_upload
+            .as_ref()
+            .is_none_or(|upload| upload.shared_buffer(frame).size() < bytes)
+        {
+            self.index_upload = Some(UploadBuffer::new(
+                device,
+                bytes.next_power_of_two(),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                "Transmission draw indices",
+            )?);
+        }
+        let upload = self.index_upload.as_mut().unwrap();
+        upload.for_overwrite(frame)?.map()?.write_slice(&self.indices, 0);
+        let indices = upload.shared_buffer(frame);
+        recording.keep_alive(indices.clone());
+        Ok((recording.finish()?, indices.descriptor_slice(0, bytes)))
     }
 }
