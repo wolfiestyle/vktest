@@ -9,7 +9,8 @@ use crate::device::VkBuffer;
 use crate::engine::offscreen::OpaqueSnapshot;
 use crate::model::{Aabb, Vertex};
 use crate::renderer::{
-    IndirectDraw, IndirectDraws, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshLighting, MeshPipelineVariant, MeshPipelines,
+    IndirectDraw, IndirectDraws, MeshBlend, MeshDrawState, MeshFrame, MeshFrameUpload, MeshGeometry, MeshLighting, MeshPipelineVariant,
+    MeshPipelines,
 };
 use crate::{
     Camera, CmdBufferRing, ComputePayload, DrawPayload, GraphicsPipelineTarget, LightData, MeshAlphaMode, MeshRenderData, MeshRenderer,
@@ -149,7 +150,7 @@ impl SceneMesh {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             shading: MeshShading::Pbr,
             alpha_mode: MeshAlphaMode::Opaque,
-            blend_enabled: false,
+            blend: MeshBlend::Disabled,
             vertex_pbr: false,
         });
         let pipeline_keys = mesh
@@ -452,7 +453,7 @@ impl OpaqueScene {
                         variant.topology.as_raw(),
                         variant.shading as u32,
                         variant.alpha_mode as u32,
-                        variant.blend_enabled,
+                        variant.blend,
                         variant.vertex_pbr,
                     ),
                     primitive.draw.cull_mode.as_raw(),
@@ -799,6 +800,11 @@ pub struct BlendRenderer {
     pipeline_key: Option<(GraphicsPipelineTarget, u32)>,
 }
 
+enum BlendPass<'a> {
+    Layer,
+    Scene(Option<&'a Arc<OpaqueSnapshot>>),
+}
+
 struct BlendPassRecorder {
     commands: CmdBufferRing,
     indirect: IndirectDraws,
@@ -931,7 +937,7 @@ impl BlendRenderer {
                     Some(pass) => pass,
                     None => self.snapshot_pass.insert(BlendPassRecorder::new(engine)?),
                 };
-                let (payload, counts) = pass.record(engine, target, lighting, &background_draws, None, &mut self.pipelines)?;
+                let (payload, counts) = pass.record(engine, target, lighting, &background_draws, BlendPass::Layer, &mut self.pipelines)?;
                 snapshot_counts = Some(counts);
                 Some(payload)
             }
@@ -940,7 +946,7 @@ impl BlendRenderer {
         };
         let (scene, counts) = self
             .scene_pass
-            .record(engine, target, lighting, &draws, snapshot, &mut self.pipelines)?;
+            .record(engine, target, lighting, &draws, BlendPass::Scene(snapshot), &mut self.pipelines)?;
         Ok(BlendPasses {
             scene: Some(scene),
             snapshot: snapshot_draw,
@@ -960,9 +966,13 @@ impl BlendPassRecorder {
 
     fn record(
         &mut self, engine: &VulkanEngine, target: GraphicsPipelineTarget, lighting: MeshLighting<'_>, draws: &[BlendDraw<'_>],
-        snapshot: Option<&Arc<OpaqueSnapshot>>, pipelines: &mut MeshPipelines,
+        pass: BlendPass<'_>, pipelines: &mut MeshPipelines,
     ) -> VulkanResult<(DrawPayload, BlendCounts)> {
         let mut singletons = 0;
+        let snapshot = match pass {
+            BlendPass::Layer => None,
+            BlendPass::Scene(snapshot) => snapshot,
+        };
         let mut recording = self.commands.begin_draw_for_target(engine, target)?;
         if let Some(snapshot) = snapshot {
             recording.keep_alive(snapshot.clone());
@@ -992,7 +1002,10 @@ impl BlendPassRecorder {
             {
                 let mut cache = None;
                 let sh_coefficient_count = lighting.sh_coefficient_count();
-                for batch in &self.indirect.batches {
+                for batch in &mut self.indirect.batches {
+                    if matches!(pass, BlendPass::Layer) {
+                        batch.pipeline.blend = MeshBlend::Coverage;
+                    }
                     singletons += usize::from(batch.draw_range().len() == 1);
                     // Snapshot pipelines are resolved separately by bind_draw_pipeline.
                     if batch.samples_snapshot {

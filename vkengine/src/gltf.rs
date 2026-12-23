@@ -625,7 +625,7 @@ mod tests {
     use super::*;
     use crate::MeshRenderData;
     use crate::model;
-    use crate::renderer::{DrawRecord, MaterialFactors, MeshPipelineVariant};
+    use crate::renderer::{DrawRecord, MaterialFactors, MeshBlend, MeshPipelineVariant};
     use crate::scene::upload::resolve_draw;
     use gltf_import::{GltfData, PrimitiveMode, Primitives, TextureInfo};
 
@@ -942,7 +942,11 @@ mod tests {
                         topology: vk::PrimitiveTopology::POINT_LIST,
                         shading: MeshShading::Unlit,
                         alpha_mode: mode,
-                        blend_enabled: mode == MeshAlphaMode::Blend,
+                        blend: if mode == MeshAlphaMode::Blend {
+                            MeshBlend::Scene
+                        } else {
+                            MeshBlend::Disabled
+                        },
                         vertex_pbr: false
                     }
                 );
@@ -1003,7 +1007,11 @@ mod tests {
                         topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                         shading,
                         alpha_mode: mode,
-                        blend_enabled: mode == MeshAlphaMode::Blend,
+                        blend: if mode == MeshAlphaMode::Blend {
+                            MeshBlend::Scene
+                        } else {
+                            MeshBlend::Disabled
+                        },
                         vertex_pbr: false
                     }
                 );
@@ -1048,7 +1056,7 @@ mod tests {
                         topology,
                         shading,
                         alpha_mode: MeshAlphaMode::Opaque,
-                        blend_enabled: false,
+                        blend: MeshBlend::Disabled,
                         vertex_pbr: false
                     }
                 );
@@ -1099,7 +1107,7 @@ mod tests {
                     topology,
                     shading: MeshShading::Unlit,
                     alpha_mode: MeshAlphaMode::Opaque,
-                    blend_enabled: false,
+                    blend: MeshBlend::Disabled,
                     vertex_pbr: false
                 }
             );

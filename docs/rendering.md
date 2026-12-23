@@ -203,8 +203,17 @@ material table, frame data and draw state match. This preserves compositing
 order. Center depth can be ambiguous for large intersecting surfaces.
 
 With HDR compositing, visible transmission can request a [scene color
-snapshot](../vkengine/src/engine/offscreen.rs). This can require an MSAA
-resolve, a redraw of non-transmissive blends and generation of mip levels.
+snapshot](../vkengine/src/engine/offscreen.rs). When ordinary blends contribute to
+the snapshot, the renderer redraws them into a transparent black layer
+using the opaque depth buffer. The layer stores premultiplied color and
+accumulated opacity. A compute shader composites it over the opaque scene
+per sample, then averages the samples and writes the first mip level.
+This keeps the original scene intact for the final transparent pass.
+
+Without a redraw, the shader reads only opaque color. On Apple platforms
+the renderer uses an attachment resolve for this case with MSAA.
+Compute filtering generates the remaining mip levels in both cases.
+
 The shader samples the snapshot along the transmission direction with
 roughness-dependent filtering. Depth-writing transmissive draws precede
 alpha blends. Without a snapshot, opaque transmissive draws share the PBR

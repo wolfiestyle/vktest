@@ -256,6 +256,7 @@ impl Pipeline {
 
     fn create_graphics_pipeline(
         engine: &VulkanEngine, layout: vk::PipelineLayout, params: GraphicsPipelineBuilder, target: GraphicsPipelineTarget,
+        dst_alpha: vk::BlendFactor,
     ) -> VulkanResult<VkOwned<vk::Pipeline>> {
         let spec_info = vk::SpecializationInfo::default()
             .map_entries(params.spec_entries)
@@ -313,7 +314,7 @@ impl Pipeline {
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(dst_alpha)
             .alpha_blend_op(vk::BlendOp::ADD);
 
         let color_blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
@@ -490,13 +491,21 @@ impl<'a> GraphicsPipelineBuilder<'a> {
     /// # Safety
     /// The requirements of [Self::build] apply, including compatibility with this target.
     pub unsafe fn build_for_target(self, engine: &VulkanEngine, target: GraphicsPipelineTarget) -> VulkanResult<Pipeline> {
+        // SAFETY: Same layout and shader requirements as the caller.
+        unsafe { self.build_with_dst_alpha(engine, target, vk::BlendFactor::ZERO) }
+    }
+
+    /// The caller must satisfy the requirements of `build_for_target` with this alpha blend factor.
+    pub(crate) unsafe fn build_with_dst_alpha(
+        self, engine: &VulkanEngine, target: GraphicsPipelineTarget, dst_alpha: vk::BlendFactor,
+    ) -> VulkanResult<Pipeline> {
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(self.desc_layouts)
             .push_constant_ranges(self.push_constants);
         // SAFETY: The slices supply both counts and the caller guarantees valid layout inputs.
         let layout = unsafe { info.create_owned(&engine.device) }?;
         let layout_info = PipelineLayoutInfo::new(*layout, self.push_constants);
-        let handle = Pipeline::create_graphics_pipeline(engine, *layout, self, target)?;
+        let handle = Pipeline::create_graphics_pipeline(engine, *layout, self, target, dst_alpha)?;
         Ok(Pipeline {
             handle,
             layout,

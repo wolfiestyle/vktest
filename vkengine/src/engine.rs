@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 mod compute;
 pub use compute::{ComputeCommands, ComputeContext, ComputePayload};
-#[cfg(feature = "scene")]
 mod downsample;
 pub(crate) mod offscreen;
 use offscreen::{CompositeFrame, OpaqueSnapshot, presentation_target};
@@ -528,14 +527,19 @@ impl VulkanEngine {
                 });
                 if let Some(transmission) = &composite.transmission {
                     let snapshot = &transmission.snapshot;
+                    // On Apple GPUs, resolving visible MSAA snapshots in the opaque pass was faster
+                    // than rereading the samples in compute. A blend redraw still needs per-sample compositing.
+                    const PREFER_ATTACHMENT_RESOLVE: bool = cfg!(target_vendor = "apple");
+                    let resolve = offscreen::SnapshotResolve::select(
+                        composite.scene.target.samples(),
+                        transmission.snapshot_blends.is_some(),
+                        PREFER_ATTACHMENT_RESOLVE,
+                    );
                     {
                         let _rendering = self.device.command_label(cmd_buffer, c"Opaque HDR scene", [0.25, 0.50, 0.65, 1.0]);
-                        let color = if transmission.snapshot_blends.is_some() {
-                            composite.scene.stored_color_attachment(hdr_clear)
-                        } else {
-                            composite.scene.prepare_opaque_resolve(&self.device, cmd_buffer, snapshot);
-                            composite.scene.opaque_color_attachment(hdr_clear, snapshot)
-                        };
+                        let color = composite
+                            .scene
+                            .opaque_color_attachment(&self.device, cmd_buffer, hdr_clear, snapshot, resolve);
                         self.record_draw_scope(
                             cmd_buffer,
                             composite.scene.render_area(),
@@ -545,30 +549,25 @@ impl VulkanEngine {
                         );
                     }
                     if let Some(snapshot_blends) = &transmission.snapshot_blends {
-                        {
-                            let _rendering =
-                                self.device
-                                    .command_label(cmd_buffer, c"Blend alpha into transmission snapshot", [0.20, 0.55, 0.55, 1.0]);
-                            composite.scene.prepare_snapshot_blends(&self.device, cmd_buffer, snapshot);
-                            self.record_draw_scope(
-                                cmd_buffer,
-                                composite.scene.render_area(),
-                                slice::from_ref(snapshot_blends),
-                                &snapshot.blend_color_attachment(composite.scene.target.samples()),
-                                Some(
-                                    &composite
-                                        .scene
-                                        .depth_attachment()
-                                        .load_op(vk::AttachmentLoadOp::LOAD)
-                                        .store_op(vk::AttachmentStoreOp::STORE),
-                                ),
-                            );
-                        }
-                        composite.scene.reuse_depth(cmd_buffer);
-                        snapshot.prepare_mips(&self.device, cmd_buffer, ImageState::COLOR_ATTACHMENT)?;
-                    } else {
-                        composite.scene.capture_opaque(&self.device, cmd_buffer, snapshot)?;
+                        let _rendering = self
+                            .device
+                            .command_label(cmd_buffer, c"Draw transmission blend layer", [0.20, 0.55, 0.55, 1.0]);
+                        composite.scene.prepare_snapshot_blends(cmd_buffer, snapshot);
+                        self.record_draw_scope(
+                            cmd_buffer,
+                            composite.scene.render_area(),
+                            slice::from_ref(snapshot_blends),
+                            &snapshot.blend_color_attachment(),
+                            Some(
+                                &composite
+                                    .scene
+                                    .depth_attachment()
+                                    .load_op(vk::AttachmentLoadOp::LOAD)
+                                    .store_op(vk::AttachmentStoreOp::STORE),
+                            ),
+                        );
                     }
+                    composite.scene.finish_snapshot(&self.device, cmd_buffer, snapshot, resolve)?;
                     {
                         let _rendering =
                             self.device

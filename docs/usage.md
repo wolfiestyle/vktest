@@ -143,7 +143,7 @@ the following features.
 - The scene renderer requires `fragmentStoresAndAtomics` and basic subgroup
   operations in the fragment stage.
 
-HDR compositing requires RGBA16F color attachment, blending, sampling and
+HDR compositing requires RGBA16F color attachment, blending, linear filtering and
 storage image support. Available MSAA counts depend on the image usages
 of the HDR scene and blend attachments. The storage image is single-sampled.
 

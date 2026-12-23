@@ -82,12 +82,20 @@ pub enum MeshAlphaMode {
 }
 
 #[cfg(feature = "scene")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum MeshBlend {
+    Disabled,
+    Scene,
+    Coverage,
+}
+
+#[cfg(feature = "scene")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct MeshPipelineVariant {
     pub topology: vk::PrimitiveTopology,
     pub shading: MeshShading,
     pub alpha_mode: MeshAlphaMode,
-    pub blend_enabled: bool,
+    pub blend: MeshBlend,
     pub vertex_pbr: bool,
 }
 #[cfg(feature = "scene")]
@@ -179,7 +187,7 @@ impl MeshPipelineCache {
             topology,
             shading,
             alpha_mode,
-            blend_enabled,
+            blend,
             vertex_pbr,
         } = variant;
         let sh_coefficient_count = if shading == MeshShading::Pbr { sh_coefficient_count } else { 0 };
@@ -272,11 +280,13 @@ impl MeshPipelineCache {
                     .dynamic_front_face()
                     .dynamic_cull_mode()
                     .topology(topology)
-                    .mode(if blend_enabled && (!scene_transmission || alpha_mode == MeshAlphaMode::Blend) {
-                        PipelineMode::Transparent
-                    } else {
-                        PipelineMode::Opaque
-                    })
+                    .mode(
+                        if blend != MeshBlend::Disabled && (!scene_transmission || alpha_mode == MeshAlphaMode::Blend) {
+                            PipelineMode::Transparent
+                        } else {
+                            PipelineMode::Opaque
+                        },
+                    )
                     .descriptor_layouts(&layouts[..layout_count])
                     .push_constants(&push_constants);
                 builder.binding_desc = bindings;
@@ -314,7 +324,14 @@ impl MeshPipelineCache {
                 let spec_count = if shading == MeshShading::Pbr { 4 } else { 3 };
                 let builder = builder.spec_constants(&specialization[..spec_count], bytemuck::cast_slice(&values[..spec_count]));
                 // SAFETY: The live layouts and shader are from this device and the ranges match the shader interface.
-                let pipeline = unsafe { builder.build_for_target(engine, target) }?;
+                let pipeline = unsafe {
+                    if blend == MeshBlend::Coverage {
+                        // Accumulate a + dst.a * (1 - a) while preserving premultiplied RGB.
+                        builder.build_with_dst_alpha(engine, target, vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    } else {
+                        builder.build_for_target(engine, target)
+                    }
+                }?;
                 Ok(entry.insert(Arc::new(pipeline)).clone())
             }
         }
@@ -1304,7 +1321,11 @@ impl MeshRenderData {
             topology: self.topology,
             shading: self.shading,
             alpha_mode,
-            blend_enabled: self.uses_blending(),
+            blend: if self.uses_blending() {
+                MeshBlend::Scene
+            } else {
+                MeshBlend::Disabled
+            },
             vertex_pbr: self.shading == MeshShading::Pbr && self.has_vertex_pbr,
         }
     }
